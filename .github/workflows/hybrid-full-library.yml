@@ -40,6 +40,8 @@ on:
 env:
   OUT: C:/bench
   PYTHONUTF8: "1"
+  DB_TAG: ${{ inputs.db_tag }}
+  CATALOG: ${{ inputs.catalog_url || format('https://raw.githubusercontent.com/Otzaria/otzaria/{0}/assets/semantic/catalog.json', inputs.otzaria_rev) }}
   SEFORIM_HYBRID_EXTRA: ${{ inputs.extra }}
 
 jobs:
@@ -49,32 +51,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 20 }
-      # which library versions have a vector set the engine can read (keys.olk): the inputs'
-      # defaults must name one (issue #55 item 178)
-      - name: Otzaria's library and vectors releases
-        shell: bash
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          gh api --paginate "repos/Otzaria/SeforimLibrary/releases?per_page=100" \
-            --jq '.[] | select(.tag_name | test("^(v[0-9]|vectors-)")) | "RELEASE \(.tag_name) \(if .prerelease then "prerelease " else "" end)keys.olk=\([.assets[].name] | index("keys.olk") != null)"'
-      # The last step needs it: a set that is not there fails the run here, not after the index build
       - name: The vector set is published in the format the engine reads
         if: inputs.vectors
         shell: bash
-        env:
-          GH_TOKEN: "${{ github.token }}"
-          DB_TAG: "${{ inputs.db_tag }}"
-          CATALOG: "${{ inputs.catalog_url || format('https://raw.githubusercontent.com/Otzaria/otzaria/{0}/assets/semantic/catalog.json', inputs.otzaria_rev) }}"
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          prefix="$(curl -fsSL --retry 3 "$CATALOG" | jq -r '.recommended as $r | .profiles[] | select(.id == $r) | .vectorReleasePrefix' | tr -d '\r')"
-          [ -n "$prefix" ] || { echo "::error::$CATALOG names no vectors release prefix"; exit 1; }
-          assets="$(gh release view "$prefix$DB_TAG" -R Otzaria/SeforimLibrary --json assets --jq '.assets[].name')" \
-            || { echo "::error::could not read SeforimLibrary release $prefix$DB_TAG (the catalog's prefix + db_tag)"; exit 1; }
-          for f in keys.olk keys.oka; do
-            grep -qx "$f" <<<"$assets" || {
-              echo "::error::SeforimLibrary release $prefix$DB_TAG has no $f: the engine cannot read it. Pick another db_tag / otzaria_rev, or turn the vectors input off"; exit 1; }
-          done
-          echo "vector set: $prefix$DB_TAG"
+          gh api --paginate --slurp "repos/Otzaria/SeforimLibrary/releases?per_page=100" |
+            jq 'add // []' > "$RUNNER_TEMP/releases.json"
+          prefix="$(curl -fsSL --retry 3 -- "$CATALOG" | jq -er '.recommended as $r | .profiles[] | select(.id == $r) | .vectorReleasePrefix | strings | select(length > 0)' | tr -d '\r')" ||
+            { echo "::error::the catalog names no vector release prefix"; exit 1; }
+          tag="$prefix$DB_TAG"
+          if ! jq -e --arg tag "$tag" '
+            any(.[]; .tag_name == $tag and
+              (([.assets[].name] | index("keys.olk")) != null) and
+              (([.assets[].name] | index("keys.oka")) != null))
+          ' "$RUNNER_TEMP/releases.json" >/dev/null; then
+            echo "::error::SeforimLibrary release $tag lacks the vector key files. Select another library and catalog, or turn vectors off."
+            exit 1
+          fi
+          echo "vector set: $tag"
       # native-windows-dll-per-commit.yml builds the library of every master push with the command, runner
       # and toolchain of the build below: the newest commit whose engine sources equal this one's gives it
       - name: The engine's library, when it is published
@@ -86,10 +81,13 @@ jobs:
           dll=target/release/seforim_search_native.dll
           tools="engine demo"
           for c in $(git rev-list --first-parent HEAD); do
-            git diff --quiet "$c" HEAD -- engine Cargo.toml Cargo.lock .cargo rust-toolchain.toml dev/faiss-prebuilt \
-              .github/actions/checkout-engine-sources-and-faiss || break
-            if gh release download "native-$c" -R "$GITHUB_REPOSITORY" -p seforim_search_native.dll -D target/release --clobber; then
-              tools="demo"; echo "the library of $c:"; sha256sum "$dll"; break
+            dev/release/same_engine_inputs.sh "$c" HEAD || break
+            digest="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/native-$c" \
+              --jq 'select(.draft | not) | .assets[] | select(.name == "seforim_search_native.dll") | .digest // empty' 2>/dev/null)" || continue
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
+            if gh release download "native-$c" -R "$GITHUB_REPOSITORY" -p seforim_search_native.dll -D target/release --clobber &&
+                printf '%s  %s\n' "${digest#sha256:}" "$dll" | sha256sum -c -; then
+              tools="demo"; echo "the verified library of $c"; break
             fi
             rm -f "$dll"
           done
@@ -111,10 +109,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: "${{ github.token }}"
-          DB_TAG: "${{ inputs.db_tag }}"
           TOOLS: "${{ steps.prebuilt.outputs.tools }}"
         run: |
-          printf 'OUT_DIR=/c/bench\nDB_TAG=%s\nTOOLS="%s"\nINDEXES="marks"\n' "$DB_TAG" "$TOOLS" > dev/full-library-runs/full-library.local.env
+          printf 'OUT_DIR=/c/bench\nDB_TAG=%q\nTOOLS=%q\nINDEXES="marks"\n' "$DB_TAG" "$TOOLS" > dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps detect,db > "$RUNNER_TEMP/db.log" 2>&1 & db=$!
           tools=0; dev/full-library-runs/run-all.sh --steps build-tools || tools=$?
           got=0; wait "$db" || got=$?
@@ -134,29 +131,17 @@ jobs:
         if: inputs.vectors
         shell: bash
         env:
-          GH_TOKEN: "${{ github.token }}"
-          DB_TAG: "${{ inputs.db_tag }}"
           PAGE: "${{ inputs.page }}"
-          OTZARIA_REV: "${{ inputs.otzaria_rev }}"
-          CATALOG_URL: "${{ inputs.catalog_url }}"
         run: |
           # ONNX Runtime's DLL from its PyPI wheel (any Python version's wheel holds the same DLL)
           python -m pip download --quiet onnxruntime==1.28.0 --only-binary=:all: --python-version 3.12 --platform win_amd64 --no-deps -d "$RUNNER_TEMP/ort"
           python -c "import zipfile, glob, sys; zipfile.ZipFile(glob.glob(sys.argv[1] + '/onnxruntime-*.whl')[0]).extractall(sys.argv[1] + '/x')" "$RUNNER_TEMP/ort"
-          ort="$(ls "$RUNNER_TEMP"/ort/x/onnxruntime/capi/onnxruntime.dll)"
+          ort="$RUNNER_TEMP/ort/x/onnxruntime/capi/onnxruntime.dll"
           tag="$DB_TAG"; version="${tag%%-*}"; version="${version#v}"
-          # The whole release list (newest first) through the runner's token (the anonymous API limit
-          # is shared by runners), as one JSON array
-          gh api --paginate --slurp "repos/Otzaria/SeforimLibrary/releases?per_page=100" > "$RUNNER_TEMP/pages.json"
-          python -I -X utf8 -c "import json, sys; json.dump([r for p in json.load(open(sys.argv[1], encoding='utf-8')) for r in p], open(sys.argv[2], 'w', encoding='utf-8'))" \
-            "$RUNNER_TEMP/pages.json" "$RUNNER_TEMP/releases.json"
-          # What Otzaria published for this model (each vectors release and its assets), for the log
-          python -I -X utf8 -c "import json, sys; [print('RELEASE', r['tag_name'], 'prerelease' if r['prerelease'] else '', ' '.join(a['name'] for a in r['assets'])) for r in json.load(open(sys.argv[1], encoding='utf-8')) if r['tag_name'].startswith('vectors-daas-')]" \
-            "$RUNNER_TEMP/releases.json"
           python -I -X utf8 dev/full-library-runs/hybrid_full_library.py --lib "$PWD/target/release/seforim_search_native.dll" \
             --index C:/bench/indexes/ours-marks \
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
             --page "$PAGE" --vectors "$RUNNER_TEMP/semantic-vectors" --library-version "$version" \
             --library-tag "$tag" --cached-releases "$RUNNER_TEMP/releases.json" \
-            --catalog-url "${CATALOG_URL:-https://raw.githubusercontent.com/Otzaria/otzaria/$OTZARIA_REV/assets/semantic/catalog.json}" \
+            --catalog-url "$CATALOG" \
             --onnx-runtime "$ort"
