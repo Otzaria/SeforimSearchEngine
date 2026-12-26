@@ -54,8 +54,9 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
   mirror on Windows, Linux and macOS. It publishes nothing.
 - Release: one version in `engine/src/Cargo.toml`, `otzaria/pubspec.yaml` and the C# csproj
   (`dev/release/check_sync.py`), then run the workflow on master with `publish` on (refused when the tag or
-  release exists). It builds, commits the pinned hashes on master (fast-forward; a master that moved meanwhile
-  fails the run before anything is published), puts the tag `v<version>` on that commit and publishes the
+  release exists). It builds, runs the full-library workflows (not again when they already passed on this very
+  commit, `dev/release/passed_before.py`), commits the pinned hashes on master (fast-forward, or a merge when
+  master moved meanwhile, `dev/release/pin_on_master.sh`), puts the tag `v<version>` on that commit and publishes the
   GitHub release (libraries, Windows PDBs, SHA256SUMS, NuGet package), so `ref: v<version>` holds its own
   hashes. A pushed tag can't hold them: then the workflow opens a pull request that pins them. The
   Dart hook (default `source: prebuilt`) downloads `seforim_search_native-<target>` of `v<version>`, SHA-256
