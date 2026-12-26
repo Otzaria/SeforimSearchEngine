@@ -3612,8 +3612,10 @@ be named on the semantic side and are left out of the combined list (`fulltext_t
 Checked on the full seforim.db (hybrid-full-library.yml, run 50947374523, the C#-built library index of
 7,920,835 lines): every book's lineIndex runs 0..n-1 (0 offending books of 8154), and all 300 first-page hits of
 6 queries match seforim.db's (book, lineIndex) by their line ids. First page (50) with no vector set, warm
-median: 7-20 ms, 78 ms for שבת (250,061 full-text hits). The semantic side's own time (query embedding and the
-vector scan) is not in that number: CI has no full vector set.
+median: 7-20 ms, 78 ms for שבת (250,061 full-text hits). With Otzaria's v44 vector set (11,567,270 vectors) and
+query model (run 52004321696, 2026-12-26, a 4-core EPYC 7763 runner; same 6 queries, no hit disagrees with
+seforim.db): 195-265 ms warm in hybrid mode, 184-204 ms in semantic mode, 474-739 ms for a query's first search;
+with no vector set in the same run 16-61 ms.
 
 The two sides run at once: the full-text search on the calling thread while the semantic side (votes, query
 embedding, vector scan, resolution) runs on another (`seforim_semantic::Engine::hybrid_search_with`, the
