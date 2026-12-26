@@ -44,5 +44,5 @@ def built_file(name):
 
 
 def mobile(name):
-    """An Android or iOS row (release.yml's mobile job)."""
+    """An Android or iOS row (release.yml's jobs mobile and apple)."""
     return name.startswith("android-") or name.startswith("ios")

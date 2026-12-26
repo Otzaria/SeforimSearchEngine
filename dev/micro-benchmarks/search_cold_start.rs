@@ -92,7 +92,7 @@ fn evict(dir: &Path) {
         let _ = dir;
         windows_purge::purge_standby_list();
     }
-    // macOS has no posix_fadvise: the workflow runs `sudo purge` instead
+    // macOS has no posix_fadvise: run `sudo purge` before each run instead
     #[cfg(all(unix, not(target_os = "linux")))]
     let _ = dir;
     #[cfg(target_os = "linux")]

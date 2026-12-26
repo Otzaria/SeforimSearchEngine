@@ -30,7 +30,7 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
 - ✅ Autocomplete (Rust and C#; Dart API still to come)
 - ✅ Shared indexes and peer indexes (each app keeps its own user documents)
 - ✅ C ABI with thin C# and Dart APIs; prebuilt native libraries published per commit
-- ✅ CI on Linux and Windows; live tests on macOS too
+- ✅ CI on Linux and Windows; macOS tested before every release
 - ✅ Folder layout: `engine/`, `otzaria/`, `kitveihakodesh/`
 - ✅ SeforimSemanticSearch as a submodule, compiled into the engine's native library, with its C ABI and C# / Dart APIs
 - ✅ Combined search: one call that searches full-text and semantic and ranks by both (with votes, grouping, books order, paging)
@@ -51,7 +51,7 @@ Created by pcinfogmach for use with the Otzaria and Kitvei HaKodesh programs.
   and FAISS compiled in (`dev/release/semantic_included.py`; `mobile_faiss` off builds Android / iOS without
   FAISS), writes SHA256SUMS, the pinned hashes file for `v<version>`, the Windows PDBs and the NuGet package
   (artifact `release-dry-run`), and has the Dart build hook download the libraries by version from a local
-  mirror on Windows, Linux and macOS. It publishes nothing.
+  mirror on Windows and Linux (on macOS Dart builds and loads the library through the hook). It publishes nothing.
 - Release: one version in `engine/src/Cargo.toml`, `otzaria/pubspec.yaml` and the C# csproj
   (`dev/release/check_sync.py`), then run the workflow on master with `publish` on (refused when the tag or
   release exists). It builds, runs the full-library workflows (not again when they already passed on this very

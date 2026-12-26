@@ -1,0 +1,95 @@
+# The semantic search and the combined search through the C ABI, C# and Dart, on each runner given.
+# push-checks.yml runs it on Linux and Windows; release.yml runs it on macOS, once before a publish:
+# engine/src has no macOS-only code (`cfg(unix)` runs on Linux too; tantivy has a little, SeforimSemanticSearch
+# some, with a macOS CI of its own), and GitHub gives us 5 macOS runners at a time. A change that may behave differently on a Mac: `gh workflow run semantic-bindings.yml --ref <branch>`.
+name: semantic-bindings
+
+on:
+  workflow_call:
+    inputs:
+      runners:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: runner images (JSON list)
+        default: '["macos-latest"]'
+
+permissions:
+  contents: read
+
+jobs:
+  # SeforimSemanticSearch through se_sss_*: the C# and Dart APIs against the small fixture set
+  # (dev/semantic-test-library, mock embedding), on every desktop OS: the engine built with the test feature
+  # `semantic-test` (the hash stand-in embeds instead of ONNX).
+  sss-bindings:
+    strategy:
+      fail-fast: false
+      matrix: { os: "${{ fromJSON(inputs.runners) }}" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults: { run: { shell: bash } }
+    env:
+      # One package and feature selection for every cargo call below, so they all share one set of
+      # build units: the test steps only run what the build step linked.
+      SSS_CARGO: >-
+        --release --locked --target-dir target/sss-test
+        -p seforim-engine -p semantic-test-library -p engine-tests
+        --no-default-features --features seforim-engine/semantic-test,seforim-engine/faiss,engine-tests/semantic-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-engine-sources-and-faiss
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - uses: dart-lang/setup-dart@v1
+      - name: Build the test library, the fixture and the Rust tests
+        run: |
+          # one call: each program is a fat-LTO link of its own on one core, so they link side by side
+          cargo build $SSS_CARGO --lib --bins --test hybrid --test sss_ffi
+          # --serve: the fixture's stand-in GitHub keeps answering (updates through the host's HTTP)
+          # until the job ends; its JSON is written once the library is built.
+          # The output stays open while it serves (Windows: .NET cannot read a file open for writing),
+          # so the tests read a copy.
+          out="$RUNNER_TEMP/semantic-test-library.out"
+          fixture="$RUNNER_TEMP/semantic-test-library.json"
+          target/sss-test/release/semantic-test-library "$RUNNER_TEMP/semantic-test-library" --serve > "$out" &
+          pid=$!
+          for i in $(seq 300); do
+            kill -0 "$pid" || { echo "::error::the semantic fixture process exited"; exit 1; }
+            if cp "$out" "$fixture" && python -I -m json.tool "$fixture" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          python -I -m json.tool "$fixture" >/dev/null
+          case "$RUNNER_OS" in
+            Windows) lib=seforim_search_native.dll ;;
+            macOS) lib=libseforim_search_native.dylib ;;
+            *) lib=libseforim_search_native.so ;;
+          esac
+          echo "SSS_NATIVE=$(pwd -W 2>/dev/null || pwd)/target/sss-test/release/$lib" >> "$GITHUB_ENV"
+      - name: Rust hybrid search (dev/engine-tests/hybrid.rs)
+        run: SEFORIM_SEMANTIC_TEST_LIBRARY="$RUNNER_TEMP/semantic-test-library.json" cargo test $SSS_CARGO --test hybrid
+      - name: Rust se_sss_* through the C ABI (dev/engine-tests/ffi/sss.rs)
+        run: cargo test $SSS_CARGO --test sss_ffi
+      - name: C# (JSON, then MessagePack)
+        run: |
+          p=kitveihakodesh/demo
+          dotnet build $p -c Release -f net10.0 -p:SeforimFetchPrebuiltNative=false -nologo -v q
+          dotnet run --no-build --project $p -c Release -f net10.0 -- semantic-selftest "$RUNNER_TEMP/semantic-test-library.json" "$SSS_NATIVE"
+          dotnet run --no-build --project $p -c Release -f net10.0 -- semantic-selftest "$RUNNER_TEMP/semantic-test-library.json" "$SSS_NATIVE" --msgpack
+      - name: Dart
+        working-directory: otzaria/demo
+        run: |
+          # the build hook bundles the library built above (source: file) instead of building the
+          # default one, which these tests never load (SEFORIM_SEARCH_NATIVE); the hook's cargo
+          # source runs in otzaria-text and csharp-selftest (push-checks.yml)
+          perl -pi -e 's{source: cargo}{source: file\n      path: "$ENV{SSS_NATIVE}"}' pubspec.yaml
+          grep -A1 'source: file' pubspec.yaml
+          dart pub get >/dev/null
+          SEFORIM_SEMANTIC_TEST_LIBRARY="$RUNNER_TEMP/semantic-test-library.json" SEFORIM_SEARCH_NATIVE="$SSS_NATIVE" dart test test/sss_test.dart -r expanded
+          # seforim.db's zstd through the engine (no system libzstd) and the host's own zstd / sqlite open
+          # (roadmap G11); several databases as one library (G5): on every desktop OS
+          SEFORIM_SEARCH_NATIVE="$SSS_NATIVE" dart test test/zstd_engine_test.dart test/composite_source_test.dart -r expanded

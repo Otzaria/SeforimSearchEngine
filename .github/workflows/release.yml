@@ -13,8 +13,8 @@ on:
   # A manual run with publish false (the default) is a dry run: builds every target, checks each
   # has the semantic search compiled in, makes SHA256SUMS, the pinned hashes file (for v<version>)
   # and the NuGet package, uploads them as the workflow artifact release-dry-run, and has the Dart
-  # build hook download the prebuilt libraries by version from a local mirror on Windows, Linux and
-  # macOS. Publishes nothing: no release, no tag, no pin commit or pull request.
+  # build hook download the prebuilt libraries by version from a local mirror on Windows and Linux
+  # (macOS: job apple builds and loads it through the hook). Publishes nothing: no release, no tag, no pin commit or pull request.
   workflow_dispatch:
     inputs:
       publish:
@@ -111,8 +111,6 @@ jobs:
           - { name: windows-arm64, triple: aarch64-pc-windows-msvc,   os: windows-latest }
           - { name: linux-x64,     triple: x86_64-unknown-linux-gnu,  os: ubuntu-22.04 }
           - { name: linux-arm64,   triple: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { name: macos-x64,     triple: x86_64-apple-darwin,       os: macos-latest }
-          - { name: macos-arm64,   triple: aarch64-apple-darwin,      os: macos-latest }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -159,14 +157,75 @@ jobs:
           name: native-${{ matrix.name }}
           path: out/*
 
+  # Every Apple library, on two macOS runners (we have 5 at a time): one builds both macOS libraries, one
+  # the three iOS ones, each target after the other. The Dart hook builds the macOS arm64 library,
+  # then Dart and load-check exercise that same library before it is published. iOS is required
+  # as the Android builds are (job mobile): a failure is only reported in a dry run with allow_mobile_failure.
+  apple:
+    needs: check
+    continue-on-error: ${{ matrix.name == 'ios' && needs.check.outputs.allow_mobile_failure == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos }
+          - { name: ios }
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      # mobile_faiss false: the iOS engine without its `faiss` feature (semantic search's exact scan)
+      FEATURES: ${{ needs.check.outputs.mobile_faiss != 'true' && '--no-default-features --features onnx' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init engine/tantivy engine/SeforimSemanticSearch
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: "apple-${{ matrix.name }}", save-if: "${{ github.ref == 'refs/heads/master' }}" }
+      - uses: dart-lang/setup-dart@v1
+        if: matrix.name == 'macos'
+        with: { architecture: arm64 }
+      - name: Build and load the macOS arm64 library through the Dart hook
+        if: matrix.name == 'macos'
+        working-directory: otzaria/demo
+        run: |
+          dart pub get >/dev/null
+          dart test test/native_asset_test.dart -r expanded
+          mkdir -p ../../out
+          cp ../../target/release/libseforim_search_native.dylib ../../out/seforim_search_native-macos-arm64.dylib
+      - name: Check and search with the macOS arm64 library
+        if: matrix.name == 'macos'
+        run: |
+          python3 -I -X utf8 dev/release/semantic_included.py out/seforim_search_native-macos-arm64.dylib
+          python3 -I -X utf8 dev/release/load_check.py out/seforim_search_native-macos-arm64.dylib
+      - name: Build macOS x64
+        if: matrix.name == 'macos'
+        run: dev/release/build_apple.sh macos-x64
+      - name: Build iOS
+        if: matrix.name == 'ios'
+        run: dev/release/build_apple.sh ios-arm64 ios_sim-arm64 ios_sim-x64
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: native-apple-${{ matrix.name }}
+          path: out/*
+          overwrite: true
+
+  # The semantic search, C# and Dart on a Mac: once, before a publish (push-checks runs them on Linux and
+  # Windows). After job apple, so that a release holds two macOS runners at most.
+  semantic-macos:
+    needs: [check, apple]
+    if: needs.check.outputs.publish == 'true'
+    uses: ./.github/workflows/semantic-bindings.yml
+    with: { runners: '["macos-latest"]' }
+
   # Each published desktop library is loaded once before a release, on a GitHub-hosted runner
   # of its own OS and CPU, and answers one search through its C ABI (issue #55 item 177, the
   # maintainer's decision: windows-11-arm, ubuntu-24.04-arm and macos-13 for the three that no
   # other job loads; the others on their usual runners). macos-13 got no runner (its job stayed
   # queued for over 50 minutes in run 51638423580: GitHub retired that image), so macOS x64
-  # loads on macos-15-intel, GitHub's x64 macOS image.
+  # loads on macos-15-intel, GitHub's x64 macOS image. macOS arm64 loads in job apple, on the
+  # image it is built on.
   load-check:
-    needs: [check, desktop]
+    needs: [check, desktop, apple]
     strategy:
       fail-fast: false
       matrix:
@@ -175,8 +234,7 @@ jobs:
           - { name: windows-arm64, os: windows-11-arm }
           - { name: linux-x64,     os: ubuntu-22.04 }
           - { name: linux-arm64,   os: ubuntu-24.04-arm }
-          - { name: macos-x64,     os: macos-15-intel }
-          - { name: macos-arm64,   os: macos-latest }
+          - { name: macos-x64,     os: macos-15-intel, artifact: native-apple-macos }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -184,7 +242,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: actions/download-artifact@v4
-        with: { name: "native-${{ matrix.name }}", path: dist }
+        with: { name: "${{ matrix.artifact || format('native-{0}', matrix.name) }}", path: dist }
       - name: load the library and search
         shell: bash
         run: |
@@ -216,9 +274,6 @@ jobs:
           - { name: android-arm64, triple: aarch64-linux-android,   abi: arm64-v8a,   os: ubuntu-latest }
           - { name: android-x64,   triple: x86_64-linux-android,    abi: x86_64,      os: ubuntu-latest }
           - { name: android-arm,   triple: armv7-linux-androideabi, abi: armeabi-v7a, os: ubuntu-latest }
-          - { name: ios-arm64,     triple: aarch64-apple-ios,       os: macos-latest }
-          - { name: ios_sim-arm64, triple: aarch64-apple-ios-sim,   os: macos-latest }
-          - { name: ios_sim-x64,   triple: x86_64-apple-ios,        os: macos-latest }
     runs-on: ${{ matrix.os }}
     env:
       # mobile_faiss false: the engine without its `faiss` feature (semantic search's exact scan)
@@ -229,27 +284,17 @@ jobs:
         with:
           target: ${{ matrix.triple }}
       - run: rustup target add ${{ matrix.triple }}
-      - name: build (android)
-        if: startsWith(matrix.name, 'android')
+      - name: build
         run: |
           # the NDK the prebuilt FAISS was built with (faiss-prebuilt.yml): the default NDK's C++
           # runtime lacks symbols it calls, and the .so then fails to load on a device
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cargo install cargo-ndk --version 4.1.2 --locked
           cargo ndk -t ${{ matrix.abi }} --platform 24 build --release --locked -p seforim-engine $FEATURES
-      - name: build (ios)
-        if: startsWith(matrix.name, 'ios')
-        # One deployment target for rustc and the C code (zstd-sys): without it cc
-        # builds for the runner's SDK and the device link misses ___chkstk_darwin.
-        env: { IPHONEOS_DEPLOYMENT_TARGET: '13.0' }
-        run: cargo build --release --locked -p seforim-engine --target ${{ matrix.triple }} $FEATURES
       - name: collect
         run: |
           mkdir out
           read built rel < <(python3 -I -c "import sys; sys.path.insert(0,'dev/release'); from targets import *; print(built_file('${{ matrix.name }}'), release_file('${{ matrix.name }}'))")
-          if [[ "${{ matrix.name }}" == ios* ]]; then
-            install_name_tool -id "@rpath/$built" "target/${{ matrix.triple }}/release/$built"
-          fi
           cp "target/${{ matrix.triple }}/release/$built" "out/$rel"
           python3 -I -X utf8 dev/release/semantic_included.py "out/$rel" ${{ needs.check.outputs.mobile_faiss != 'true' && '--no-faiss' || '' }}
       - uses: actions/upload-artifact@v4
@@ -258,10 +303,10 @@ jobs:
           path: out/*
 
   release:
-    needs: [check, desktop, load-check, mobile, full-library, cold-start]
-    # mobile's result is success when every build passed, or in a dry run with allow_mobile_failure;
+    needs: [check, desktop, apple, load-check, mobile, semantic-macos, full-library, cold-start]
+    # mobile's and apple's results are success when every build passed, or in a dry run with allow_mobile_failure;
     # the full-library runs must pass before a publish, here or earlier on this commit (skipped in a dry run)
-    if: ${{ !cancelled() && needs.check.result == 'success' && needs.desktop.result == 'success' && needs.load-check.result == 'success' && needs.mobile.result == 'success' && (needs.check.outputs.publish != 'true' || ((needs.full-library.result == 'success' || (needs.full-library.result == 'skipped' && needs.check.outputs.full_library_passed != '')) && (needs.cold-start.result == 'success' || (needs.cold-start.result == 'skipped' && needs.check.outputs.cold_start_passed != '')))) }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.desktop.result == 'success' && needs.load-check.result == 'success' && needs.mobile.result == 'success' && needs.apple.result == 'success' && (needs.check.outputs.publish != 'true' || (needs.semantic-macos.result == 'success' && (needs.full-library.result == 'success' || (needs.full-library.result == 'skipped' && needs.check.outputs.full_library_passed != '')) && (needs.cold-start.result == 'success' || (needs.cold-start.result == 'skipped' && needs.check.outputs.cold_start_passed != '')))) }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.check.outputs.tag }}
@@ -369,10 +414,10 @@ jobs:
   # through the native asset (test/native_asset_test.dart).
   hook-prebuilt:
     needs: [check, release]
-    if: ${{ always() && needs.release.result == 'success' && needs.check.outputs.publish != 'true' }}
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.check.outputs.publish != 'true' }}
     strategy:
       fail-fast: false
-      matrix: { os: [windows-latest, ubuntu-latest, macos-latest] }
+      matrix: { os: [windows-latest, ubuntu-latest] }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
