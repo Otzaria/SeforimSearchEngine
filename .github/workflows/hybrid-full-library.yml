@@ -5,6 +5,8 @@
 # app reads them) and query model for the library's version
 # (installed into the runner's temp folder through the engine's own update API; ONNX Runtime from PyPI).
 # Printed into the log.
+# The engine's library is the one native-windows-dll-per-commit.yml published when the engine sources have not
+# changed since that commit, else it is built here. The vector set's release is checked before anything is built.
 name: hybrid-full-library
 
 on:
@@ -12,24 +14,28 @@ on:
     inputs:
       db_tag:
         description: Otzaria/SeforimLibrary release tag of seforim.db
-        # v43: the newest library version with Otzaria's published daas-p256 vectors (SeforimLibrary
-        # releases vectors-daas-p256-windows-v41 / -v43)
-        default: v43-20261212161059
+        # v44: the only library version whose published vector set this engine can read (keys.olk and
+        # keys.oka: SeforimLibrary release vectors-daas-p256-keyed-v44-20261218123905, issue #55 item 178);
+        # the v41 / v43 sets are in the earlier format
+        default: v44-20261218123905
       page:
         description: first-page size
         default: "50"
       otzaria_rev:
         description: Otzaria/otzaria commit whose assets/semantic/catalog.json names the models
-        default: 79cc0fc5d00de329fbe4ff97fb437f3831b9441e
+        # Otzaria/otzaria#8213 (the app on this engine): the first catalog naming the keyed sets
+        # (vectors-daas-p256-keyed-); Otzaria's dev still names vectors-daas-p256-windows- (2026-12-26)
+        default: 2deef406132866b9757a81426a6b92ef273256b5
       catalog_url:
-        # issue #55 item 178: v44's only vector set with keys.olk is the release
-        # vectors-daas-p256-keyed-v44-20261218123905, a prefix Otzaria's catalog (master, dev on
-        # 2026-12-24) does not name; a catalog naming it runs the v44 set
         description: catalog.json URL instead of Otzaria's at otzaria_rev (empty = Otzaria's)
         default: ""
       extra:
         description: 'fields added to every combined-search request (JSON, e.g. {"otzaria_ranking": true}; its "full_text" and "semantic" objects are merged into its own)'
         default: ""
+      vectors:
+        description: also measure with the published vector set (off = only the measurements with no vector set, for a library version that has no readable set)
+        type: boolean
+        default: true
 
 env:
   OUT: C:/bench
@@ -37,11 +43,12 @@ env:
   SEFORIM_HYBRID_EXTRA: ${{ inputs.extra }}
 
 jobs:
-  db:
+  hybrid:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 20 }
       # which library versions have a vector set the engine can read (keys.olk): the inputs'
       # defaults must name one (issue #55 item 178)
       - name: Otzaria's library and vectors releases
@@ -50,39 +57,70 @@ jobs:
         run: |
           gh api --paginate "repos/Otzaria/SeforimLibrary/releases?per_page=100" \
             --jq '.[] | select(.tag_name | test("^(v[0-9]|vectors-)")) | "RELEASE \(.tag_name) \(if .prerelease then "prerelease " else "" end)keys.olk=\([.assets[].name] | index("keys.olk") != null)"'
+      # The last step needs it: a set that is not there fails the run here, not after the index build
+      - name: The vector set is published in the format the engine reads
+        if: inputs.vectors
+        shell: bash
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          DB_TAG: "${{ inputs.db_tag }}"
+          CATALOG: "${{ inputs.catalog_url || format('https://raw.githubusercontent.com/Otzaria/otzaria/{0}/assets/semantic/catalog.json', inputs.otzaria_rev) }}"
+        run: |
+          prefix="$(curl -fsSL --retry 3 "$CATALOG" | jq -r '.recommended as $r | .profiles[] | select(.id == $r) | .vectorReleasePrefix' | tr -d '\r')"
+          [ -n "$prefix" ] || { echo "::error::$CATALOG names no vectors release prefix"; exit 1; }
+          assets="$(gh release view "$prefix$DB_TAG" -R Otzaria/SeforimLibrary --json assets --jq '.assets[].name')" \
+            || { echo "::error::could not read SeforimLibrary release $prefix$DB_TAG (the catalog's prefix + db_tag)"; exit 1; }
+          for f in keys.olk keys.oka; do
+            grep -qx "$f" <<<"$assets" || {
+              echo "::error::SeforimLibrary release $prefix$DB_TAG has no $f: the engine cannot read it. Pick another db_tag / otzaria_rev, or turn the vectors input off"; exit 1; }
+          done
+          echo "vector set: $prefix$DB_TAG"
+      # native-windows-dll-per-commit.yml builds the library of every master push with the command, runner
+      # and toolchain of the build below: the newest commit whose engine sources equal this one's gives it
+      - name: The engine's library, when it is published
+        id: prebuilt
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir -p target/release
+          dll=target/release/seforim_search_native.dll
+          tools="engine demo"
+          for c in $(git rev-list --first-parent HEAD); do
+            git diff --quiet "$c" HEAD -- engine Cargo.toml Cargo.lock .cargo rust-toolchain.toml dev/faiss-prebuilt \
+              .github/actions/checkout-engine-sources-and-faiss || break
+            if gh release download "native-$c" -R "$GITHUB_REPOSITORY" -p seforim_search_native.dll -D target/release --clobber; then
+              tools="demo"; echo "the library of $c:"; sha256sum "$dll"; break
+            fi
+            rm -f "$dll"
+          done
+          [ "$tools" = demo ] || echo "no published library of these engine sources: built below"
+          echo "tools=$tools" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/checkout-engine-sources-and-faiss
+        if: steps.prebuilt.outputs.tools != 'demo'
+      # push-checks' csharp-selftest job makes the same build: its cache is read, none is written
+      - uses: Swatinem/rust-cache@v2
+        if: steps.prebuilt.outputs.tools != 'demo'
+        with: { shared-key: csharp-selftest, save-if: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.14" }
-      - id: cache
-        uses: actions/cache@v4
-        with:
-          path: C:/bench/data/seforim-schema7.db.zst
-          key: seforim-db-${{ inputs.db_tag }}
-      - name: download seforim.db
-        if: steps.cache.outputs.cache-hit != 'true'
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "10.0.x" }
+      # seforim.db is not cached: a release that splits it (v41, v43, v44) is downloaded whatever the cache
+      # holds, in about 15 s. It downloads and unpacks while the tools build; nothing here is timed.
+      - name: seforim.db, tools and the library index (the app's options, built by the C# demo)
         shell: bash
-        env: { DB_TAG: "${{ inputs.db_tag }}" }
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          DB_TAG: "${{ inputs.db_tag }}"
+          TOOLS: "${{ steps.prebuilt.outputs.tools }}"
         run: |
-          printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "$DB_TAG" > dev/full-library-runs/full-library.local.env
-          dev/full-library-runs/run-all.sh --steps db
-          rm -f /c/bench/data/seforim.db
-
-  hybrid:
-    needs: db
-    runs-on: windows-latest
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@v4
-        with: { submodules: recursive }
-      - uses: ./.github/actions/full-library-setup
-        with: { db_tag: "${{ inputs.db_tag }}" }
-      - name: tools and the library index (the app's options, built by the C# demo)
-        shell: bash
-        run: |
-          cat >> dev/full-library-runs/full-library.local.env <<EOF
-          TOOLS="engine demo"
-          INDEXES="marks"
-          EOF
-          dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes
+          printf 'OUT_DIR=/c/bench\nDB_TAG=%s\nTOOLS="%s"\nINDEXES="marks"\n' "$DB_TAG" "$TOOLS" > dev/full-library-runs/full-library.local.env
+          dev/full-library-runs/run-all.sh --steps detect,db > "$RUNNER_TEMP/db.log" 2>&1 & db=$!
+          tools=0; dev/full-library-runs/run-all.sh --steps build-tools || tools=$?
+          got=0; wait "$db" || got=$?
+          cat "$RUNNER_TEMP/db.log"
+          [ "$tools" = 0 ] && [ "$got" = 0 ] || { echo "::error::tools exit $tools, seforim.db exit $got"; exit 1; }
+          dev/full-library-runs/run-all.sh --steps build-indexes
       - name: lineIndex check, hits checked, first page
         shell: bash
         env: { PAGE: "${{ inputs.page }}" }
@@ -91,7 +129,9 @@ jobs:
             --index C:/bench/indexes/ours-marks \
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
             --page "$PAGE" --segments "$RUNNER_TEMP/segments-index"
+          rm -rf "$RUNNER_TEMP/segments-index"   # room for the vector set
       - name: with Otzaria's vector set and query model
+        if: inputs.vectors
         shell: bash
         env:
           GH_TOKEN: "${{ github.token }}"
