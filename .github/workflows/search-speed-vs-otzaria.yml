@@ -14,7 +14,13 @@
 # commit (Dart and engine only, the same index and runner; the index format must be the same), then a before /
 # after table (`search_speed_by_type.py compare`): a speed change measured in one run. `baseline: head` =
 # the same engine (no second build); with `baseline_dart_args` (e.g. `--no-warm`) the before rows run the Dart
-# demo with those args: a host option's effect measured in one run.
+# demo with those args: a host option's effect measured in one run. A slow old baseline makes a
+# long run by itself: 16 searches and counts per query (3 warm runs), so one query of 1.26 min took 20 min
+# (run 51658920294, 116 min).
+# Everything is built before anything is timed: the engines side by side (each one's fat LTO keeps one core
+# busy), then the indexes one after the other, then the Dart demos around the built engines
+# (build_dart_demo.sh); the timed rows of both engines follow each other with nothing beside them. Otzaria's
+# engine and index are built only when a selected query runs on it. Wrong inputs fail in the first minute.
 # Input `perf` (query or type ids) runs the job `perf` instead: Linux, the same index, each query's first
 # page through the C ABI under `perf record -g` (symbols and frame pointers kept); the heaviest functions
 # are printed into the log (where the time goes, file:function, for the 100 ms rule).
@@ -50,64 +56,105 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
-  db:
+  speed:
     if: inputs.perf == ''
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 355
+    env:
+      QUERIES: dev/full-library-runs/search-speed-by-type-queries.json
+      ONLY: ${{ inputs.only }}
+      BASELINE: ${{ inputs.baseline }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.14" }
-      - id: cache
-        uses: actions/cache@v4
+        with: { submodules: recursive }
+      - name: check the inputs (query ids, the baseline commit)
+        id: plan
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          python -I -X utf8 dev/full-library-runs/search_speed_by_type.py plan "$QUERIES" "$ONLY" | tr -d '\r' | tee -a "$GITHUB_OUTPUT"
+          # the full hash: git fetches no commit by a short one
+          if [ -n "$BASELINE" ] && [ "$BASELINE" != head ]; then
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$BASELINE" --jq .sha)" || { echo "::error::no commit '$BASELINE' in this repo"; exit 1; }
+            echo "baseline_sha=$sha" | tee -a "$GITHUB_OUTPUT"
+          fi
+      # the seforim.db archive: full-library-setup restores it from the cache; put there first if it is gone
+      - id: db
+        uses: actions/cache/restore@v4
         with:
           path: C:/bench/data/seforim-schema7.db.zst
           key: seforim-db-${{ inputs.db_tag }}
-      - name: download seforim.db
-        if: steps.cache.outputs.cache-hit != 'true'
+          lookup-only: true
+      - if: steps.db.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with: { python-version: "3.14" }
+      - name: download seforim.db (not in the cache)
+        if: steps.db.outputs.cache-hit != 'true'
         shell: bash
         run: |
           printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps db
-          rm -f /c/bench/data/seforim.db
-
-  speed:
-    needs: db
-    if: inputs.perf == ''
-    runs-on: windows-latest
-    timeout-minutes: 355
-    steps:
-      - uses: actions/checkout@v4
-        with: { submodules: recursive }
+      - if: steps.db.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:/bench/data/seforim-schema7.db.zst
+          key: seforim-db-${{ inputs.db_tag }}
       - uses: ./.github/actions/full-library-setup
         with: { db_tag: "${{ inputs.db_tag }}" }
       - uses: dart-lang/setup-dart@v1
-      - name: tools and indexes (ours positions + keep marks, Otzaria)
+      - name: engines (ours, the baseline's, Otzaria's), built side by side
         shell: bash
+        env:
+          OTZARIA: ${{ steps.plan.outputs.otzaria }}
+          BASELINE_SHA: ${{ steps.plan.outputs.baseline_sha }}
         run: |
-          cat >> dev/full-library-runs/full-library.local.env <<EOF
-          TOOLS="engine demo otzaria"
-          INDEXES="marks otzaria"
-          EOF
+          names=(); pids=()
+          build() { # <name> <command...>: in the background, its output lines marked [name]
+            local name="$1"; shift
+            ( "$@" 2>&1 | sed -u "s/^/[$name] /" ) &
+            names+=("$name"); pids+=($!)
+          }
+          # from its own folder: its .cargo/config.toml and rust-toolchain.toml
+          baseline_engine() { cd C:/bench/base && CARGO_TARGET_DIR=C:/bench/base-target cargo build --release -p seforim-engine; }
           mkdir -p /c/bench
+          # the same commands as run-all.sh's build-tools, which then finds them built
+          build ours cargo build --release -p seforim-engine
+          if [ "$OTZARIA" = true ]; then
+            build otzaria cargo build --release --manifest-path dev/otzaria-reference-engine/Cargo.toml
+          fi
+          if [ -n "$BASELINE_SHA" ]; then
+            git fetch -q --depth 1 origin "$BASELINE_SHA"
+            git worktree add -q C:/bench/base FETCH_HEAD
+            (cd C:/bench/base && git submodule update --init -q engine/tantivy engine/SeforimSemanticSearch)
+            build baseline baseline_engine
+          fi
+          failed=()
+          for i in "${!pids[@]}"; do wait "${pids[$i]}" || failed+=("${names[$i]}"); done
+          [ ${#failed[@]} = 0 ] || { echo "::error::engine build failed: ${failed[*]}"; exit 1; }
+      - name: C# demo and indexes (ours positions + keep marks, Otzaria)
+        shell: bash
+        env: { OTZARIA: "${{ steps.plan.outputs.otzaria }}" }
+        run: |
+          otz=""; [ "$OTZARIA" != true ] || otz=" otzaria"
+          cat >> dev/full-library-runs/full-library.local.env <<EOF
+          TOOLS="engine demo$otz"
+          INDEXES="marks$otz"
+          EOF
           dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes 2>&1 | tee /c/bench/machine-and-builds.log
-          rc=${PIPESTATUS[0]}
           dev/full-library-runs/run-all.sh --steps detect > /c/bench/machine.txt 2>&1 || true
-          exit $rc
       - name: build summaries (stages, sizes)
         if: always()
         shell: bash
         run: |
           for f in /c/bench/logs/build-*.log; do echo "===== $f"; grep -E 'stage: |index size: |build: |EXIT |^ +\.[a-z]+ +[0-9.]+ MB' "$f" | sed 's/[^ -~]/?/g' || true; done
-      - name: Dart demo (AOT bundle; the engine library from the cargo build above)
+      - name: Dart demos (AOT bundles around the engines built above; ours, the baseline's)
         shell: bash
+        env: { BASELINE_SHA: "${{ steps.plan.outputs.baseline_sha }}" }
         run: |
-          set -o pipefail
-          (cd otzaria && dart pub get >/dev/null)
-          cd otzaria/demo
-          dart pub get >/dev/null
-          dart build cli -t bin/otzaria_demo.dart -o C:/bench/dartcli 2>&1 | tail -20
-          ls C:/bench/dartcli/bundle/bin
+          dev/full-library-runs/build_dart_demo.sh . target/release/seforim_search_native.dll C:/bench/dartcli
+          # the baseline's own Dart demo (its C ABI may differ from this commit's)
+          [ -z "$BASELINE_SHA" ] || dev/full-library-runs/build_dart_demo.sh C:/bench/base C:/bench/base-target/release/seforim_search_native.dll C:/bench/dartcli-base
+          sync || true # the indexes and builds are on the disk before anything is timed
       - name: first-page speed per type (Dart, C#, engine, Otzaria; same runner)
         shell: bash
         # the Dart Library's per-read stages of hits the texts decide (a line regex), in q-<id>-dart.log
@@ -117,11 +164,11 @@ jobs:
           mkdir -p /c/bench/typespeed
           export TYPESPEED_MACHINE="$(grep -E '^(OS|CPU):' /c/bench/machine.txt | tr '\n' ';' | sed 's/[^ -~]/?/g')"
           only=()
-          [ -n "${{ inputs.only }}" ] && only=(--only "${{ inputs.only }}")
+          [ -z "$ONLY" ] || only=(--only "$ONLY")
           python -I -X utf8 dev/full-library-runs/search_speed_by_type.py --lib "$PWD/target/release/seforim_search_native.dll" \
             --index C:/bench/indexes/ours-marks \
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
-            --queries dev/full-library-runs/search-speed-by-type-queries.json --out C:/bench/typespeed \
+            --queries "$QUERIES" --out C:/bench/typespeed \
             --runs "${{ inputs.warm_runs }}" --page "${{ inputs.page }}" \
             --dart C:/bench/dartcli/bundle/bin/otzaria_demo.exe \
             --cs "$PWD/kitveihakodesh/demo/bin/Release/net10.0/SeforimSearch.Demo.exe" \
@@ -133,26 +180,17 @@ jobs:
         env: { SEFORIM_LIBRARY_TIMING: "1" }
         run: |
           set -o pipefail
-          base_lib="$PWD/target/release/seforim_search_native.dll"
-          if [ "${{ inputs.baseline }}" != head ]; then
-            git fetch -q --depth 1 origin "${{ inputs.baseline }}"
-            git worktree add -q C:/bench/base FETCH_HEAD
-            (cd C:/bench/base && git submodule update --init -q engine/tantivy engine/SeforimSemanticSearch)
-            (cd C:/bench/base && CARGO_TARGET_DIR=C:/bench/base-target cargo build -q --release -p seforim-engine)
-          # the baseline's own Dart demo (its C ABI may differ from this commit's)
-          (cd C:/bench/base/otzaria && dart pub get >/dev/null)
-          (cd C:/bench/base/otzaria/demo && dart pub get >/dev/null && dart build cli -t bin/otzaria_demo.dart -o C:/bench/dartcli-base 2>&1 | tail -5)
-            base_lib=C:/bench/base-target/release/seforim_search_native.dll
-          fi
+          base_lib="$PWD/target/release/seforim_search_native.dll"; base_dart=C:/bench/dartcli
+          if [ "$BASELINE" != head ]; then base_lib=C:/bench/base-target/release/seforim_search_native.dll; base_dart=C:/bench/dartcli-base; fi
           only=()
-          [ -n "${{ inputs.only }}" ] && only=(--only "${{ inputs.only }}")
+          [ -z "$ONLY" ] || only=(--only "$ONLY")
           python -I -X utf8 dev/full-library-runs/search_speed_by_type.py --lib "$base_lib" --dart-args="${{ inputs.baseline_dart_args }}" \
             --index C:/bench/indexes/ours-marks \
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
-            --queries dev/full-library-runs/search-speed-by-type-queries.json --out C:/bench/typespeed/baseline \
+            --queries "$QUERIES" --out C:/bench/typespeed/baseline \
             --runs "${{ inputs.warm_runs }}" --page "${{ inputs.page }}" \
-            --dart C:/bench/dartcli-base/bundle/bin/otzaria_demo.exe "${only[@]}" 2>&1 | tee /c/bench/typespeed/baseline.log
-          echo "## before (${{ inputs.baseline }} ${{ inputs.baseline_dart_args }}) / after ($GITHUB_SHA)"
+            --dart "$base_dart/bundle/bin/otzaria_demo.exe" "${only[@]}" 2>&1 | tee /c/bench/typespeed/baseline.log
+          echo "## before ($BASELINE ${{ inputs.baseline_dart_args }}) / after ($GITHUB_SHA)"
           python -I -X utf8 dev/full-library-runs/search_speed_by_type.py compare C:/bench/typespeed/baseline/typespeed.json \
             C:/bench/typespeed/typespeed.json | tee C:/bench/typespeed/before-after.md
       - name: print results into the log
@@ -189,6 +227,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
+      - name: check the input (query ids)
+        run: python3 -I -X utf8 dev/full-library-runs/search_speed_by_type.py plan dev/full-library-runs/search-speed-by-type-queries.json "${{ inputs.perf }}"
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
       - uses: actions/setup-python@v5
         with: { python-version: "3.14" }
@@ -212,11 +252,7 @@ jobs:
           dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes
       - name: Dart demo (requests are built by the Dart simple API)
         run: |
-          set -o pipefail
-          (cd otzaria && dart pub get >/dev/null)
-          cd otzaria/demo
-          dart pub get >/dev/null
-          dart build cli -t bin/otzaria_demo.dart -o /mnt/bench/dartcli 2>&1 | tail -20
+          dev/full-library-runs/build_dart_demo.sh . target/release/libseforim_search_native.so /mnt/bench/dartcli
       - name: first page under perf
         run: |
           set -o pipefail

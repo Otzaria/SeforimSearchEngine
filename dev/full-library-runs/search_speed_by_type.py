@@ -8,6 +8,9 @@ usage:
          [--dart <otzaria_demo exe>] [--cs <SeforimSearch.Demo exe or .dll>]
          [--otz <otzaria-reference-engine exe> --otz-index <dir>] [--only id,id]
   (internal) search_speed_by_type.py engine-one <native lib> <index> <seforim.db> <request.json> <runs> <page>
+  search_speed_by_type.py plan <queries.json> [id,id]
+         (checks the --only ids and prints, as key=value lines, how many queries they pick and whether any
+         of them runs on Otzaria's engine: a run without one needs neither that engine nor its index)
   search_speed_by_type.py compare <before typespeed.json> <after typespeed.json>
          (the same rows on two engines in one run: a before / after table, markdown on stdout)
 
@@ -334,6 +337,29 @@ def report(spec, rows, meta, page):
     return "\n".join(md) + "\n", over
 
 
+def select(spec, only):
+    """Keeps the queries whose id or type id is in `only` (comma separated; empty = all); an id that
+    names nothing is an error."""
+    only = {x.strip() for x in only.split(",")} - {""} if only else set()
+    if not only:
+        return
+    known = {ty["id"] for ty in spec["types"]} | {q["id"] for ty in spec["types"] for q in ty["queries"]}
+    if only - known:
+        sys.exit(f"unknown query or type ids: {', '.join(sorted(only - known))}")
+    for ty in spec["types"]:
+        ty["queries"] = [q for q in ty["queries"] if q["id"] in only or ty["id"] in only]
+    spec["types"] = [ty for ty in spec["types"] if ty["queries"]]
+
+
+def plan(queries, only=""):
+    spec = json.loads(Path(queries).read_text(encoding="utf-8"))
+    select(spec, only)
+    picked = [q for ty in spec["types"] for q in ty["queries"]]
+    print(f"queries={len(picked)}")
+    print(f"otzaria={'true' if any(q.get('otz') is not None for q in picked) else 'false'}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     for a in ("--lib", "--index", "--db", "--queries", "--out"):
@@ -348,11 +374,7 @@ def main():
     o = ap.parse_args()
     out = Path(o.out); out.mkdir(parents=True, exist_ok=True)
     spec = json.loads(Path(o.queries).read_text(encoding="utf-8"))
-    only = set(o.only.split(",")) if o.only else None
-    if only:
-        for ty in spec["types"]:
-            ty["queries"] = [q for q in ty["queries"] if q["id"] in only or ty["id"] in only]
-        spec["types"] = [ty for ty in spec["types"] if ty["queries"]]
+    select(spec, o.only)
     rows, bad = {}, []
     total_q = sum(len(ty["queries"]) for ty in spec["types"])
     n = 0
@@ -443,6 +465,8 @@ def compare(before_json, after_json):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "compare":
         sys.exit(compare(sys.argv[2], sys.argv[3]))
+    if len(sys.argv) > 1 and sys.argv[1] == "plan":
+        sys.exit(plan(*sys.argv[2:4]))
     if len(sys.argv) > 1 and sys.argv[1] == "engine-one":
         a = sys.argv
         sys.exit(engine_one(a[2], a[3], a[4], a[5], int(a[6]), int(a[7])))
