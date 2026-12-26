@@ -60,12 +60,13 @@ jobs:
       # depends on it (4-6 min, inside check.py's first `dart run`).
       - name: Dart packages
         run: |
-          python -I - <<'EOF'
+          python -I - "$(pwd -W)/target/release/seforim_search_native.dll" <<'EOF'
+          import json, sys
           p = 'otzaria/demo/pubspec.yaml'
           s = open(p, encoding='utf-8').read()
           old = '      source: cargo\n'
           assert s.count(old) == 1, 'demo pubspec: no source: cargo user-define'
-          s = s.replace(old, '      source: file\n      path: ../../target/release/seforim_search_native.dll\n')
+          s = s.replace(old, '      source: file\n      path: ' + json.dumps(sys.argv[1]) + '\n')
           open(p, 'w', encoding='utf-8', newline='\n').write(s)
           EOF
           grep -A5 '^hooks:' otzaria/demo/pubspec.yaml
@@ -79,13 +80,15 @@ jobs:
           key: seforim-db-${{ inputs.db_tag }}
       - name: seforim.db
         if: inputs.db_tag != ''
-        env: { GH_TOKEN: "${{ github.token }}" } # the release lookup: without a token GitHub limits it per shared IP
+        env: { GH_TOKEN: "${{ github.token }}", DB_TAG: "${{ inputs.db_tag }}" }
         run: |
-          python -I -X utf8 dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --tag "${{ inputs.db_tag }}" | tail -n1
-          echo "REAL_DB=$(python -I -X utf8 dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" >> "$GITHUB_ENV"
+          python -I -X utf8 dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --tag "$DB_TAG" | tee "$RUNNER_TEMP/seforim-db.log"
+          echo "REAL_DB=$(tail -n1 "$RUNNER_TEMP/seforim-db.log")" >> "$GITHUB_ENV"
       - name: check
+        env: { MAX_BOOKS: "${{ inputs.max_books }}" }
         run: |
-          export SEFORIM_SEARCH_NATIVE="$(pwd -W)/target/release/seforim_search_native.dll"
+          SEFORIM_SEARCH_NATIVE="$(pwd -W)/target/release/seforim_search_native.dll"
+          export SEFORIM_SEARCH_NATIVE
           args=(--work "$RUNNER_TEMP/otz-shared")
-          if [ -n "${REAL_DB:-}" ]; then args+=(--db "$REAL_DB" --max-books "${{ inputs.max_books }}"); fi
+          if [ -n "${REAL_DB:-}" ]; then args+=(--db "$REAL_DB" --max-books "$MAX_BOOKS"); fi
           python -I -X utf8 dev/otzaria-shared-index/check.py "${args[@]}"
