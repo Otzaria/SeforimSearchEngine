@@ -18,14 +18,9 @@ runtime=(vcruntime140.dll vcruntime140_1.dll msvcp140.dll vcomp140.dll)
 
 build() { echo "building $sha: $1"; rm -rf "$dll" vc-runtime; exit 0; }
 
-# Every path is an input unless it is listed here as not one, so a new folder or file means a build.
-# Of dev/ and .github/, the second list is what the build does read: the pinned FAISS, the runtime DLLs'
-# scripts, the workspace members' manifests, the build's own workflow and action.
 same_inputs() {
-  git diff --quiet --ignore-submodules=none "$1" "$2" -- . ':(exclude)otzaria' ':(exclude)kitveihakodesh' \
-    ':(exclude)dev' ':(exclude).github' ':(exclude,glob)*.md' &&
-  git diff --quiet "$1" "$2" -- dev/faiss-prebuilt dev/release/vc_runtime.py dev/release/windows_imports.py \
-    ':(glob)dev/**/Cargo.toml' .github/actions/checkout-engine-sources-and-faiss \
+  dev/release/same_engine_inputs.sh "$1" "$2" &&
+  git diff --quiet "$1" "$2" -- dev/release/vc_runtime.py dev/release/windows_imports.py \
     .github/workflows/native-windows-dll-per-commit.yml
 }
 
@@ -34,20 +29,28 @@ from=""
 for commit in $(git rev-list --first-parent --skip=1 --max-count=50 "$sha"); do
   same_inputs "$commit" "$sha" || build "the library's inputs differ from $commit's"
   # no release (yet), a draft, a lookup error: the commit before it may still have one
-  names="$(gh release view "native-$commit" -R "$REPO" --json isDraft,assets \
-    --jq 'select(.isDraft | not) | .assets[].name' 2>/dev/null)" || continue
+  assets="$(gh api "repos/$REPO/releases/tags/native-$commit" \
+    --jq 'select(.draft | not) | .assets[] | [.name, (.digest // "-")] | @tsv' 2>/dev/null)" || continue
   complete=1
   for f in "$(basename "$dll")" "${runtime[@]}" vc-runtime.sha256; do
-    grep -qx "$f" <<<"$names" || complete=0
+    grep -Fq "$f"$'\t' <<<"$assets" || complete=0
   done
-  [ "$complete" = 1 ] && { from="$commit"; break; }
+  digest="$(awk -F '\t' '$1 == "seforim_search_native.dll" {print $2}' <<<"$assets")"
+  if [ "$complete" = 1 ] && [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    from="$commit"
+    break
+  fi
 done
 [ -n "$from" ] || build "no commit with the same inputs has a complete release yet"
 
 rm -rf "$dll" vc-runtime
 mkdir -p "$(dirname "$dll")" vc-runtime
 gh release download "native-$from" -R "$REPO" -p "$(basename "$dll")" -D "$(dirname "$dll")" || build "download from native-$from failed"
+printf '%s  %s\n' "${digest#sha256:}" "$dll" | sha256sum -c - || build "native-$from's library does not match its published digest"
 gh release download "native-$from" -R "$REPO" "${runtime[@]/#/--pattern=}" --pattern=vc-runtime.sha256 -D vc-runtime || build "download from native-$from failed"
+for f in "${runtime[@]}"; do
+  grep -Eq "^[a-f0-9]{64} [ *]${f//./[.]}[[:space:]]*$" vc-runtime/vc-runtime.sha256 || build "native-$from's runtime manifest lacks $f"
+done
 (cd vc-runtime && tr -d '\r' < vc-runtime.sha256 | sha256sum -c -) || build "native-$from's runtime DLLs do not match their sums"
 
 built="$(python -I - "$dll" <<'EOF' | tr -d '\r'
