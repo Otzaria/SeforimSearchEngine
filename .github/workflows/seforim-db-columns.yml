@@ -1,6 +1,7 @@
 # Manual: reads every published seforim.db (Otzaria/SeforimLibrary library releases) and prints its
 # db_schema_version and book columns, e.g. whether any lacks book.contentHash
-# (dev/release/seforim_db_columns.py). Printed into the log.
+# (dev/release/seforim_db_columns.py). Printed into the log. Only the start of each file is
+# downloaded, where both are; whole_files also downloads, checks and unpacks every file whole.
 name: seforim-db-columns
 
 on:
@@ -9,6 +10,10 @@ on:
       min_tag_version:
         description: only library releases v<N>-... with N at least this
         default: "0"
+      whole_files:
+        description: download, check (sha256) and unpack every file whole (about 50 s per file)
+        type: boolean
+        default: false
 
 jobs:
   columns:
@@ -22,4 +27,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MIN_V: ${{ inputs.min_tag_version }}
-        run: python -I -X utf8 dev/release/seforim_db_columns.py "$RUNNER_TEMP/dbs" --min-tag-version "$MIN_V"
+          WHOLE: ${{ inputs.whole_files && '--whole-files' || '' }}
+        run: python -I -X utf8 dev/release/seforim_db_columns.py "$RUNNER_TEMP/dbs" --min-tag-version "$MIN_V" ${WHOLE:+"$WHOLE"}
