@@ -261,7 +261,7 @@ jobs:
     needs: [check, desktop, load-check, mobile, full-library, cold-start]
     # mobile's result is success when every build passed, or in a dry run with allow_mobile_failure;
     # the full-library runs must pass before a publish, here or earlier on this commit (skipped in a dry run)
-    if: ${{ always() && needs.check.result == 'success' && needs.desktop.result == 'success' && needs.load-check.result == 'success' && needs.mobile.result == 'success' && (needs.check.outputs.publish != 'true' || ((needs.full-library.result == 'success' || (needs.full-library.result == 'skipped' && needs.check.outputs.full_library_passed != '')) && (needs.cold-start.result == 'success' || (needs.cold-start.result == 'skipped' && needs.check.outputs.cold_start_passed != '')))) }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.desktop.result == 'success' && needs.load-check.result == 'success' && needs.mobile.result == 'success' && (needs.check.outputs.publish != 'true' || ((needs.full-library.result == 'success' || (needs.full-library.result == 'skipped' && needs.check.outputs.full_library_passed != '')) && (needs.cold-start.result == 'success' || (needs.cold-start.result == 'skipped' && needs.check.outputs.cold_start_passed != '')))) }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.check.outputs.tag }}

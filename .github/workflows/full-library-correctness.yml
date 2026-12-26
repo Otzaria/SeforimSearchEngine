@@ -10,6 +10,7 @@
 # Result: one artifact `fullrun-report` (logs, parity diffs, hit counts, verification,
 # build reports, regenerated specs, summary.json). Fetch: gh run download <run id> -n fullrun-report
 name: full-library-correctness
+run-name: ${{ toJSON(inputs) }}
 
 # Runs on manual dispatch and inside release.yml before a publish (issue #55 item 185, the
 # maintainer's decision: never per push).

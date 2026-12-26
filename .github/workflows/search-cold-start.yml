@@ -4,6 +4,7 @@
 # empty standby list), cold and warm alternating, 3 rounds each.
 # Results are printed into the job log and the job summary.
 name: search-cold-start
+run-name: ${{ toJSON(inputs) }}
 
 # Runs on manual dispatch and inside release.yml before a publish (issue #55 item 185, the
 # maintainer's decision: never per push).
@@ -38,8 +39,9 @@ jobs:
       - name: build the bench
         run: cargo build --release -p micro-benchmarks --example search_cold_start 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
       - name: build the index
+        env: { LINES: "${{ inputs.lines }}" }
         run: |
-          target/release/examples/search_cold_start build "$RUNNER_TEMP/idx" "${{ inputs.lines || '4000000' }}" 2>&1 | tee index.log
+          target/release/examples/search_cold_start build "$RUNNER_TEMP/idx" "$LINES" 2>&1 | tee index.log
           exit ${PIPESTATUS[0]}
       - name: cold vs warm
         run: |
