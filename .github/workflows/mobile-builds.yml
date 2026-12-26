@@ -12,32 +12,50 @@ on:
 permissions:
   contents: read
 
+# A new run replaces the running one on the same branch: each run needs three macOS runners, and
+# the iOS jobs of overlapping runs only queue behind each other (run 51074951007: up to 8.5 min).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  # The semantic test set (mock embedding, platform-independent files) every smoke test opens;
-  # and a host control: the smoke test against the host's debug library.
+  # The semantic test set (mock embedding, platform-independent files) every smoke test opens. Only
+  # that: the iOS jobs join the macOS queue when it ends.
   test-set:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
-      # Two builds: in one, the library's default `onnx` feature would replace the tool's mock embedding.
-      - name: build the test set tool and the host library
-        run: |
-          cargo build --locked -p semantic-test-library
-          cargo build --locked -p seforim-engine
+      # Built apart from the library: in one build the library's default `onnx` feature would replace
+      # the tool's mock embedding.
+      - name: build the test set tool
+        run: cargo build --locked -p semantic-test-library
       - name: write the test set
         run: |
           target/debug/semantic-test-library "$PWD/sset" > sset.json
           tar -C sset -cf vectors.tar vectors
           du -sh sset/vectors
+      - uses: actions/upload-artifact@v4
+        with: { name: semantic-test-set, path: vectors.tar }
+
+  # The host control: the smoke test against the host's debug library.
+  host-control:
+    needs: test-set
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-engine-sources-and-faiss
+      - name: build the host library
+        run: cargo build --locked -p seforim-engine
+      - uses: actions/download-artifact@v4
+        with: { name: semantic-test-set, path: sset }
+      - run: tar -C sset -xf sset/vectors.tar
       - name: host control smoke test
         run: |
           gcc -O1 -Wall -o smoke-host dev/mobile-smoke/smoke.c -ldl
           mkdir -p scratch
           ./smoke-host "$PWD/target/debug/libseforim_search_native.so" "$PWD/scratch" "$PWD/sset/vectors" | tee smoke-host.log
           grep -q 'SMOKE PASS' smoke-host.log
-      - uses: actions/upload-artifact@v4
-        with: { name: semantic-test-set, path: vectors.tar }
 
   android:
     strategy:
@@ -188,6 +206,7 @@ jobs:
         with: { name: semantic-test-set, path: sset }
       - name: simulator smoke test
         if: matrix.sim != '' && needs.test-set.result == 'success'
+        timeout-minutes: 15
         run: |
           set -o pipefail
           xcrun -sdk iphonesimulator clang -target ${{ matrix.sim }} -O1 -Wall -o smoke dev/mobile-smoke/smoke.c
@@ -197,9 +216,18 @@ jobs:
           d=json.load(sys.stdin)["devices"]
           print(next(x["udid"] for k in sorted(d, reverse=True) if "iOS" in k for x in d[k] if x["name"].startswith("iPhone")))')
           echo "simulator $udid"
-          xcrun simctl boot "$udid" || true
-          xcrun simctl bootstatus "$udid" -b
-          mkdir -p scratch
-          xcrun simctl spawn "$udid" "$PWD/smoke" "$PWD/out/libseforim_search_native.dylib" "$PWD/scratch" "$PWD/sset/vectors" | tee smoke.log
+          smoke() {
+            rm -rf scratch && mkdir scratch
+            xcrun simctl spawn "$@" "$udid" "$PWD/smoke" "$PWD/out/libseforim_search_native.dylib" "$PWD/scratch" "$PWD/sset/vectors" 2>&1 | tee smoke.log
+          }
+          # --standalone runs the program on the simulator's own runtime without booting the device
+          # (a boot and the first spawn after it take 2-3 min); the smoke test uses no system
+          # service. If it does not pass that way, the booted device decides.
+          if ! smoke --standalone || ! grep -q 'SMOKE PASS' smoke.log; then
+            echo "::notice::no pass without a boot: running on the booted simulator"
+            xcrun simctl boot "$udid" || true
+            xcrun simctl bootstatus "$udid" -b
+            smoke
+          fi
           grep '^SEMANTIC_OPEN' smoke.log | sed 's/^/${{ matrix.name }}: /' >> "$GITHUB_STEP_SUMMARY" || true
           grep -q 'SMOKE PASS' smoke.log
