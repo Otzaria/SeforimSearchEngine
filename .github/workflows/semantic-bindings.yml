@@ -31,8 +31,7 @@ jobs:
     timeout-minutes: 90
     defaults: { run: { shell: bash } }
     env:
-      # One package and feature selection for both cargo calls below, so they share one set of
-      # build units: the second only names the test programs the first one linked.
+      # The package and feature selection of the cargo call below.
       SSS_CARGO: >-
         --release --locked --target-dir target/sss-test
         -p seforim-engine -p semantic-test-library -p engine-tests
@@ -54,8 +53,9 @@ jobs:
         run: |
           set -o pipefail
           # One cargo call builds all four targets and reports the test programs' paths.
+          # python3, not python: the macOS images have no `python`.
           cargo build $SSS_CARGO --lib --bins --test hybrid --test sss_ffi --message-format=json-render-diagnostics |
-            python -I dev/release/keep_test_binaries.py dev/.built/semantic-bindings hybrid sss_ffi
+            python3 -I dev/release/keep_test_binaries.py dev/.built/semantic-bindings hybrid sss_ffi
           case "$RUNNER_OS" in
             Windows) files="seforim_search_native.dll semantic-test-library.exe" ;;
             macOS) files="libseforim_search_native.dylib semantic-test-library" ;;
@@ -76,12 +76,12 @@ jobs:
           pid=$!
           for i in $(seq 300); do
             kill -0 "$pid" || { echo "::error::the semantic fixture process exited"; exit 1; }
-            if cp "$out" "$fixture" && python -I -m json.tool "$fixture" >/dev/null 2>&1; then
+            if cp "$out" "$fixture" && python3 -I -m json.tool "$fixture" >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          python -I -m json.tool "$fixture" >/dev/null
+          python3 -I -m json.tool "$fixture" >/dev/null
           case "$RUNNER_OS" in
             Windows) lib=seforim_search_native.dll ;;
             macOS) lib=libseforim_search_native.dylib ;;
