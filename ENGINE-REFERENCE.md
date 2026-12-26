@@ -558,7 +558,10 @@ License: MIT (`LICENSE`, as every crate's `Cargo.toml` declares).
 
 **Per-commit Windows library for submodule hosts.** Every push to master runs
 `.github/workflows/native-windows-dll-per-commit.yml`: it builds `seforim_search_native.dll`
-(windows-x64) and attaches it to the prerelease `native-<full commit sha>`. A host
+(windows-x64) and attaches it to the prerelease `native-<full commit sha>`. A commit that changes
+nothing the library is built from (docs, Dart, C#, tests, other workflows) gets the assets of the
+commit before it instead of the same build again (`dev/release/reuse_windows_dll.sh`, which holds the
+list): its library's `git_sha` is then the earlier commit it was built from. A host
 that holds this repo as a git submodule (KitveiHakodesh) downloads the DLL of its
 pinned commit into `target/release/`, where `KitveiHakodesh.Search.csproj` picks
 it up, with no Rust toolchain: the csproj's `SeforimFetchPrebuiltNative` target does this
