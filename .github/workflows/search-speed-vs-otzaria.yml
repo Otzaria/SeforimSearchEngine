@@ -17,8 +17,8 @@
 # demo with those args: a host option's effect measured in one run. A slow old baseline makes a
 # long run by itself: 16 searches and counts per query (3 warm runs), so one query of 1.26 min took 20 min
 # (run 51658920294, 116 min).
-# Everything is built before anything is timed: the engines side by side (each one's fat LTO keeps one core
-# busy), then the indexes one after the other, then the Dart demos around the built engines
+# Everything is built before anything is timed: the engines side by side (on one CPU type
+# 15.6 min, one after the other 19.3), then the indexes one after the other, then the Dart demos around the built engines
 # (build_dart_demo.sh); the timed rows of both engines follow each other with nothing beside them. Otzaria's
 # engine and index are built only when a selected query runs on it. Wrong inputs fail in the first minute.
 # Input `perf` (query or type ids) runs the job `perf` instead: Linux, the same index, each query's first
@@ -118,7 +118,6 @@ jobs:
           baseline_engine() { cd C:/bench/base && CARGO_TARGET_DIR=C:/bench/base-target cargo build --release -p seforim-engine; }
           mkdir -p /c/bench
           # the same commands as run-all.sh's build-tools, which then finds them built
-          build ours cargo build --release -p seforim-engine
           if [ "$OTZARIA" = true ]; then
             build otzaria cargo build --release --manifest-path dev/otzaria-reference-engine/Cargo.toml
           fi
@@ -126,8 +125,12 @@ jobs:
             git fetch -q --depth 1 origin "$BASELINE_SHA"
             git worktree add -q C:/bench/base FETCH_HEAD
             (cd C:/bench/base && git submodule update --init -q engine/tantivy engine/SeforimSemanticSearch)
+            # the baseline starts from the same restored third-party crates (rust-cache keeps none of the
+            # workspace's own; what cargo finds stale it builds again), copied before our build adds to them
+            [ ! -d target ] || cp -r --preserve=timestamps target C:/bench/base-target || rm -rf C:/bench/base-target
             build baseline baseline_engine
           fi
+          build ours cargo build --release -p seforim-engine
           failed=()
           for i in "${!pids[@]}"; do wait "${pids[$i]}" || failed+=("${names[$i]}"); done
           [ ${#failed[@]} = 0 ] || { echo "::error::engine build failed: ${failed[*]}"; exit 1; }
