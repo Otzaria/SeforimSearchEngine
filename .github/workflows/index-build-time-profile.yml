@@ -42,7 +42,9 @@ jobs:
             dev/otzaria-reference-engine -> target
       - name: builds (timing + CPU sampler)
         shell: bash
+        env: { WINDOWS_BUILDS: "${{ inputs.windows_builds }}" }
         run: |
+          read -r -a windows_builds <<< "$WINDOWS_BUILDS"
           set -u +e +o pipefail
           export SEFORIM_ENGINE_TIMING=1
           DB=C:/bench/data/seforim.db
@@ -50,7 +52,11 @@ jobs:
           OTZ=dev/otzaria-reference-engine/target/release/otzaria-reference-engine.exe
           mkdir -p C:/bench/logs C:/bench/indexes
           nproc; wmic cpu get Name,NumberOfCores,NumberOfLogicalProcessors 2>/dev/null | tr -d '\r' || true
-          for b in ${{ inputs.windows_builds }}; do
+          for b in "${windows_builds[@]}"; do
+            case "$b" in
+              pos|posfixed|marks|otzaria) ;;
+              *) echo "::error::unknown Windows build $b"; exit 1 ;;
+            esac
             rm -rf C:/bench/indexes/*; rm -f C:/bench/sampler.stop
             pwsh -NoProfile -File dev/full-library-runs/cpu_sampler.ps1 -Every 15 > C:/bench/logs/sampler-$b.log 2>&1 &
             sp=$!
@@ -101,7 +107,9 @@ jobs:
           sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-azure linux-tools-generic
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
       - name: builds under perf
+        env: { LINUX_BUILDS: "${{ inputs.linux_builds }}" }
         run: |
+          read -r -a linux_builds <<< "$LINUX_BUILDS"
           set -u +e +o pipefail
           export SEFORIM_ENGINE_TIMING=1 DOTNET_PerfMapEnabled=1
           DB=/mnt/bench/data/seforim.db
@@ -110,12 +118,13 @@ jobs:
           PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -n1); [ -x "$PERF" ] || PERF=perf
           echo "PERF=$PERF" >> "$GITHUB_ENV"
           mkdir -p /mnt/bench/logs /mnt/bench/perf
-          for b in ${{ inputs.linux_builds }}; do
+          for b in "${linux_builds[@]}"; do
             rm -rf /mnt/bench/indexes; mkdir -p /mnt/bench/indexes
             case $b in
               pos) cmd=("$DEMO" build --db "$DB" --index /mnt/bench/indexes/x) ;;
               marks) cmd=("$DEMO" build --db "$DB" --index /mnt/bench/indexes/x --keep-marks) ;;
               otzaria) cmd=("$OTZ" build "$DB" /mnt/bench/indexes/x) ;;
+              *) echo "::error::unknown Linux build $b"; exit 1 ;;
             esac
             echo "== build $b $(date +%T)"; t0=$SECONDS
             "$PERF" record -F 99 -o /mnt/bench/perf/$b.data -- /usr/bin/time -v "${cmd[@]}" 2>&1 | tee /mnt/bench/logs/build-$b.log
@@ -127,8 +136,10 @@ jobs:
           [ "${fail:-0}" = 0 ] || { echo "::error::a build failed: see EXIT in its log"; exit 1; }
       - name: print key results into the log
         if: always()
+        env: { LINUX_BUILDS: "${{ inputs.linux_builds }}" }
         run: |
-          for b in ${{ inputs.linux_builds }}; do
+          read -r -a linux_builds <<< "$LINUX_BUILDS"
+          for b in "${linux_builds[@]}"; do
             f=/mnt/bench/logs/build-$b.log
             echo "===== $f"; grep -vE '^  indexed ' "$f" | sed 's/[^ -~]/?/g' | tail -n 70
             d=/mnt/bench/perf/$b.data; [ -f "$d" ] || continue

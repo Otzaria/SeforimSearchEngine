@@ -35,9 +35,12 @@ jobs:
       linux: "${{ steps.v.outputs.linux }}"
     steps:
       - id: v
+        env: { WINDOWS_VARIANTS: "${{ inputs.windows_variants }}", LINUX_VARIANTS: "${{ inputs.linux_variants }}" }
         run: |
-          echo "windows=$(for v in ${{ inputs.windows_variants }}; do echo "$v"; done | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
-          echo "linux=$(for v in ${{ inputs.linux_variants }}; do echo "$v"; done | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+          read -r -a windows_variants <<< "$WINDOWS_VARIANTS"
+          read -r -a linux_variants <<< "$LINUX_VARIANTS"
+          echo "windows=$(for v in "${windows_variants[@]}"; do echo "$v"; done | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+          echo "linux=$(for v in "${linux_variants[@]}"; do echo "$v"; done | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
 
   windows:
     needs: plan
