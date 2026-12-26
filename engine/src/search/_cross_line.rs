@@ -120,9 +120,9 @@ pub(crate) struct CrossInput<'a> {
     /// segment's doc order is the position order); None: every line.
     pub range: Option<(u64, u64)>,
     /// Per segment the doc ranges holding every line `L` that `books` admits
-    /// (sorted, disjoint): the candidates outside them are jumped over. None:
-    /// not known, every line is checked.
-    pub docs: Option<&'a crate::search::searcher::SegmentRanges>,
+    /// (sorted, disjoint): the candidates outside them are jumped over. A
+    /// segment's None: every line of it.
+    pub docs: &'a crate::search::searcher::SegmentRanges,
 }
 
 /// What the cross-line pass needs from the index (owned, so a streaming
@@ -140,6 +140,8 @@ pub(crate) struct CrossIndex {
     pub decide: bool,
     /// The index's kept boundary docs.
     pub boundary: Arc<BoundaryDocs>,
+    /// Counts the candidate lines gone over (`LineIndex::docs_visited`).
+    pub visited: Arc<AtomicU64>,
 }
 
 impl CrossIndex {
@@ -167,6 +169,7 @@ impl CrossIndex {
             positions: index.options.positions,
             decide,
             boundary: index.boundary_docs.clone(),
+            visited: index.docs_visited.clone(),
         })
     }
 }
@@ -727,7 +730,7 @@ impl Way {
         let mut opened = Vec::with_capacity(segments.len());
         let mut size = vec![0u64; k];
         // (a pair is found from its `L`: a segment with no searched line needs no postings)
-        let searched = |ord: usize| pass.input.docs.is_none_or(|d| d[ord].as_ref().is_none_or(|r| !r.is_empty()));
+        let searched = |ord: usize| pass.input.docs[ord].as_ref().is_none_or(|r| !r.is_empty());
         for (ord, segment) in segments.iter().enumerate() {
             if !searched(ord) {
                 opened.push(None);
@@ -815,7 +818,7 @@ impl Way {
                 doc = candidates.seek(lo);
             }
             // the searched doc ranges, the one at `doc` or after it
-            let ranges = pass.input.docs.and_then(|d| d[ord].as_deref());
+            let ranges = pass.input.docs[ord].as_deref();
             let mut at = ranges.map_or(0, |r| r.partition_point(|r| r.1 < doc));
             let mut seen = 0u32;
             while doc != TERMINATED {
@@ -858,6 +861,7 @@ impl Way {
                 }
                 doc = candidates.advance();
             }
+            pass.ix.visited.fetch_add(u64::from(seen), std::sync::atomic::Ordering::Relaxed);
         }
         Ok(out)
     }

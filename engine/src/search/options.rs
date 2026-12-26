@@ -177,10 +177,11 @@ pub struct SearchOptions {
     /// Filtered search by lines of a book (an in-book search): inclusive
     /// `(book_id, first_line, last_line)` ranges, a line counted from 0 in
     /// its book's position order (a library book: seforim.db's `lineIndex`;
-    /// a user document: its line). The index resolves them into position
-    /// ranges over itself and its attached peers before the search
-    /// ([`crate::LineIndex::search_options`] and the other `*_options`
-    /// calls), so `max_hits` and paging count only lines in range. ANDed
+    /// a user document: its line). The index resolves them into positions of
+    /// each book (`SearchRequest::book_ranges`) over itself and its attached
+    /// peers before the search ([`crate::LineIndex::search_options`] and the
+    /// other `*_options` calls), so `max_hits` and paging count only lines in
+    /// range; a range past its book's end holds no other book's line. ANDed
     /// with `books` and `position_ranges`; a book with no live line, or an
     /// empty list, gives no hits. None = no line filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,6 +947,7 @@ impl SearchOptions {
             proximity: None,
             books: self.books.clone(),
             position_ranges: self.position_ranges.clone(),
+            book_ranges: None,
             skip_positions: self.skip_positions.clone(),
             decline_over_cap: self.decline_over_cap,
             cap_in_scope: self.cap_in_scope,
@@ -2049,6 +2051,14 @@ pub struct SearchRequest {
     /// come in any order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_ranges: Option<Vec<(u64, u64)>>,
+    /// [`SearchOptions::line_ranges`] as the index resolved them: inclusive
+    /// `(book_id, first, last)` catalog positions, each limiting only its own
+    /// book (another book's lines may share the positions until a repack).
+    /// Only lines inside a range of their book come back (an empty list = no
+    /// hits); ANDed with `books` and `position_ranges`. Not part of the JSON
+    /// request (a host gives `line_ranges`).
+    #[serde(skip)]
+    pub book_ranges: Option<Vec<(u64, u64, u64)>>,
     /// Catalog positions the caller already holds (FtsLib's `skipPositions`,
     /// `FtsPositionSet`): a line at a set position is no hit, checked with
     /// the book filter and the ranges. A search whose settings were loosened
@@ -2120,7 +2130,7 @@ pub struct SearchRequest {
     /// proximity do not apply (as Otzaria); phrase alternatives still add
     /// their own lines; `cross_line` has no meaning here and is ignored.
     /// With `books` a section's lines are those in the books given (give a
-    /// notes book with its book); with `position_ranges`, those in a range and
+    /// notes book with its book); with `position_ranges` or `book_ranges`, those in a range and
     /// the ones a range's edge cuts off the section. The same for the negative
     /// scope (`ExcludeSpec::same_section`).
     /// Needs an index with section ids.
@@ -2268,6 +2278,7 @@ impl Default for SearchRequest {
             required_phrase_gaps: Vec::new(),
             books: None,
             position_ranges: None,
+            book_ranges: None,
             skip_positions: None,
             decline_over_cap: false,
             cap_in_scope: false,

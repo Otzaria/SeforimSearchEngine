@@ -120,48 +120,57 @@ pub(crate) type OrderGroups = std::collections::VecDeque<OrderGroup>;
 /// scorer and collector, joined in doc order; `first`, a scorer the walks already ran in, takes
 /// the first range (else it is built here, before the fan-out: a walk's capped term set,
 /// computed by the weight's first scorer, is then computed once, not by every range at once).
+/// `docs`: the segment's docs that can hold a hit ([`LineIndex::scope_doc_ranges`]; None: all):
+/// no other is read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_segment(
     weight: &dyn tantivy::query::Weight,
     segment: &SegmentReader,
     ord: SegmentOrdinal,
     collector: &PlacedCollector,
     start: DocId,
+    docs: Option<&[(DocId, DocId)]>,
     cancel: Option<&CancelToken>,
     first: Option<Box<dyn tantivy::query::Scorer>>,
 ) -> Result<(Vec<PlacedHit>, Vec<DocId>)> {
     use rayon::prelude::*;
     let pool = crate::search::searcher::pool::search_pool();
-    let ranges = parallel_ranges(start, segment.max_doc());
+    let ranges = scan_parts(start, segment.max_doc(), docs);
     let first = match first {
         Some(scorer) => scorer,
         None => pool.install(|| weight.scorer(segment, 1.0))?,
     };
     let first = std::sync::Mutex::new(Some(first));
-    let range = |i: usize, lo: DocId, hi: DocId| -> Result<(Vec<PlacedHit>, Vec<DocId>)> {
+    let range = |i: usize, (lo, hi, docs): &ScanPart| -> Result<(Vec<PlacedHit>, Vec<DocId>)> {
+        let (lo, hi) = (*lo, *hi);
         let mut child = collector.for_segment(ord, segment)?;
         let built = if i == 0 { first.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
-        let mut scorer = match built {
+        let scorer = match built {
             Some(scorer) => scorer,
             None => weight.scorer(segment, 1.0)?,
         };
+        let mut scorer = streamed_hits::over(scorer, docs.as_ref());
         if scorer.doc() < lo {
             scorer.seek(lo);
         }
+        let mut visited = 0u64;
         drain_alive(scorer.as_mut(), segment.alive_bitset(), cancel, |doc, alive| {
             if doc >= hi {
                 return std::ops::ControlFlow::Break(());
             }
+            visited += 1;
             if alive {
                 child.collect(doc, 0.0);
             }
             std::ops::ControlFlow::Continue(())
         })?;
+        collector.visited.fetch_add(visited, std::sync::atomic::Ordering::Relaxed);
         Ok(child.drain())
     };
     let parts: Vec<Result<(Vec<PlacedHit>, Vec<DocId>)>> = if ranges.len() > 1 {
-        pool.install(|| ranges.par_iter().enumerate().map(|(i, &(lo, hi))| range(i, lo, hi)).collect())
+        pool.install(|| ranges.par_iter().enumerate().map(|(i, part)| range(i, part)).collect())
     } else {
-        vec![range(0, ranges[0].0, ranges[0].1)]
+        ranges.iter().map(|part| range(0, part)).collect()
     };
     let (mut hits, mut docs) = (Vec::new(), Vec::new());
     for part in parts {
@@ -172,16 +181,32 @@ pub(crate) fn collect_segment(
     Ok((hits, docs))
 }
 
-/// The doc ranges `[start, max_doc)` is collected or counted in: 2 per
-/// search-pool thread when the segment is large and there are several
-/// threads, else one.
-fn parallel_ranges(start: DocId, max_doc: DocId) -> Vec<(DocId, DocId)> {
+/// A part of a segment's scan: `[lo, hi)` and, for a search limited to some docs, the ranges of
+/// them in it (inclusive, sorted, disjoint; the docs between them are jumped over).
+pub type ScanPart = (DocId, DocId, Option<Vec<(DocId, DocId)>>);
+
+/// The parts a segment's docs from `start` on are collected or counted in: 2 per search-pool
+/// thread when there are many docs to read and several threads, else one. `docs`: the only ones
+/// to read (none: no part). (Public for the tests.)
+#[doc(hidden)]
+pub fn scan_parts(start: DocId, max_doc: DocId, docs: Option<&[(DocId, DocId)]>) -> Vec<ScanPart> {
     let threads = crate::search::searcher::pool::search_pool().current_num_threads() as u32;
-    if threads > 1 && max_doc.saturating_sub(start) as usize >= PARALLEL_COLLECT_MIN_DOCS {
-        let span = (max_doc - start).div_ceil(threads * 2);
-        (0..threads * 2).map(|i| (start + i * span, (start + (i + 1) * span).min(max_doc))).filter(|(lo, hi)| lo < hi).collect()
+    let parts = if threads > 1 { threads * 2 } else { 1 };
+    if let Some(docs) = docs {
+        let left: Vec<(DocId, DocId)> = docs.iter().filter(|r| r.1 >= start).map(|&(lo, hi)| (lo.max(start), hi)).collect();
+        return same_section::parts_of(&left, parts as usize)
+            .into_iter()
+            .filter_map(|part| Some((part.first()?.0, part.last()?.1 + 1, Some(part))))
+            .collect();
+    }
+    if parts > 1 && max_doc.saturating_sub(start) as usize >= PARALLEL_COLLECT_MIN_DOCS {
+        let span = (max_doc - start).div_ceil(parts);
+        (0..parts)
+            .map(|i| (start + i * span, (start + (i + 1) * span).min(max_doc), None))
+            .filter(|(lo, hi, _)| lo < hi)
+            .collect()
     } else {
-        vec![(start, max_doc)]
+        vec![(start, max_doc, None)]
     }
 }
 
@@ -955,30 +980,50 @@ impl SearchResult {
 
 // ── Hit scope: the book filter and the position ranges ───────────────
 
-/// The positions inside one range of `a` and one of `b` (inclusive ranges, any order).
-fn intersect_position_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
-    for &(a0, a1) in a {
-        for &(b0, b1) in b {
-            let (lo, hi) = (a0.max(b0), a1.min(b1));
-            if lo <= hi {
-                out.push((lo, hi));
-            }
+/// The catalog positions a search is limited to.
+#[derive(Debug, Clone, Default)]
+enum Positions {
+    #[default]
+    Any,
+    /// Inside one of these ranges (inclusive, sorted, apart), whatever the book.
+    In(Vec<(u64, u64)>),
+    /// A line inside one of its own book's ranges (each book's as in [`Positions::In`]): two
+    /// books' positions may overlap until a repack, so a range never stands without its book.
+    /// Shared: every group of a generation order holds it.
+    OfBooks(Arc<std::collections::HashMap<u64, Vec<(u64, u64)>>>),
+}
+
+/// `ranges` (inclusive) sorted, the empty ones dropped, those that overlap or touch joined.
+fn apart(ranges: impl IntoIterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = ranges.into_iter().filter(|(a, b)| a <= b).collect();
+    v.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match merged.last_mut() {
+            Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
         }
     }
-    out
+    merged
+}
+
+/// Whether `position` is in one of `ranges` ([`apart`]).
+fn within(ranges: &[(u64, u64)], position: u64) -> bool {
+    let i = ranges.partition_point(|&(first, _)| first <= position);
+    i > 0 && ranges[i - 1].1 >= position
 }
 
 /// Which lines a search may return: the book filter (`books`) and the
-/// catalog-position ranges (`position_ranges`) together. One check per
-/// doc, shared by the collector, the cross-line pass and the line regex.
+/// catalog positions (`position_ranges`, or a book's own: `book_ranges`)
+/// together. One check per doc, shared by the collector, the cross-line
+/// pass, the line regex and the combined search.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HitScope {
+    /// (With [`Positions::OfBooks`]: books it has ranges of only.)
     books: Option<std::collections::HashSet<u64>>,
     /// Positions the caller already holds (`SearchRequest::skip_positions`).
     skip: Option<PositionSet>,
-    /// Sorted by start, overlapping ranges merged.
-    ranges: Option<Vec<(u64, u64)>>,
+    positions: Positions,
 }
 
 /// A set of catalog positions as a bitmap (FtsLib's `FtsPositionSet`):
@@ -1054,32 +1099,49 @@ impl SetSnapshot {
 impl HitScope {
     /// The scope of `request`; None when it restricts nothing.
     pub(crate) fn of(request: &SearchRequest) -> Option<Arc<HitScope>> {
-        let mut scope = Self::new(request.books.as_deref(), request.position_ranges.as_deref());
-        if let Some(skip) = &request.skip_positions {
-            let mut s = scope.map(|s| Arc::try_unwrap(s).unwrap_or_else(|a| (*a).clone())).unwrap_or_default();
-            s.skip = Some(skip.clone());
-            scope = Some(Arc::new(s));
+        Self::build(request.books.as_deref(), request)
+    }
+
+    /// `request`'s limits on the positions alone, its book filter left out; None without one.
+    pub(crate) fn positions_of(request: &SearchRequest) -> Option<Arc<HitScope>> {
+        Self::build(None, request)
+    }
+
+    fn build(books: Option<&[u64]>, request: &SearchRequest) -> Option<Arc<HitScope>> {
+        let ranges = request.position_ranges.as_deref();
+        if books.is_none() && ranges.is_none() && request.book_ranges.is_none() && request.skip_positions.is_none() {
+            return None;
         }
-        scope
+        let mut scope = Self::new_in(books, ranges);
+        scope.skip = request.skip_positions.clone();
+        if let Some(own) = &request.book_ranges {
+            let mut by: std::collections::HashMap<u64, Vec<(u64, u64)>> = Default::default();
+            for &(book, first, last) in own.iter().filter(|r| scope.books.as_ref().is_none_or(|b| b.contains(&r.0))) {
+                by.entry(book).or_default().push((first, last));
+            }
+            for own in by.values_mut() {
+                *own = apart(std::mem::take(own));
+                if let Positions::In(ranges) = &scope.positions {
+                    *own = intersect_ranges(own, ranges);
+                }
+            }
+            by.retain(|_, own| !own.is_empty());
+            scope.books = Some(by.keys().copied().collect());
+            scope.positions = Positions::OfBooks(Arc::new(by));
+        }
+        Some(Arc::new(scope))
     }
 
     pub(crate) fn new(books: Option<&[u64]>, ranges: Option<&[(u64, u64)]>) -> Option<Arc<HitScope>> {
-        if books.is_none() && ranges.is_none() {
-            return None;
+        (books.is_some() || ranges.is_some()).then(|| Arc::new(Self::new_in(books, ranges)))
+    }
+
+    fn new_in(books: Option<&[u64]>, ranges: Option<&[(u64, u64)]>) -> HitScope {
+        HitScope {
+            books: books.map(|b| b.iter().copied().collect()),
+            skip: None,
+            positions: ranges.map_or(Positions::Any, |r| Positions::In(apart(r.iter().copied()))),
         }
-        let ranges = ranges.map(|r| {
-            let mut v: Vec<(u64, u64)> = r.iter().copied().filter(|(a, b)| a <= b).collect();
-            v.sort_unstable();
-            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(v.len());
-            for (a, b) in v {
-                match merged.last_mut() {
-                    Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
-                    _ => merged.push((a, b)),
-                }
-            }
-            merged
-        });
-        Some(Arc::new(HitScope { books: books.map(|b| b.iter().copied().collect()), skip: None, ranges }))
     }
 
     /// The check reads the hit's book id (a book filter).
@@ -1089,12 +1151,16 @@ impl HitScope {
 
     /// The check reads the hit's position (position ranges).
     fn reads_position(&self) -> bool {
-        self.ranges.is_some() || self.skip.is_some()
+        !matches!(self.positions, Positions::Any) || self.skip.is_some()
     }
 
-    /// The position ranges, sorted by start, apart (none: no such limit).
-    pub(crate) fn position_ranges(&self) -> &[(u64, u64)] {
-        self.ranges.as_deref().unwrap_or_default()
+    /// The position ranges, each with the book it is of (None: any book's lines).
+    pub(crate) fn position_ranges(&self) -> Vec<(Option<u64>, (u64, u64))> {
+        match &self.positions {
+            Positions::Any => Vec::new(),
+            Positions::In(ranges) => ranges.iter().map(|&r| (None, r)).collect(),
+            Positions::OfBooks(by) => by.iter().flat_map(|(&b, own)| own.iter().map(move |&r| (Some(b), r))).collect(),
+        }
     }
 
     /// True when a line of `book_id` at `position` is in scope.
@@ -1105,22 +1171,18 @@ impl HitScope {
         if self.skip.as_ref().is_some_and(|s| s.contains(position)) {
             return false;
         }
-        match &self.ranges {
-            None => true,
-            Some(r) => {
-                let i = r.partition_point(|&(first, _)| first <= position);
-                i > 0 && r[i - 1].1 >= position
-            }
+        match &self.positions {
+            Positions::Any => true,
+            Positions::In(ranges) => within(ranges, position),
+            Positions::OfBooks(by) => by.get(&book_id).is_some_and(|own| within(own, position)),
         }
     }
 }
 
-/// The parts of `a` inside `b` (both sorted by start after this sorts them).
-fn intersect_ranges(mut a: Vec<(DocId, DocId)>, mut b: Vec<(DocId, DocId)>) -> Vec<(DocId, DocId)> {
-    a.sort_unstable();
-    b.sort_unstable();
+/// The parts of `a` inside `b` (inclusive ranges; `b` sorted and apart).
+fn intersect_ranges<T: Copy + Ord>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut out = Vec::new();
-    for &(x0, x1) in &a {
+    for &(x0, x1) in a {
         let from = b.partition_point(|&(_, y1)| y1 < x0);
         for &(y0, y1) in &b[from..] {
             if y0 > x1 {
@@ -1228,6 +1290,8 @@ pub(crate) struct PlacedCollector {
     pub(crate) after: Option<u64>,
     /// Counts the hits taken (`LineIndex::hits_read`).
     pub(crate) read: Arc<std::sync::atomic::AtomicU64>,
+    /// Counts the docs the collecting scans went over (`LineIndex::docs_visited`).
+    pub(crate) visited: Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub(crate) struct PlacedSegmentCollector {
@@ -1528,23 +1592,34 @@ impl LineIndex {
 
     /// [`Self::scope_doc_ranges`] with the segment's book map (needed when `scope` names books).
     fn scope_doc_ranges_in(&self, segment: &SegmentReader, scope: &HitScope, map: Option<&BookDocs>) -> Result<Vec<(DocId, DocId)>> {
-        let max_doc = segment.max_doc();
-        let mut out: Vec<(DocId, DocId)> = Vec::new();
-        if let (Some(books), Some(map)) = (&scope.books, map) {
-            out.extend(books.iter().filter_map(|b| map.get(b).copied()));
-        } else {
-            out.push((0, max_doc.saturating_sub(1)));
-        }
-        if let Some(ranges) = &scope.ranges {
-            let mut by_position = Vec::with_capacity(ranges.len());
+        // the docs whose position is in each range
+        let placed = |ranges: &[(u64, u64)]| -> Result<Vec<(DocId, DocId)>> {
+            let mut out = Vec::with_capacity(ranges.len());
             for &(first, last) in ranges {
                 let a = if first == 0 { 0 } else { self.first_doc_after(segment, first - 1)? };
                 let b = self.first_doc_after(segment, last)?;
                 if a < b {
-                    by_position.push((a, b - 1));
+                    out.push((a, b - 1));
                 }
             }
-            out = intersect_ranges(out, by_position);
+            Ok(out)
+        };
+        let mut out: Vec<(DocId, DocId)> = Vec::new();
+        match (&scope.books, map) {
+            (Some(books), Some(map)) => {
+                for (book, &span) in books.iter().filter_map(|b| Some((b, map.get(b)?))) {
+                    match &scope.positions {
+                        Positions::OfBooks(by) => {
+                            out.extend(intersect_ranges(&[span], &placed(by.get(book).map_or(&[][..], Vec::as_slice))?));
+                        }
+                        _ => out.push(span),
+                    }
+                }
+            }
+            _ => out.push((0, segment.max_doc().saturating_sub(1))),
+        }
+        if let Positions::In(ranges) = &scope.positions {
+            out = intersect_ranges(&out, &placed(ranges)?);
         }
         Ok(merge_ranges(out))
     }
@@ -1679,7 +1754,7 @@ impl LineIndex {
             let own = HitScope {
                 books: Some(books),
                 skip: scope.and_then(|s| s.skip.clone()),
-                ranges: scope.and_then(|s| s.ranges.clone()),
+                positions: scope.map_or(Positions::Any, |s| s.positions.clone()),
             };
             let ranges = segments
                 .iter()
@@ -1757,7 +1832,7 @@ impl LineIndex {
     }
 
     /// `options` as this index's request: [`SearchOptions::to_request`] with
-    /// its `line_ranges` resolved into position ranges (and books) over this
+    /// its `line_ranges` resolved into each book's positions over this
     /// index and its attached peers, as they are now.
     pub(crate) fn request_of(&self, options: &SearchOptions) -> Result<SearchRequest> {
         let mut request = options.to_request(self.options.keep_marks)?;
@@ -1767,10 +1842,10 @@ impl LineIndex {
         Ok(request)
     }
 
-    /// `(book, first_line, last_line)` ranges as positions: each book's least live position
-    /// (this index first, then each peer: the index that holds it) plus the line numbers. The
-    /// result is ANDed with the request's `position_ranges` and its `books`, so the filter is
-    /// exact even where two books' positions overlap (until a per-book update's repack).
+    /// `(book, first_line, last_line)` ranges as positions of each book
+    /// ([`SearchRequest::book_ranges`]): the book's least live position (this index first, then
+    /// each peer: the index that holds it) plus the line numbers. A book with no live line has
+    /// none.
     fn resolve_line_ranges(&self, lines: &[(u64, u64, u64)], request: &mut SearchRequest) -> Result<()> {
         let snapshot = self.set_snapshot();
         let books: std::collections::HashSet<u64> = lines.iter().map(|l| l.0).collect();
@@ -1781,21 +1856,12 @@ impl LineIndex {
                 first.entry(book).or_insert(position);
             }
         }
-        let ranges: Vec<(u64, u64)> = lines
+        let ranges = lines
             .iter()
             .filter(|&&(_, a, b)| a <= b)
-            .filter_map(|&(book, a, b)| first.get(&book).map(|&f| (f.saturating_add(a), f.saturating_add(b))))
+            .filter_map(|&(book, a, b)| first.get(&book).map(|&f| (book, f.saturating_add(a), f.saturating_add(b))))
             .collect();
-        request.position_ranges = Some(match request.position_ranges.take() {
-            None => ranges,
-            Some(old) => intersect_position_ranges(&old, &ranges),
-        });
-        let mut wanted: Vec<u64> = match request.books.take() {
-            None => books.into_iter().collect(),
-            Some(old) => old.into_iter().filter(|b| books.contains(b)).collect(),
-        };
-        wanted.sort_unstable();
-        request.books = Some(wanted);
+        request.book_ranges = Some(ranges);
         Ok(())
     }
 
@@ -1842,6 +1908,40 @@ impl LineIndex {
             }
         }
         Ok(out)
+    }
+
+    /// The books of THIS index (in `searcher`) with a live line at a position `scope` admits;
+    /// None when it limits no position.
+    pub(crate) fn books_in_scope(
+        &self,
+        scope: &HitScope,
+        searcher: &tantivy::Searcher,
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
+        let by = match &scope.positions {
+            Positions::Any => return Ok(None),
+            Positions::In(ranges) => return Ok(Some(self.books_in_ranges(ranges, searcher)?)),
+            Positions::OfBooks(by) => by,
+        };
+        let mut out = std::collections::HashSet::new();
+        for segment in searcher.segment_readers() {
+            let map = self.book_docs(searcher, segment)?;
+            let book_col = crate::index::lines::fast_u64(segment, self.fields.book_id)?;
+            for (&book, own) in by.iter().filter(|(b, _)| map.contains_key(*b)) {
+                if out.contains(&book) {
+                    continue;
+                }
+                let one = HitScope {
+                    books: Some([book].into()),
+                    skip: None,
+                    positions: Positions::OfBooks(Arc::new([(book, own.clone())].into())),
+                };
+                let docs = self.scope_doc_ranges_in(segment, &one, Some(&*map))?;
+                if docs.iter().any(|&(a, b)| (a..=b).any(|d| !segment.is_deleted(d) && book_col.first(d) == Some(book))) {
+                    out.insert(book);
+                }
+            }
+        }
+        Ok(Some(out))
     }
 
     /// Tests only: [`Self::books_in_ranges`] on the index's current view.
@@ -3244,6 +3344,7 @@ impl LineIndex {
             keep_docs: relevance || bm25_scoring || self.options.positions,
             after: request.after_position,
             read: self.hits_read.clone(),
+            visited: self.docs_visited.clone(),
         };
         // Totals only (`LineIndex::count`): when the query alone decides every
         // hit, its docs are counted per book as the scorer yields them.
@@ -3305,6 +3406,9 @@ impl LineIndex {
             let segment = &searcher.segment_readers()[0];
             ahead = Some(crate::search::searcher::pool::search_pool().install(|| weight.scorer(segment, 1.0))?);
         }
+        // The docs a search that is not streamed from its scorers reads, in-line and across lines:
+        // the searched books' and positions' alone (a streamed one's groups have theirs).
+        let read_docs = if scan.is_none() { self.scope_group(&searcher, books.as_ref())?.ranges } else { Vec::new() };
         for (ord, segment) in searcher.segment_readers().iter().enumerate().filter(|_| scan.is_none() && ahead.is_none()) {
             CancelToken::check(cancel.as_ref())?;
             // A resume on a position-sorted segment starts at the first doc
@@ -3316,11 +3420,13 @@ impl LineIndex {
             if start >= segment.max_doc() && start > 0 {
                 continue;
             }
-            // a large segment: its doc ranges collected in parallel, each with
-            // its own scorer and collector, joined in doc order
+            // a large segment, or some of its docs alone: collected in doc ranges
+            // (many docs in parallel, each part with its own scorer and
+            // collector), joined in doc order
+            let docs = read_docs[ord].as_deref();
             let threads = crate::search::searcher::pool::search_pool().current_num_threads();
-            if threads > 1 && (segment.max_doc() - start) as usize >= PARALLEL_COLLECT_MIN_DOCS {
-                let (got, docs) = collect_segment(weight.as_ref(), segment, ord as SegmentOrdinal, &collector, start, cancel.as_ref(), None)?;
+            if docs.is_some() || (threads > 1 && (segment.max_doc() - start) as usize >= PARALLEL_COLLECT_MIN_DOCS) {
+                let (got, docs) = collect_segment(weight.as_ref(), segment, ord as SegmentOrdinal, &collector, start, docs, cancel.as_ref(), None)?;
                 keys.extend(docs.into_iter().map(|doc| (ord as u32, doc)));
                 hits.extend(got);
                 continue;
@@ -3639,7 +3745,7 @@ impl LineIndex {
                     },
                     cancel: cancel.as_ref(),
                     range: None,
-                    docs: None,
+                    docs: &read_docs,
                 },
                 None,
             )?;
@@ -3911,9 +4017,9 @@ impl LineIndex {
                             base_books: base_books.to_vec(),
                             cancel: None,
                         };
-                        let (weight, collector) = (weight.clone(), collector.clone());
+                        let (weight, collector, docs) = (weight.clone(), collector.clone(), read_docs[0].clone());
                         let rest = move |cancel: Option<&CancelToken>| -> Result<streamed_hits::Source> {
-                            let (hits, docs) = collect_segment(weight.as_ref(), &segment, 0, &collector, start, cancel, None)?;
+                            let (hits, docs) = collect_segment(weight.as_ref(), &segment, 0, &collector, start, docs.as_deref(), cancel, None)?;
                             let keys: Vec<(u32, DocId)> = docs.into_iter().map(|d| (0, d)).collect();
                             let docs = hits.iter().zip(&keys).map(|(h, &(s, d))| (h.line_id, s, d)).collect();
                             let (ranks, scores) = order::PendingScores { keys, cancel: cancel.cloned(), ..pending }.run(&hits)?;
@@ -3927,7 +4033,16 @@ impl LineIndex {
                         return Ok(self.stream_result(session, source, true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
                     }
                 }
-                let (got, docs) = collect_segment(weight.as_ref(), &segment, 0, &collector, start, cancel.as_ref(), first_scorer)?;
+                let (got, docs) = collect_segment(
+                    weight.as_ref(),
+                    &segment,
+                    0,
+                    &collector,
+                    start,
+                    read_docs[0].as_deref(),
+                    cancel.as_ref(),
+                    first_scorer,
+                )?;
                 keys = docs.into_iter().map(|doc| (0, doc)).collect();
                 hits = got;
                 if timing {
@@ -4056,6 +4171,7 @@ impl LineIndex {
         cancel: Option<&CancelToken>,
     ) -> Result<HitCounts> {
         let mut books = std::collections::HashMap::<u64, u64>::new();
+        let read_docs = self.scope_group(searcher, collector.scope.as_ref())?.ranges;
         let pool = crate::search::searcher::pool::search_pool();
         for (ord, segment) in searcher.segment_readers().iter().enumerate() {
             CancelToken::check(cancel)?;
@@ -4066,24 +4182,28 @@ impl LineIndex {
             if start >= segment.max_doc() {
                 continue;
             }
-            let ranges = parallel_ranges(start, segment.max_doc());
+            let ranges = scan_parts(start, segment.max_doc(), read_docs[ord].as_deref());
             // the first scorer built before the fan-out: a capped walk's term set is computed once
             let first = std::sync::Mutex::new(Some(pool.install(|| weight.scorer(segment, 1.0))?));
-            let count_range = |i: usize, lo: DocId, hi: DocId| -> Result<std::collections::HashMap<u64, u64>> {
+            let count_range = |i: usize, (lo, hi, docs): &ScanPart| -> Result<std::collections::HashMap<u64, u64>> {
+                let (lo, hi) = (*lo, *hi);
                 let mut child = collector.for_segment(ord as SegmentOrdinal, segment)?;
                 let built = if i == 0 { first.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
-                let mut scorer = match built {
+                let scorer = match built {
                     Some(scorer) => scorer,
                     None => weight.scorer(segment, 1.0)?,
                 };
+                let mut scorer = streamed_hits::over(scorer, docs.as_ref());
                 if scorer.doc() < lo {
                     scorer.seek(lo);
                 }
                 let mut tally = std::collections::HashMap::<u64, u64>::new();
+                let mut visited = 0u64;
                 drain_alive(scorer.as_mut(), segment.alive_bitset(), cancel, |doc, alive| {
                     if doc >= hi {
                         return std::ops::ControlFlow::Break(());
                     }
+                    visited += 1;
                     if alive {
                         child.collect(doc, 0.0);
                         if child.kept.len() >= 4096 {
@@ -4092,14 +4212,15 @@ impl LineIndex {
                     }
                     std::ops::ControlFlow::Continue(())
                 })?;
+                collector.visited.fetch_add(visited, std::sync::atomic::Ordering::Relaxed);
                 child.tally_books(&mut tally);
                 Ok(tally)
             };
             let parts: Vec<Result<std::collections::HashMap<u64, u64>>> = if ranges.len() > 1 {
                 use rayon::prelude::*;
-                pool.install(|| ranges.par_iter().enumerate().map(|(i, &(lo, hi))| count_range(i, lo, hi)).collect())
+                pool.install(|| ranges.par_iter().enumerate().map(|(i, part)| count_range(i, part)).collect())
             } else {
-                vec![count_range(0, ranges[0].0, ranges[0].1)]
+                ranges.iter().map(|part| count_range(0, part)).collect()
             };
             for part in parts {
                 for (book, n) in part? {
@@ -4487,6 +4608,14 @@ impl Ranged {
     }
 }
 
+/// `scorer` over `docs` alone (None: over every doc).
+pub(crate) fn over(scorer: Box<dyn Scorer>, docs: Option<&Vec<(DocId, DocId)>>) -> Box<dyn Scorer> {
+    match docs {
+        Some(docs) => Box::new(Ranged::new(scorer, docs.clone())),
+        None => scorer,
+    }
+}
+
 impl tantivy::DocSet for Ranged {
     fn advance(&mut self) -> DocId {
         if self.doc == TERMINATED {
@@ -4848,7 +4977,7 @@ impl CrossRun {
                 marked: self.marked,
                 cancel,
                 range: Some((self.lo, hi)),
-                docs: Some(&self.ranges),
+                docs: &self.ranges,
             },
             Some(&mut self.columns),
         )?;

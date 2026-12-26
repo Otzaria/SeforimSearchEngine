@@ -94,6 +94,7 @@ fn own_texts_only(request: &SearchRequest) -> SearchRequest {
     SearchRequest {
         books: None,
         position_ranges: None,
+        book_ranges: None,
         skip_positions: None,
         after_position: None,
         resume_stamp: None,

@@ -399,6 +399,8 @@ pub struct LineIndex {
     pub(crate) section_docs_read: std::sync::atomic::AtomicU64,
     /// Hits this index's searches took from their scans (for the tests).
     pub(crate) hits_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Docs this index's collecting and cross-line passes went over (for the tests).
+    pub(crate) docs_visited: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The reader's page warmer (it holds only a weak reference): see [`page_warmer`].
     _page_warmer: Option<std::sync::Arc<dyn tantivy::Warmer>>,
     /// Opened read-only ([`LineIndex::open_read_only`]): no writer, no
@@ -624,6 +626,7 @@ impl LineIndex {
             boundary_docs: Default::default(),
             section_docs_read: Default::default(),
             hits_read: Default::default(),
+            docs_visited: Default::default(),
             _page_warmer: page_warmer,
             read_only,
             no_merge: false,
@@ -1144,6 +1147,15 @@ impl LineIndex {
     #[doc(hidden)]
     pub fn hits_read(&self) -> u64 {
         self.hits_read.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Tests only: docs gone over so far by the scans that collect or count
+    /// their hits part by part (every search limited to books or positions
+    /// that is not streamed from its scorers) and by the cross-line pass, in
+    /// scope or not.
+    #[doc(hidden)]
+    pub fn docs_visited(&self) -> u64 {
+        self.docs_visited.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The text field.

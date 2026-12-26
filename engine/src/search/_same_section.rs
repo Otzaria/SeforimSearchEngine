@@ -37,7 +37,7 @@
 //! holding every negative word is dropped whole (the collectors skip its
 //! lines).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -101,41 +101,102 @@ impl LineIndex {
         let whole = |s: &SegmentReader| if s.max_doc() == 0 { Vec::new() } else { vec![(0, s.max_doc() - 1)] };
         let Some(scope) = scope else { return Ok(segments.iter().map(whole).collect()) };
         let mut ranges = segments.iter().map(|s| self.scope_doc_ranges(searcher, s, scope)).collect::<Result<Vec<DocRanges>>>()?;
-        if scope.position_ranges().is_empty() {
+        let limits = scope.position_ranges();
+        if limits.is_empty() {
             return Ok(ranges);
         }
         let columns =
             segments.iter().map(|s| SectionColumns::open(s, self.fields.section_id)).collect::<Result<Vec<_>>>()?;
-        for &(first, last) in scope.position_ranges() {
-            // per segment, the range's docs `from..to`, and the sections at its two edges
-            let (mut left, mut right, mut at) = (Vec::new(), Vec::new(), Vec::with_capacity(segments.len()));
-            for (segment, column) in segments.iter().zip(&columns) {
-                let from = if first == 0 { 0 } else { self.first_doc_after(segment, first - 1)? };
-                let to = self.first_doc_after(segment, last)?.max(from);
-                let alive = |d: &DocId| !segment.is_deleted(*d);
-                left.extend((from..to).find(alive).map(|d| column.key(d)));
-                right.extend((from..to).rev().find(alive).map(|d| column.key(d)));
-                at.push((from, to));
-            }
-            let mut read = 0u64;
+        let of_books = limits.iter().any(|(book, _)| book.is_some());
+        let maps = segments
+            .iter()
+            .map(|s| of_books.then(|| self.segment_book_docs(searcher, s)).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        let books = segments
+            .iter()
+            .map(|s| crate::index::lines::fast_u64(s, self.fields.book_id))
+            .collect::<tantivy::Result<Vec<_>>>()?;
+        // one book's ranges (or all of them, when they name no book), ascending and apart
+        for own_limits in limits.chunk_by(|a, b| a.0 == b.0) {
+            let book = own_limits[0].0;
+            // a live line, of the ranges' book when they have one
+            let own = |s: usize, d: DocId| {
+                !segments[s].is_deleted(d) && book.is_none_or(|b| books[s].first(d) == Some(b))
+            };
+            // per segment, the docs the ranges' lines can be among (all of them, or the book's)
+            // and each range's docs `from..to`; per range, the sections at its two edges
+            let mut spans = Vec::with_capacity(segments.len());
+            let mut at: Vec<Vec<(DocId, DocId)>> = Vec::with_capacity(segments.len());
+            let mut edges: Vec<(Vec<SectionKey>, Vec<SectionKey>)> = vec![Default::default(); own_limits.len()];
             for (s, (segment, column)) in segments.iter().zip(&columns).enumerate() {
-                let (from, to) = at[s];
-                // (a deleted line ends no section)
-                let goes_on = |d: DocId, keys: &[SectionKey]| segment.is_deleted(d) || keys.contains(&column.key(d));
-                let (mut lo, mut hi) = (from, to);
-                while lo > 0 && goes_on(lo - 1, &left) {
-                    lo -= 1;
+                let (start, end) = match (book, &maps[s]) {
+                    (Some(book), Some(map)) => map.get(&book).map_or((0, 0), |&(a, b)| (a, b + 1)),
+                    _ => (0, segment.max_doc()),
+                };
+                let mut docs = Vec::with_capacity(own_limits.len());
+                for (&(_, (first, last)), (left, right)) in own_limits.iter().zip(&mut edges) {
+                    let from = if first == 0 { 0 } else { self.first_doc_after(segment, first - 1)? };
+                    let from = from.clamp(start, end);
+                    let to = self.first_doc_after(segment, last)?.clamp(from, end);
+                    left.extend((from..to).find(|&d| own(s, d)).map(|d| column.key(d)));
+                    right.extend((from..to).rev().find(|&d| own(s, d)).map(|d| column.key(d)));
+                    docs.push((from, to));
                 }
-                while hi < segment.max_doc() && goes_on(hi, &right) {
-                    hi += 1;
+                spans.push((start, end));
+                at.push(docs);
+            }
+            // From each edge outwards to the next range, and on past it while every line met is of
+            // a section still followed: a gap between two ranges is read once each way, however
+            // many ranges there are.
+            let mut read = 0u64;
+            for (s, column) in columns.iter().enumerate() {
+                let ((start, end), docs) = (spans[s], &at[s]);
+                // (a deleted line ends no section, nor does another book's line on the way)
+                let goes_on = |d: DocId, keys: &HashSet<SectionKey>| !own(s, d) || keys.contains(&column.key(d));
+                let mut keys: HashSet<SectionKey> = HashSet::new();
+                for (r, &(from, to)) in docs.iter().enumerate().rev() {
+                    if !keys.is_empty() && !(from..to).all(|d| goes_on(d, &keys)) {
+                        keys = HashSet::new();
+                    }
+                    keys.extend(&edges[r].0);
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let stop = if r == 0 { start } else { docs[r - 1].1 };
+                    let mut lo = from;
+                    while lo > stop && goes_on(lo - 1, &keys) {
+                        lo -= 1;
+                    }
+                    if lo < from {
+                        ranges[s].push((lo, from - 1));
+                    }
+                    if lo > stop {
+                        keys = HashSet::new();
+                    }
+                    read += u64::from(from - lo);
                 }
-                if lo < from {
-                    ranges[s].push((lo, from - 1));
+                let mut keys: HashSet<SectionKey> = HashSet::new();
+                for (r, &(from, to)) in docs.iter().enumerate() {
+                    if !keys.is_empty() && !(from..to).all(|d| goes_on(d, &keys)) {
+                        keys = HashSet::new();
+                    }
+                    keys.extend(&edges[r].1);
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let stop = docs.get(r + 1).map_or(end, |next| next.0);
+                    let mut hi = to;
+                    while hi < stop && goes_on(hi, &keys) {
+                        hi += 1;
+                    }
+                    if hi > to {
+                        ranges[s].push((to, hi - 1));
+                    }
+                    if hi < stop {
+                        keys = HashSet::new();
+                    }
+                    read += u64::from(hi - to);
                 }
-                if hi > to {
-                    ranges[s].push((to, hi - 1));
-                }
-                read += u64::from(from - lo) + u64::from(hi - to);
             }
             self.section_docs_read.fetch_add(read, Ordering::Relaxed);
         }
@@ -407,7 +468,7 @@ fn merge_docs(a: Vec<DocId>, b: Vec<DocId>) -> Vec<DocId> {
 
 /// `ranges` in at most `max` parts of about as many docs each, in order; few
 /// docs are one part, none is none.
-fn parts_of(ranges: &DocRanges, max: usize) -> Vec<DocRanges> {
+pub(crate) fn parts_of(ranges: &DocRanges, max: usize) -> Vec<DocRanges> {
     let docs: usize = ranges.iter().map(|&(lo, hi)| (hi - lo) as usize + 1).sum();
     if docs == 0 {
         return Vec::new();

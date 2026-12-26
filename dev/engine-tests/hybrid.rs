@@ -278,6 +278,37 @@ fn the_filters_hold_for_grouped_lines() {
     assert_eq!(promoted.merged.iter().map(|m| m.line_index).collect::<Vec<_>>(), [130]);
 }
 
+/// Issue #57: a line range limits its own book only on the semantic side too.
+///
+/// Catches: a range past its book's end (or over positions another book holds) that lets the next
+/// book's semantic lines in.
+#[test]
+fn a_line_range_holds_with_its_book_on_the_semantic_side() {
+    let lib = library();
+    let dir = tempfile::tempdir().unwrap();
+    let library_index = index(dir.path(), &lib.lines);
+    let engine =
+        seforim_semantic::Engine::open(seforim_semantic::OpenRequest::new(&lib.vectors)).unwrap();
+    let query = &lib
+        .lines
+        .iter()
+        .find(|(b, l, _)| (*b, *l) == (2, 0))
+        .unwrap()
+        .2;
+    // book 3 follows book 2: the first range covers book 3's positions, not its lines
+    let end = lib.lines.iter().filter(|(b, _, _)| *b == 2).count();
+    let request: HybridSearchRequest = serde_json::from_value(json!({
+        "full_text": {"terms": [{"text": "קורין"}], "line_ranges": [[2, end, 100_000], [3, 0, 9]]},
+        "semantic": {"query": query, "k": 50, "mode": "hybrid"},
+    }))
+    .unwrap();
+    let result = library_index.hybrid_search(&request, Some(&engine), None).unwrap();
+    assert!(result.semantic_available, "{:?}", result.fallback_reason);
+    let mut lines: Vec<(u64, u64)> = result.hits.iter().map(|h| (h.book_id, h.line_index)).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, (0..10).map(|l| (3, l)).collect::<Vec<_>>());
+}
+
 /// The semantic side's lines take their section and text hash from the columns the host names
 /// (issue #55 items 147 and 149), found by the host's line index column too: here the positions
 /// run against the line order, so nothing but the column finds a line.

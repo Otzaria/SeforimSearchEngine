@@ -1309,8 +1309,13 @@ way: every query, collector and statistic sees one index with more segments.
   position lies in a range come back (an empty list = no hits). Same check
   as the book filter (one `HitScope` per doc on the fast columns, both must
   admit the line), so it covers every way of matching, cross-line pairs (by
-  their first line) and the counts. A catalog-ordered scan
-  jumps between the scope's doc ranges instead of checking every candidate.
+  their first line) and the counts. Every pass over candidate lines (streamed or
+  collected, any order, the count, the cross-line pairs) reads the scope's doc
+  ranges alone and jumps over the rest (`LineIndex::scope_doc_ranges`), so its
+  work follows the books searched, not the library (issue #56;
+  `LineIndex::docs_visited` counts it for the tests). Not limited to the
+  books: finding a word's dictionary terms, and the first read of a segment's
+  cross-line boundary lines (kept after it).
   Each book's first and last doc is read from a segment's book column once
   and kept by segment id (`LineIndex::book_docs`, a `PerSegment` as the
   cross-line boundary docs: at 64 segments those outside the search go; 20
@@ -1321,9 +1326,13 @@ way: every query, collector and statistic sees one index with more segments.
   position order (seforim.db's `lineIndex`; a user document's line). The
   index resolves each book's least live position (this index, then its
   attached peers) and adds the line numbers, before the search
-  (`LineIndex::request_of`), so the ranges become `position_ranges` (ANDed
-  with any given) and `books` (ANDed too): `max_hits`, paging and the counts
-  hold only lines in range. A book with no live line, or an empty list, gives
+  (`LineIndex::request_of`), into `SearchRequest::book_ranges`: each range stays
+  with its book, and a line must lie in a range of its own book. A range past
+  its book's end, or over positions another book also holds (a per-book update
+  before the repack, an attached index), brings no line of another book (issue
+  #57). ANDed with `books` and `position_ranges`; `max_hits`, paging and the
+  counts hold only lines in range, and a combined search's semantic lines pass
+  the same check. A book with no live line, or an empty list, gives
   no hits. A list of lines is a range each (`(book, line, line)`).
 - **Skip held positions** (FtsLib's `skipPositions`, C ABI 40):
   `skip_positions` (base64 bitmap, bit `p & 7` of byte `p >> 3` = position
@@ -3562,13 +3571,14 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    lines after the previous book's) the search runs in catalog order; otherwise it runs as a generation
    order of one book per generation. Both stream. Lines out of the
    semantic key are left out as in a fused list.
-6. Filters: the semantic side's lines pass the full-text side's `position_ranges` and `skip_positions` too (a
+6. Filters: the semantic side's lines pass the full-text side's `position_ranges`, `line_ranges` (each range
+   with its own book) and `skip_positions` too (a
    semantic line's position = its book's first position in the library index + its line index), grouped lines
    included; a lead out of them gives its place to its first grouped line in them (that line's own line id,
    full-text score, its own vector score and window, and its source, `both` when both sides found it; the
    group's fused score keeps its rank; every grouped line carries `semantic_score` / `window` when fusion took
    its vector: the score fusion took (none when it left the vector out, as RRF does under the threshold) and
-   the window of that same occurrence). `position_ranges` narrow the semantic side to the books they cover (the ranges' docs found by
+   the window of that same occurrence). `position_ranges` and `line_ranges` narrow the semantic side to the books they cover (the ranges' docs found by
    binary search on the position column, only their book ids read: no whole-library scan for a search inside a
    book).
    With a filter the window widens (doubling) until the page is full or no wider window can add a line (the

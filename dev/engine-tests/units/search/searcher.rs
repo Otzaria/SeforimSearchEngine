@@ -3898,6 +3898,269 @@ fn line_ranges_are_the_full_search_filtered() {
     assert_eq!(index.count_options(&opts(Some(vec![(2, 3, 6)])), None).unwrap().total, 4);
 }
 
+/// Issue #57: a line range limits its own book only, also when it goes on past the book's end or
+/// the books' positions overlap (a per-book update before the repack, an attached index). Every
+/// search gives the lines the same search without ranges gives, less those out of range.
+///
+/// Catches: a range that lets another searched book's lines in (its positions checked without
+/// its book), in any order, the count, the per-book tally, across lines, in a line regex or in
+/// the same-section scope.
+#[test]
+fn a_line_range_never_brings_lines_of_another_book() {
+    // book `b`'s line `l`, in sections of two lines; every line ends with A and begins with B, so
+    // the phrase A B is only across two lines
+    let id = |b: u64, l: u64| b * 1000 + l;
+    let doc = |b: u64, l: u64, first: u64| LineDoc {
+        scope_key: Some(b * 1000 + l / 2),
+        ..line(id(b, l), first + l, b, &format!("{XB} {XF} {} {XA}", if l % 2 == 0 { XC } else { I50_S }))
+    };
+    let options = IndexOptions { positions: true, keep_marks: false };
+    let all = |r: &[(u64, u64, u64)]| r.to_vec();
+    for layout in ["in a row", "overlapping", "in an attached index", "written again"] {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let index = LineIndex::create_sample(dirs[0].path(), options).unwrap();
+        // book 1 has 7 lines from position 0, book 2 begins at 7 or, overlapping, at 5
+        let (first, lines) = match layout {
+            "in a row" => (7, 120),
+            "written again" => (7, 7),
+            _ => (5, 7),
+        };
+        let one: Vec<LineDoc> = (0..7).map(|l| doc(1, l, 0)).collect();
+        let two: Vec<LineDoc> = (0..lines).map(|l| doc(2, l, first)).collect();
+        cross_edit(&index, &[], &one);
+        if layout == "in an attached index" {
+            let peer = LineIndex::create_sample(dirs[1].path(), options).unwrap();
+            cross_edit(&peer, &[], &two);
+            index.attach_peers(vec![std::sync::Arc::new(peer)]).unwrap();
+        } else {
+            cross_edit(&index, &[], &two);
+        }
+        if layout == "written again" {
+            // book 1's lines 0..=3 deleted beside its live ones, and live in a segment of their own
+            cross_edit(&index, &[0, 1, 2, 3].map(|l| id(1, l)), &one[..4]);
+        }
+        let word = ftslib_query_syntax::opts_plain(XF);
+        let across = SearchOptions {
+            proximity: Some(ProximitySpec::Ordered { gaps: vec![0] }),
+            cross_line: true,
+            ..ftslib_query_syntax::opts_plain(&format!("{XA} {XB}"))
+        };
+        let section = SearchOptions { same_section: true, ..ftslib_query_syntax::opts_plain(&format!("{XC} {I50_S}")) };
+        let regex = SearchOptions { line_regex: Some(format!("/{XB} .* {XA}/")), ..Default::default() };
+        let generation = |o: &SearchOptions| SearchOptions {
+            order: ResultsOrder::Generation,
+            book_generations: vec![(1, 2), (2, 1)],
+            ..o.clone()
+        };
+        let relevance = |o: &SearchOptions| SearchOptions { order: ResultsOrder::Relevance, ..o.clone() };
+        let scored = |o: &SearchOptions| SearchOptions { with_scores: true, ..o.clone() };
+        let mut searches = vec![("line regex", regex)];
+        for (name, o) in [("word", &word), ("across lines", &across), ("same section", &section)] {
+            searches.push((name, o.clone()));
+            searches.push((name, generation(o)));
+            searches.push((name, relevance(o)));
+            searches.push((name, scored(o)));
+            searches.push((name, SearchOptions { bm25_relevance: true, ..relevance(o) }));
+        }
+        let ranges = [
+            all(&[(1, 90, 4999), (2, 0, 0)]),
+            all(&[(1, 3, 4999), (2, 0, 0)]),
+            all(&[(1, 3, 6), (2, 0, 0)]),
+            all(&[(2, 0, 0), (1, 1, 2), (1, 2, 4), (1, 6, 6)]),
+            all(&[(1, 90, 4999)]),
+        ];
+        for stream in [true, false] {
+            index.set_search_paths(SearchPaths { stream, ..Default::default() });
+            for (name, o) in &searches {
+                let found = |o: &SearchOptions| -> Vec<u64> {
+                    let mut ids: Vec<u64> = index.search_options(o).unwrap().hits.iter().map(|h| h.line_id).collect();
+                    ids.sort_unstable();
+                    ids
+                };
+                let whole = found(o);
+                assert!(whole.iter().any(|i| i / 1000 == 1) && whole.iter().any(|i| i / 1000 == 2), "{layout}, {name}");
+                for r in &ranges {
+                    let what = format!("{layout}, {name}, {:?}, scores {}, stream {stream}, {r:?}", o.order, o.with_scores);
+                    let inside = |i: &u64| r.iter().any(|&(b, from, to)| i / 1000 == b && (from..=to).contains(&(i % 1000)));
+                    let want: Vec<u64> = whole.iter().copied().filter(inside).collect();
+                    let limited = SearchOptions { line_ranges: Some(r.clone()), ..o.clone() };
+                    assert_eq!(found(&limited), want, "{what}");
+                    if o.line_regex.is_some() {
+                        continue; // (its count may need the texts)
+                    }
+                    let count = index.count_options(&limited, None).unwrap();
+                    let books: Vec<(u64, u64)> = [1, 2]
+                        .map(|b| (b, want.iter().filter(|&i| i / 1000 == b).count() as u64))
+                        .into_iter()
+                        .filter(|b| b.1 > 0)
+                        .collect();
+                    assert!(count.exact, "{what}");
+                    assert_eq!((count.total, count.books), (want.len() as u64, books), "{what}");
+                }
+                // read on after a position, in a book and in line ranges
+                if o.order != ResultsOrder::Catalog {
+                    continue;
+                }
+                for after in [0, 4, 5, 8] {
+                    let position = |i: &u64| i % 1000 + if i / 1000 == 1 { 0 } else { first };
+                    let in_books = SearchOptions { books: Some(vec![2]), ..o.clone() };
+                    let in_lines = SearchOptions { line_ranges: Some(all(&[(1, 3, 4999), (2, 0, 2)])), ..o.clone() };
+                    for limited in [in_books, in_lines] {
+                        let mut want = found(&limited);
+                        want.retain(|i| position(i) > after);
+                        let on = SearchOptions { after_position: Some(after), ..limited };
+                        let what = format!("{layout}, {name}, scores {}, stream {stream}, after {after}", o.with_scores);
+                        assert_eq!(found(&on), want, "{what}");
+                        if o.line_regex.is_none() {
+                            assert_eq!(index.count_options(&on, None).unwrap().total, want.len() as u64, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+        index.set_search_paths(SearchPaths::default());
+        // with the books and position filters: a line passes all three
+        let both = SearchOptions { books: Some(vec![1]), line_ranges: Some(all(&[(1, 3, 6), (2, 0, 0)])), ..word.clone() };
+        let ids = |o: &SearchOptions| index.search_options(o).unwrap().hits.iter().map(|h| h.line_id).collect::<Vec<_>>();
+        assert_eq!(ids(&both), [3, 4, 5, 6].map(|l| id(1, l)), "{layout}");
+        let placed = SearchOptions { position_ranges: Some(vec![(5, 5)]), line_ranges: Some(all(&[(1, 3, 6)])), ..word.clone() };
+        assert_eq!(ids(&placed), [id(1, 5)], "{layout}");
+    }
+}
+
+/// Issue #56: a search limited to a book reads that book's lines, however many other books the
+/// library has, and gives what the unlimited search gives for the book.
+///
+/// Catches: a pass over the whole library where only the searched book's lines can be hits (the
+/// cross-line pass in relevance order, the hits collected for a relevance order or scores, the
+/// count).
+#[test]
+fn a_search_in_one_book_reads_that_book_alone() {
+    const LINES: u64 = 60;
+    let mut visits = Vec::new();
+    for others in [3u64, 60] {
+        let dir = tempfile::tempdir().unwrap();
+        // the searched book is the last one: a scan from the first line on meets every other book
+        let docs: Vec<LineDoc> = (0..=others)
+            .flat_map(|b| {
+                (0..LINES).map(move |l| {
+                    let more = format!(" {XF}").repeat((l % 4) as usize);
+                    let whole = if l % 5 == 0 { format!(" {XA} {XB}") } else { String::new() };
+                    line(b * 1000 + l, b * LINES + l, b, &format!("{XB} {XF}{more}{whole} {XC} {XA}"))
+                })
+            })
+            .collect();
+        let index = build_one_segment(dir.path(), IndexOptions { positions: true, keep_marks: false }, &docs);
+        let two = ftslib_query_syntax::opts_plain(&format!("{XA} {XF}"));
+        let across = SearchOptions {
+            proximity: Some(ProximitySpec::Ordered { gaps: vec![0] }),
+            cross_line: true,
+            ..ftslib_query_syntax::opts_plain(&format!("{XA} {XB}"))
+        };
+        let relevance = |o: &SearchOptions| SearchOptions { order: ResultsOrder::Relevance, ..o.clone() };
+        let mut read = Vec::new();
+        for (name, o) in [
+            ("across lines by relevance", relevance(&across)),
+            ("across lines by BM25", SearchOptions { bm25_relevance: true, ..relevance(&across) }),
+            ("across lines with scores", SearchOptions { with_scores: true, ..across.clone() }),
+            ("by BM25", SearchOptions { bm25_relevance: true, ..relevance(&two) }),
+            ("with scores", SearchOptions { with_scores: true, ..two.clone() }),
+        ] {
+            let found = |o: &SearchOptions| {
+                let before = index.docs_visited();
+                let r = index.search_options(o).unwrap();
+                let scores: Vec<u32> = r.scores().map_or(Vec::new(), |s| s.iter().map(|s| s.to_bits()).collect());
+                let hits: Vec<(u64, Option<u64>, Option<u32>)> =
+                    r.hits.iter().enumerate().map(|(i, h)| (h.line_id, h.next_line_id, scores.get(i).copied())).collect();
+                (hits, index.docs_visited() - before)
+            };
+            let in_book = SearchOptions { books: Some(vec![others]), ..o.clone() };
+            let in_lines = SearchOptions { line_ranges: Some(vec![(others, 0, 9999)]), ..o.clone() };
+            let mut want = found(&o).0;
+            want.retain(|h| h.0 / 1000 == others);
+            assert!(!want.is_empty(), "{name}");
+            assert_eq!(want.iter().any(|h| h.1.is_some()), o.cross_line, "{name}");
+            for limited in [in_book, in_lines] {
+                let (hits, visited) = found(&limited);
+                assert_eq!(hits, want, "{name}");
+                assert!((1..=3 * LINES).contains(&visited), "{name}: {visited} lines read");
+                read.push(visited);
+            }
+        }
+        for o in [&two, &across] {
+            let limited = SearchOptions { books: Some(vec![others]), ..o.clone() };
+            let before = index.docs_visited();
+            let count = index.count_options(&limited, None).unwrap();
+            read.push(index.docs_visited() - before);
+            assert_eq!(count.total, index.search_options(&limited).unwrap().hits.len() as u64);
+        }
+        visits.push(read);
+    }
+    assert_eq!(visits[0], visits[1]);
+
+    // Relevance order past its first places (1,024, by a bounded scan): the rest is collected in
+    // the searched book alone.
+    const LONG: u64 = 1500;
+    let dir = tempfile::tempdir().unwrap();
+    let docs: Vec<LineDoc> =
+        (0..3 * LONG).map(|i| line(i, i, i / LONG, &format!("{XA} {XF} {XC}"))).collect();
+    let index = build_one_segment(dir.path(), IndexOptions { positions: true, keep_marks: false }, &docs);
+    let two = SearchOptions { order: ResultsOrder::Relevance, ..ftslib_query_syntax::opts_plain(&format!("{XA} {XF}")) };
+    for book in 0..3 {
+        let limited = SearchOptions { books: Some(vec![book]), ..two.clone() };
+        let (visited, taken) = (index.docs_visited(), index.hits_read());
+        let r = index.search_options(&limited).unwrap();
+        let ids: Vec<u64> = r.hits.iter().map(|h| h.line_id).collect();
+        assert_eq!(ids, (book * LONG..(book + 1) * LONG).collect::<Vec<_>>());
+        assert_eq!(index.docs_visited() - visited, LONG, "the rest read in book {book} alone");
+        assert!(index.hits_read() - taken > LONG, "the bounded scan read no hit first");
+    }
+}
+
+/// The parts a scan is split into hold each doc to read once, in order.
+///
+/// Catches: a doc lost, doubled or out of the searched ranges where two parts meet, or before
+/// the start.
+#[test]
+fn scan_parts_hold_each_doc_once() {
+    use seforim_engine::search::searcher::{pool::search_pool, scan_parts};
+    const MAX: u32 = 3_000_000;
+    let long: Vec<(u32, u32)> = vec![(5, 5), (10, 400_000), (400_002, 900_000), (2_000_000, MAX - 1)];
+    let many: Vec<(u32, u32)> = (0..MAX / 3).map(|i| (i * 3, i * 3 + 1)).collect();
+    let few: Vec<(u32, u32)> = vec![(7, 9), (50, 60)];
+    for docs in [long, many, few, Vec::new()] {
+        for start in [0, 8, 400_001, 500_000, MAX - 1] {
+            let left: Vec<(u32, u32)> =
+                docs.iter().filter(|r| r.1 >= start).map(|r| (r.0.max(start), r.1)).collect();
+            let parts = scan_parts(start, MAX, Some(&docs));
+            let mut joined: Vec<(u32, u32)> = Vec::new();
+            let mut end = start;
+            for (lo, hi, own) in &parts {
+                let own = own.as_ref().unwrap();
+                assert!(end <= *lo, "parts overlap at {lo}");
+                assert_eq!((own[0].0, own[own.len() - 1].1 + 1), (*lo, *hi));
+                end = *hi;
+                for &(a, b) in own {
+                    match joined.last_mut() {
+                        // a range cut where two parts meet
+                        Some(last) if last.1 + 1 == a => last.1 = b,
+                        _ => joined.push((a, b)),
+                    }
+                }
+            }
+            assert!(joined == left, "from {start}: {} ranges, {} wanted", joined.len(), left.len());
+            let wanted: u32 = left.iter().map(|r| r.1 - r.0 + 1).sum();
+            if wanted >= 1_000_000 && search_pool().current_num_threads() > 1 {
+                assert!(parts.len() > 1, "from {start}: {wanted} docs in one part");
+            }
+        }
+    }
+    // every doc: the parts meet
+    let parts = scan_parts(8, MAX, None);
+    assert_eq!((parts[0].0, parts[parts.len() - 1].1), (8, MAX));
+    assert!(parts.windows(2).all(|w| w[0].1 == w[1].0) && parts.iter().all(|p| p.2.is_none()));
+}
+
 /// An index with positions whose segment lost its positions file is refused
 /// at the open with the rebuild error (tantivy would read it as empty and
 /// every phrase search fail).

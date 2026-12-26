@@ -387,6 +387,44 @@ fn same_section_reads_do_not_grow_outside_the_scope() {
     assert_eq!(per_size[0], per_size[1]);
 }
 
+/// Many single-line ranges in a book written again, its old copy still in a segment: the lines
+/// between the ranges are read a fixed number of times, not once per range.
+///
+/// Catches: each range walking the whole deleted copy again; a section partner lost between two
+/// ranges, or past a range that holds only a deleted line.
+#[test]
+fn many_line_ranges_read_the_lines_between_them_once() {
+    const LINES: u64 = 1200;
+    let dir = tempfile::tempdir().unwrap();
+    let index =
+        LineIndex::create_sample(dir.path(), IndexOptions { positions: true, keep_marks: false }).unwrap();
+    // sections of five lines: A, D, D, D, B
+    let lines: Vec<LineDoc> =
+        (0..LINES).map(|i| line(i, 1, i / 5 * 5, [A, D, D, D, B][(i % 5) as usize])).collect();
+    // (book 2 keeps the first segment alive)
+    let mut first = lines.clone();
+    first.extend((LINES..LINES + 10).map(|i| line(i, 2, i, C)));
+    edit(&index, &[], &first);
+    edit(&index, &(0..LINES).collect::<Vec<_>>(), &lines);
+    // the last section's middle line is deleted
+    edit(&index, &[LINES - 3], &[]);
+    // line A of every second section; of the last section, the deleted line and B (its A is past
+    // the deleted line's range)
+    let mut ranges: Vec<(u64, u64, u64)> = (0..LINES).step_by(10).map(|l| (1, l, l)).collect();
+    ranges.extend([(1, LINES - 3, LINES - 3), (1, LINES - 1, LINES - 1)]);
+    let o = SearchOptions {
+        same_section: true,
+        line_ranges: Some(ranges),
+        ..ftslib_query_syntax::opts_plain(&format!("{A} {B}"))
+    };
+    let mut want: Vec<u64> = (0..LINES).step_by(10).collect();
+    want.push(LINES - 1);
+    let before = index.same_section_docs_read();
+    assert_eq!(found(&index, &o), want);
+    let read = index.same_section_docs_read() - before;
+    assert!(read <= 8 * LINES, "{read} lines read");
+}
+
 /// A segment large enough to be read in several parts at once (270,000 lines).
 ///
 /// Catches: a line lost or doubled where two parts meet, and a section or its count lost between

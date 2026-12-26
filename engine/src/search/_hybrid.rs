@@ -37,7 +37,7 @@ use crate::index::lines::LineIndex;
 use crate::semantic_lines::LibraryLines;
 use crate::search::options::{SearchOptions, SearchRequest};
 use crate::search::order::ResultsOrder;
-use crate::search::searcher::{CancelToken, SearchInfo};
+use crate::search::searcher::{CancelToken, HitScope, SearchInfo};
 use crate::{Error, Result};
 use otzaria_semantic_search::semantic::types::FOUNDATIONAL_FACET;
 
@@ -425,29 +425,6 @@ fn column(index: &LineIndex, searcher: &tantivy::Searcher, name: &str, keys: &[u
 }
 
 
-/// The full-text side's filters the semantic side's lines must pass too: the semantic side names
-/// library lines by `(book, lineIndex)`, so a line's position here is its book's first position
-/// in this index plus its line index.
-struct LineFilter {
-    ranges: Option<Vec<(u64, u64)>>,
-    skip: Option<crate::search::searcher::PositionSet>,
-}
-
-impl LineFilter {
-    fn of(request: Option<&SearchRequest>) -> Option<Self> {
-        let r = request?;
-        (r.position_ranges.is_some() || r.skip_positions.is_some())
-            .then(|| LineFilter { ranges: r.position_ranges.clone(), skip: r.skip_positions.clone() })
-    }
-
-    fn passes(&self, position: u64) -> bool {
-        self.ranges
-            .as_ref()
-            .is_none_or(|rs| rs.iter().any(|&(a, b)| a <= position && position <= b))
-            && self.skip.as_ref().is_none_or(|s| !s.contains(position))
-    }
-}
-
 thread_local! {
     static FULL_TEXT_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -691,7 +668,10 @@ impl LineIndex {
             Some(o) => Some(o.request.clone()),
             None => self.full_text_request(request)?.map(std::sync::Arc::new),
         };
-        let filter = LineFilter::of(full_text.as_deref());
+        // The full-text side's limits on the positions, which the semantic side's lines must pass
+        // too: that side names library lines by `(book, lineIndex)`, so a line's position here is
+        // its book's first position in this index plus its line index.
+        let filter = full_text.as_deref().and_then(HitScope::positions_of);
         let ordered = request.order == HybridOrder::Books;
         let mut semantic = request.semantic.clone();
         semantic.ranking = request.ranking();
@@ -713,11 +693,14 @@ impl LineIndex {
         // The semantic side can serve no line: a semantic-only search ends empty (with why), a
         // hybrid one runs on the full-text side alone.
         let mut no_library: Option<&str> = None;
-        // Position ranges: the semantic side scans only the books they cover (its lines are then
-        // filtered line by line).
-        if let Some(ranges) = full_text.as_ref().and_then(|r| r.position_ranges.as_ref()) {
-            let t = std::time::Instant::now();
-            let covered = self.books_in_ranges(ranges, &snapshot.searchers[0])?;
+        // Position or line ranges: the semantic side scans only the books they cover (its lines
+        // are then filtered line by line).
+        let t = std::time::Instant::now();
+        let covered = match &filter {
+            Some(scope) => self.books_in_scope(scope, &snapshot.searchers[0])?,
+            None => None,
+        };
+        if let Some(covered) = covered {
             if crate::engine_timing() {
                 eprintln!(
                     "  [timing] hybrid books in ranges: {} books, {:.1} ms",
@@ -994,7 +977,7 @@ impl LineIndex {
             let first = self.own_book_first_positions(&books, &snapshot.searchers[0])?;
             let passes = |book: u64, line: u64| {
                 lexical.contains_key(&(book, line))
-                    || first.get(&book).is_some_and(|&f| filter.passes(f + line))
+                    || first.get(&book).is_some_and(|&f| filter.admits(book, f + line))
             };
             hits = hits
                 .into_iter()

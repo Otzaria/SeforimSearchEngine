@@ -1600,6 +1600,7 @@ impl LineIndex {
             keep_docs: false,
             after: request.after_position,
             read: self.hits_read.clone(),
+            visited: self.docs_visited.clone(),
         };
         let mut session = SnippetSession::for_line_regex(
             LineSearch { plan, term: pattern.trim().into(), parts: self.fields.text_parts },
