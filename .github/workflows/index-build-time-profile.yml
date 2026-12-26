@@ -36,7 +36,7 @@ jobs:
         with:
           db_tag: "${{ inputs.db_tag }}"
           tools: ${{ contains(inputs.windows_builds, 'otzaria') && 'engine demo otzaria' || 'engine demo' }}
-          rust-cache: otzaria
+          rust-cache: parity
           rust-workspaces: |
             . -> target
             dev/otzaria-reference-engine -> target

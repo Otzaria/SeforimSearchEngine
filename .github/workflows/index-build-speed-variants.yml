@@ -52,7 +52,7 @@ jobs:
       - uses: ./.github/actions/index-build-setup
         with:
           db_tag: "${{ inputs.db_tag }}"
-          rust-cache: otzaria
+          rust-cache: parity
           rust-workspaces: |
             . -> target
             dev/otzaria-reference-engine -> target
