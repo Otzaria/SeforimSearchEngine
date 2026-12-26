@@ -1,5 +1,10 @@
 # Every push / PR: package versions, C ABI version and pinned native hashes in
 # sync, third-party notices current, the native library builds and the engine unit tests pass.
+#
+# The native library is one fat-LTO link (4-8 min), so each OS builds it once per feature set, and
+# where the Dart build hook builds it (`source: cargo`: the same `cargo build --release --locked
+# -p seforim-engine`) no other step builds it too. Default features: otzaria-text (Linux),
+# csharp-selftest (Windows), dart-hook-macos (macOS). `semantic-test`: sss-bindings (all three).
 name: push-checks
 
 on:
@@ -23,7 +28,6 @@ jobs:
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
       - run: python3 -I -X utf8 dev/release/check_sync.py
       - run: python3 -I -X utf8 dev/release/third_party.py --check
-      - run: cargo build --release --locked -p seforim-engine
 
   # rustfmt as a ratchet (dev/release/fmt_ratchet.py: a changed file that was rustfmt-clean, or a
   # new file, must be clean; files not yet formatted are listed) and clippy on the engine library
@@ -60,6 +64,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults: { run: { shell: bash } }
+    env:
+      # One package and feature selection for every cargo call below, so they all share one set of
+      # build units: the test steps only run what the build step linked.
+      SSS_CARGO: >-
+        --release --locked --target-dir target/sss-test
+        -p seforim-engine -p semantic-test-library -p engine-tests
+        --no-default-features --features seforim-engine/semantic-test,seforim-engine/faiss,engine-tests/semantic-test
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
@@ -67,16 +78,15 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: '10.0.x' }
       - uses: dart-lang/setup-dart@v1
-      - name: Build the test library and the fixture
+      - name: Build the test library, the fixture and the Rust tests
         run: |
-          set -o pipefail
-          cargo build --release --locked -p seforim-engine --no-default-features --features semantic-test,faiss --target-dir target/sss-test 2>&1 | tail -3
-          cargo build --release --locked -p semantic-test-library 2>&1 | tail -3
+          # one call: each program is a fat-LTO link of its own on one core, so they link side by side
+          cargo build $SSS_CARGO --lib --bins --test hybrid --test sss_ffi
           # --serve: the fixture's stand-in GitHub keeps answering (updates through the host's HTTP)
           # until the job ends; its JSON is written once the library is built.
           # The output stays open while it serves (Windows: .NET cannot read a file open for writing),
           # so the tests read a copy.
-          target/release/semantic-test-library "$RUNNER_TEMP/semantic-test-library" --serve > "$RUNNER_TEMP/semantic-test-library.out" &
+          target/sss-test/release/semantic-test-library "$RUNNER_TEMP/semantic-test-library" --serve > "$RUNNER_TEMP/semantic-test-library.out" &
           for i in $(seq 300); do [ -s "$RUNNER_TEMP/semantic-test-library.out" ] && break; sleep 1; done
           [ -s "$RUNNER_TEMP/semantic-test-library.out" ] || { echo "the test library was not built"; exit 1; }
           sleep 1
@@ -88,9 +98,9 @@ jobs:
           esac
           echo "SSS_NATIVE=$(pwd -W 2>/dev/null || pwd)/target/sss-test/release/$lib" >> "$GITHUB_ENV"
       - name: Rust hybrid search (dev/engine-tests/hybrid.rs)
-        run: SEFORIM_SEMANTIC_TEST_LIBRARY="$RUNNER_TEMP/semantic-test-library.json" cargo test --release --locked -p engine-tests --no-default-features --features semantic-test --target-dir target/sss-test --test hybrid
+        run: SEFORIM_SEMANTIC_TEST_LIBRARY="$RUNNER_TEMP/semantic-test-library.json" cargo test $SSS_CARGO --test hybrid
       - name: Rust se_sss_* through the C ABI (dev/engine-tests/ffi/sss.rs)
-        run: cargo test --release --locked -p engine-tests --no-default-features --features semantic-test --target-dir target/sss-test --test sss_ffi
+        run: cargo test $SSS_CARGO --test sss_ffi
       - name: C# (JSON, then MessagePack)
         run: |
           p=kitveihakodesh/demo
@@ -100,11 +110,32 @@ jobs:
       - name: Dart
         working-directory: otzaria/demo
         run: |
+          # the build hook bundles the library built above (source: file) instead of building the
+          # default one, which these tests never load (SEFORIM_SEARCH_NATIVE); the hook's cargo
+          # source runs in otzaria-text, csharp-selftest and dart-hook-macos
+          perl -pi -e 's{source: cargo}{source: file\n      path: "$ENV{SSS_NATIVE}"}' pubspec.yaml
+          grep -A1 'source: file' pubspec.yaml
           dart pub get >/dev/null
           SEFORIM_SEMANTIC_TEST_LIBRARY="$RUNNER_TEMP/semantic-test-library.json" SEFORIM_SEARCH_NATIVE="$SSS_NATIVE" dart test test/sss_test.dart -r expanded
           # seforim.db's zstd through the engine (no system libzstd) and the host's own zstd / sqlite open
           # (roadmap G11); several databases as one library (G5): on every desktop OS
           SEFORIM_SEARCH_NATIVE="$SSS_NATIVE" dart test test/zstd_engine_test.dart test/composite_source_test.dart -r expanded
+
+  # The Dart build hook's cargo source on macOS (Linux: otzaria-text, Windows: csharp-selftest): the
+  # default library builds there, and Dart loads it as the bundled native asset.
+  # No rust-cache: it would save under a minute here for ~200 MB of the repository's 10 GB.
+  dart-hook-macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-engine-sources-and-faiss
+      - uses: dart-lang/setup-dart@v1
+      - name: Build hook (cargo) and the bundled native asset
+        working-directory: otzaria/demo
+        run: |
+          dart pub get >/dev/null
+          dart test test/native_asset_test.dart -r expanded
 
   # the engine's unit tests (index build / per-book update / search), Linux + Windows
   engine-tests:
@@ -143,7 +174,7 @@ jobs:
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
       - uses: Swatinem/rust-cache@v2
       - uses: dart-lang/setup-dart@v1
-      - run: cargo build --release --locked -p seforim-engine
+      # `dart test` builds the native library first (the build hook, source: cargo, into target/release)
       - name: dart analyze + test
         run: |
           (cd otzaria && dart pub get >/dev/null)
@@ -182,7 +213,8 @@ jobs:
         # (ENGINE-REFERENCE.md, "tantivy"), so the test is skipped here, on Windows only.
         run: cargo test --lib ${{ matrix.features && format('--features {0}', matrix.features) || '' }} ${{ matrix.os == 'windows-latest' && '-- --skip test_managed_directory_gc_while_mmapped' || '' }}
 
-  # the C# selftest (small fixture) in both wire formats
+  # the C# selftest (small fixture) in both wire formats, on the library the Dart build hook builds
+  # into target/release (its cargo source on Windows; loaded by Dart as the bundled native asset first)
   csharp-selftest:
     runs-on: windows-latest
     timeout-minutes: 90
@@ -192,7 +224,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: '10.0.x' }
-      - run: cargo build --release --locked -p seforim-engine
+      - uses: dart-lang/setup-dart@v1
+      - name: Build the native library (Dart build hook, cargo) and load it as the native asset
+        working-directory: otzaria/demo
+        shell: bash
+        run: |
+          dart pub get >/dev/null
+          dart test test/native_asset_test.dart -r expanded
       - run: dotnet build kitveihakodesh/demo -c Release -f net10.0 -p:SeforimFetchPrebuiltNative=false
       - name: selftest (JSON)
         run: dotnet run --no-build --project kitveihakodesh/demo -c Release -f net10.0 -- selftest
