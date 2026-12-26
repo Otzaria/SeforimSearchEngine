@@ -1,7 +1,10 @@
 name: full-library-setup
-description: Toolchains, cargo cache, the cached seforim.db archive and full-library.local.env for full-library-correctness.yml
+description: Toolchains, cargo cache, the cached seforim.db archive and full-library.local.env for the full-library workflows
 inputs:
   db_tag: { required: true, description: Otzaria/SeforimLibrary release tag }
+  db: { required: false, default: "true", description: "false: no seforim.db archive (a job that only builds the tools)" }
+  rust_cache: { required: false, default: "true", description: "false: no cargo cache (a job that compiles no Rust)" }
+  rust_cache_save: { required: false, default: "false", description: "true: save the cargo cache; only a job that builds both workspaces (engine + otzaria-reference-engine)" }
 runs:
   using: composite
   steps:
@@ -11,12 +14,19 @@ runs:
       with: { python-version: "3.14" }
     - uses: actions/setup-dotnet@v4
       with: { dotnet-version: "10.0.x" }
-    - uses: Swatinem/rust-cache@v2
+    # One cache entry (about 510 MB) for every full-library job, not one per job name: they all compile
+    # the same dependencies, and the repository's caches are over GitHub's 10 GB limit, so copies evict
+    # each other. The key keeps the name of the job whose entry it goes on using.
+    - if: inputs.rust_cache == 'true'
+      uses: Swatinem/rust-cache@v2
       with:
+        shared-key: parity
+        save-if: ${{ inputs.rust_cache_save }}
         workspaces: |
           . -> target
           dev/otzaria-reference-engine -> target
-    - uses: actions/cache/restore@v4
+    - if: inputs.db == 'true'
+      uses: actions/cache/restore@v4
       with:
         path: C:/bench/data/seforim-schema7.db.zst
         key: seforim-db-${{ inputs.db_tag }}

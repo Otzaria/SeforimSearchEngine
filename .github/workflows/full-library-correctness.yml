@@ -1,8 +1,12 @@
 # Full-DB correctness run on GitHub Actions (manual): index builds (both flavours + FtsLib +
 # Otzaria), the FtsLib parity sets, the Otzaria hit-count comparison and the cross-line +
-# sameSection verification, all through dev/full-library-runs/run-all.sh. Search speed runs in the parity
-# job for all four engines (ours both flavours, FtsLib, Otzaria) on that one runner, so they compare
-# with each other (user's rule); absolute times are a shared runner's, not a user machine's.
+# sameSection verification, all through dev/full-library-runs/run-all.sh.
+# Jobs: `tools` builds the engine, the C# demo and the Otzaria driver once; `speed` times the four
+# index builds and then the search speed of all four engines (ours both flavours, FtsLib, Otzaria) on
+# that one runner, one thing at a time, so they compare with each other (user's rule; absolute times
+# are a shared runner's, not a user machine's); `correctness` has every check, on indexes of its own,
+# so that no check lengthens the timed job, which decides how long the run takes (about 2 of its
+# hours are the timed searches).
 # Result: one artifact `fullrun-report` (logs, parity diffs, hit counts, verification,
 # build reports, regenerated specs, summary.json). Fetch: gh run download <run id> -n fullrun-report
 name: full-library-correctness
@@ -18,6 +22,9 @@ on:
       parity_sets:
         description: FtsLib parity sets
         default: diff10 large words rules ketiv
+      speed_jobs:
+        description: 'Speed query sets, one runner per list item (each times all four engines on its sets)'
+        default: '["large words rules"]'
   workflow_call:
     inputs:
       db_tag:
@@ -26,6 +33,13 @@ on:
       parity_sets:
         type: string
         default: diff10 large words rules ketiv
+      speed_jobs:
+        type: string
+        default: '["large words rules"]'
+
+permissions:
+  contents: read
+  actions: read # wait_for_tools.sh: this run's jobs and artifacts
 
 env:
   OUT: C:/bench
@@ -53,8 +67,43 @@ jobs:
           dev/full-library-runs/run-all.sh --steps db
           rm -f /c/bench/data/seforim.db
 
-  parity:
+  tools:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - uses: ./.github/actions/full-library-setup
+        with:
+          db_tag: "${{ inputs.db_tag }}"
+          db: "false"
+          rust_cache_save: "${{ github.ref == 'refs/heads/master' }}"
+      - name: build the engine, the C# demo and the Otzaria driver
+        shell: bash
+        run: |
+          echo 'TOOLS="engine demo otzaria"' >> dev/full-library-runs/full-library.local.env
+          dev/full-library-runs/run-all.sh --steps build-tools
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fullrun-tools
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            target/release/seforim_search_native.dll
+            kitveihakodesh/demo/bin/Release/net10.0
+            dev/otzaria-reference-engine/target/release/otzaria-reference-engine.exe
+      - if: always()
+        uses: ./.github/actions/full-library-upload-results
+        with: { name: part-tools }
+
+  # Nothing runs beside a timed step here. FtsLib's and Otzaria's indexes come first: they need no
+  # engine, so the engine's build (about 9 minutes) goes on meanwhile in job `tools`.
+  speed:
     needs: db
+    strategy:
+      fail-fast: false
+      matrix:
+        sets: ${{ fromJSON(inputs.speed_jobs) }}
     runs-on: windows-latest
     timeout-minutes: 355
     steps:
@@ -71,50 +120,85 @@ jobs:
           sparse-checkout: KitveiHakodesh
       - uses: ./.github/actions/full-library-setup
         with: { db_tag: "${{ inputs.db_tag }}" }
-      - name: run (db, tools, indexes pos/nopos/ftslib/otzaria, parity, speed of all four engines on this one machine)
+      - name: FtsLib and Otzaria (tools, timed index builds)
         shell: bash
         run: |
           # the KitveiHakodesh checkout is read by git from run-all.sh (its FtsLib baseline commit)
           git config --global --add safe.directory '*'
           cat >> dev/full-library-runs/full-library.local.env <<EOF
           KITVEI_DIR=$(cygpath -u "$GITHUB_WORKSPACE")/kkp/KitveiHakodesh
-          TOOLS="engine demo ftslibdump otzaria"
-          INDEXES="pos nopos ftslib otzaria"
+          TOOLS="ftslibdump otzaria"
+          INDEXES="ftslib otzaria"
           SPEED_ENGINES="pos nopos fts otz"
+          SPEED_SETS="${{ matrix.sets }}"
           RUNS=3
+          EOF
+          dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes
+      - id: tools
+        name: the engine from job tools (or, when that job is not running, built here)
+        shell: bash
+        run: dev/full-library-runs/wait_for_tools.sh fullrun-tools tools
+      - if: steps.tools.outputs.ready == 'true'
+        uses: actions/download-artifact@v4
+        with: { name: fullrun-tools }
+      - if: steps.tools.outputs.ready != 'true'
+        shell: bash
+        run: |
+          echo 'TOOLS="engine demo"' >> dev/full-library-runs/full-library.local.env
+          dev/full-library-runs/run-all.sh --steps build-tools
+      - name: run (timed index builds pos/nopos, then the speed of all four engines on this one machine)
+        shell: bash
+        run: |
+          echo 'INDEXES="pos nopos"' >> dev/full-library-runs/full-library.local.env
+          dev/full-library-runs/run-all.sh --steps build-indexes,speed
+      - if: always()
+        uses: ./.github/actions/full-library-upload-results
+        with: { name: "part-speed-${{ strategy.job-index }}" }
+
+  correctness:
+    needs: [db, tools]
+    runs-on: windows-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - name: KitveiHakodesh (FtsLib) checkout
+        uses: actions/checkout@v4
+        with:
+          repository: KleiKodesh/KleiKodeshProject
+          # FtsLib baseline (= dev/full-library-runs/full-library.env KITVEI_REF). No submodules: FtsLibDump
+          # builds Core.Portable + FtsLib (SQLite FTS5), which use none
+          ref: 952146ddc143c0f949eb192e40eae7ba53985e98
+          path: kkp
+          sparse-checkout: KitveiHakodesh
+      - uses: ./.github/actions/full-library-setup
+        with:
+          db_tag: "${{ inputs.db_tag }}"
+          rust_cache: "false"
+      - uses: actions/download-artifact@v4
+        with: { name: fullrun-tools }
+      - name: run (db, FtsLibDump, indexes pos/nopos/ftslib/otzaria, parity, Otzaria counts, hit counts, cross-line + sameSection)
+        shell: bash
+        run: |
+          # the KitveiHakodesh checkout is read by git from run-all.sh (its FtsLib baseline commit)
+          git config --global --add safe.directory '*'
+          # speed here = one run of each query through Otzaria's engine, for its hit counts
+          cat >> dev/full-library-runs/full-library.local.env <<EOF
+          KITVEI_DIR=$(cygpath -u "$GITHUB_WORKSPACE")/kkp/KitveiHakodesh
+          TOOLS="ftslibdump"
+          INDEXES="pos nopos ftslib otzaria"
           PARITY_SETS="${{ inputs.parity_sets }}"
           PARITY_STRICT=1
+          SPEED_ENGINES="otz"
+          RUNS=1
           EOF
-          dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes,parity,speed
+          dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes,parity,speed,hitcount,verify-xl
       - name: explain the positions-flavour parity differences (line by line, into the log)
         if: always()
         shell: bash
         run: |
           [ -d C:/bench/parity ] || exit 0
           python -I -X utf8 dev/ftslib-parity/explain_pos_diffs.py target/release/seforim_search_native.dll             C:/bench/indexes/ours-pos C:/bench/indexes/ours-nopos C:/bench/data/seforim.db C:/bench/parity 5             2>&1 | tee C:/bench/logs/explain-pos-diffs.log
-      - if: always()
-        uses: ./.github/actions/full-library-upload-results
-        with: { name: part-parity }
-
-  otzaria:
-    needs: db
-    runs-on: windows-latest
-    timeout-minutes: 355
-    steps:
-      - uses: actions/checkout@v4
-        with: { submodules: recursive }
-      - uses: ./.github/actions/full-library-setup
-        with: { db_tag: "${{ inputs.db_tag }}" }
-      - name: run (db, tools, indexes pos/otzaria, Otzaria counts, hit counts, cross-line + sameSection)
-        shell: bash
-        run: |
-          cat >> dev/full-library-runs/full-library.local.env <<EOF
-          TOOLS="engine demo otzaria"
-          INDEXES="pos otzaria"
-          SPEED_ENGINES="otz"
-          RUNS=1
-          EOF
-          dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes,speed,hitcount,verify-xl
       - name: hit-count line-level diff vs Otzaria (sampled differing line ids + features, into the log)
         if: always()
         shell: bash
@@ -124,10 +208,10 @@ jobs:
           python -I -X utf8 dev/full-library-runs/hitcount_diff.py target/release/seforim_search_native.dll C:/bench/indexes/ours-pos dev/otzaria-reference-engine/target/release/otzaria-reference-engine.exe C:/bench/indexes/otzaria C:/bench/data/seforim.db C:/bench/otz-hitcount.json C:/bench/hc-diff.json 8 2>&1 | tee C:/bench/logs/hitcount-diff.log
       - if: always()
         uses: ./.github/actions/full-library-upload-results
-        with: { name: part-otzaria }
+        with: { name: part-correctness }
 
   report:
-    needs: [parity, otzaria]
+    needs: [tools, speed, correctness]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -139,14 +223,15 @@ jobs:
         run: |
           set -o pipefail; rc=0
           mkdir -p out/logs results
-          for p in parts/*/; do cp -r "$p"/. out/; done
+          # last wins: the index build times and Otzaria's timings of the report are job speed's
+          for p in parts/part-tools parts/part-correctness parts/part-speed-*; do [ ! -d "$p" ] || cp -r "$p"/. out/; done
           printf 'OUT_DIR=%s\nRESULTS_DIR=%s\n' "$PWD/out" "$PWD/results" > dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps report 2>&1 | tee out/logs/report-step.log || true
           mkdir -p out/specs && cp BENCHMARK-RESULTS.md ENGINE-REFERENCE.md out/specs/ && cp -r results out/specs/bench-results
           python3 -I -X utf8 dev/full-library-runs/run_summary.py out out/summary.json out/summary.md || rc=1
-          printf '\nJobs: parity %s, otzaria %s\n' "${{ needs.parity.result }}" "${{ needs.otzaria.result }}" >> out/summary.md
+          printf '\nJobs: tools %s, speed %s, correctness %s\n' "${{ needs.tools.result }}" "${{ needs.speed.result }}" "${{ needs.correctness.result }}" >> out/summary.md
           cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
-          [ "${{ needs.parity.result }}" = success ] && [ "${{ needs.otzaria.result }}" = success ] || rc=1
+          [ "${{ needs.tools.result }} ${{ needs.speed.result }} ${{ needs.correctness.result }}" = "success success success" ] || rc=1
           exit $rc
       - name: print key results into the log (artifact downloads may be blocked)
         if: always()
