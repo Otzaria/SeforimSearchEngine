@@ -1,0 +1,19 @@
+# A pull request that is merged or closed needs its checks no more (a merge is checked on master): this run
+# takes the concurrency group of its push-checks run, which cancels it.
+name: cancel-closed-pr
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: push-checks-pull_request-refs/pull/${{ github.event.pull_request.number }}/merge
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "the checks of this pull request, if any still ran, are cancelled"

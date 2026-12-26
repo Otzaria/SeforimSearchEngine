@@ -31,6 +31,10 @@ on:
         description: catalog entries of the real seforim.db fed (0 = all)
         default: "400"
 
+# Of the pushes that wait while one is checked only the last stays. Runs by hand never replace each other.
+concurrency:
+  group: otzaria-shared-index-${{ github.event_name == 'push' && github.ref || github.run_id }}
+
 env:
   PYTHONUTF8: "1"
 

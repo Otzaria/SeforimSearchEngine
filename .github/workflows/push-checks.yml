@@ -19,11 +19,17 @@ on:
   # a full check of a commit that a later push does not cancel (the event is in the group)
   workflow_dispatch:
 
-# Every commit pushed to master is checked to the end (its own group: a later push neither
-# cancels nor replaces its run; issue #50, NE-066). A pull request checks only its newest commit.
+# Only the newest commit is checked. In a pull request (and by hand on a branch) a new run cancels the one
+# before it, and closing or merging it cancels its run (cancel-closed-pr.yml, by this group's name). On master
+# the running check goes to the end, so that pushes in a row never leave master without a finished one (issue
+# #50, NE-066); of the pushes that wait meanwhile GitHub keeps the last, which holds all of them.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: push-checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+  actions: read # job lint: the last commit checked on master
 
 jobs:
   sync:
@@ -48,8 +54,17 @@ jobs:
       - name: rustfmt (ratchet)
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           rustfmt --version
+          # a push whose check was replaced by this one is checked here: from the last commit that was checked
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            checked="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/push-checks.yml/runs?branch=$GITHUB_REF_NAME&event=push&status=completed&per_page=100" \
+              --jq '.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure") | .head_sha')" || checked=""
+            for sha in $checked; do
+              if [ "$sha" != "$GITHUB_SHA" ] && git merge-base --is-ancestor "$sha" HEAD; then BASE="$sha"; break; fi
+            done
+          fi
           if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE="$(git rev-parse HEAD^)"
           fi
