@@ -8,17 +8,20 @@
 # pubspec is put back afterwards.
 set -euo pipefail
 [ $# = 3 ] || { sed -n '2,9p' "$0"; exit 2; }
-lib="$2"; out="$3"
+lib="$2"
+mkdir -p "$3"
+out="$(cd "$3" && pwd)"
 [ -f "$lib" ] || { echo "no engine library: $lib" >&2; exit 1; }
 lib="$(cd "$(dirname "$lib")" && pwd)/$(basename "$lib")"
 # Windows: a native path (D:/a/...), which Dart reads
-if command -v cygpath >/dev/null; then lib="$(cygpath -m "$lib")"; fi
+if command -v cygpath >/dev/null; then lib="$(cygpath -m "$lib")"; out="$(cygpath -m "$out")"; fi
 cd "$1/otzaria"
 pubspec="$PWD/demo/pubspec.yaml"
 keep="$(mktemp)"
 cp "$pubspec" "$keep"
 trap 'cp "$keep" "$pubspec"; rm -f "$keep"' EXIT
 python -I -X utf8 - demo/pubspec.yaml "$lib" <<'PY'
+import json
 import sys
 path, lib = sys.argv[1:]
 text = open(path, encoding="utf-8").read()
@@ -26,10 +29,10 @@ old = "      source: cargo\n"
 if text.count(old) != 1:
     sys.exit(f"{path}: expected one `source: cargo` user-define, found {text.count(old)}")
 with open(path, "w", encoding="utf-8", newline="\n") as f:
-    f.write(text.replace(old, f"      source: file\n      path: '{lib}'\n"))
+    f.write(text.replace(old, f"      source: file\n      path: {json.dumps(lib, ensure_ascii=False)}\n"))
 PY
 dart pub get >/dev/null
 cd demo
 dart pub get >/dev/null
-dart build cli -t bin/otzaria_demo.dart -o "$out" 2>&1 | tail -20
+dart build cli -t bin/otzaria_demo.dart -o "$out"
 ls "$out/bundle/bin" "$out/bundle/lib"

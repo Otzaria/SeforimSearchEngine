@@ -54,6 +54,10 @@ on:
 env:
   OUT: C:/bench
   PYTHONUTF8: "1"
+  GH_TOKEN: ${{ github.token }}
+  DB_TAG: ${{ inputs.db_tag }}
+  PAGE: ${{ inputs.page }}
+  WARM_RUNS: ${{ inputs.warm_runs }}
 
 jobs:
   speed:
@@ -70,35 +74,22 @@ jobs:
       - name: check the inputs (query ids, the baseline commit)
         id: plan
         shell: bash
-        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
+          [[ "$PAGE" =~ ^[1-9][0-9]*$ && "$WARM_RUNS" =~ ^[0-9]+$ ]] || {
+            echo "::error::page must be positive and warm_runs must be nonnegative"; exit 1; }
           python -I -X utf8 dev/full-library-runs/search_speed_by_type.py plan "$QUERIES" "$ONLY" | tr -d '\r' | tee -a "$GITHUB_OUTPUT"
           # the full hash: git fetches no commit by a short one
           if [ -n "$BASELINE" ] && [ "$BASELINE" != head ]; then
             sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$BASELINE" --jq .sha)" || { echo "::error::no commit '$BASELINE' in this repo"; exit 1; }
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            git fetch -q --depth 1 origin "$sha"
+            format() { sed -n "s/^const String indexSchemaVersion = '\([^']*\)';$/\1/p"; }
+            current_format="$(format < otzaria/lib/index_format.dart)"
+            baseline_format="$(git show "$sha:otzaria/lib/index_format.dart" | format)"
+            [ -n "$baseline_format" ] && [ "$baseline_format" = "$current_format" ] || {
+              echo "::error::index format differs: baseline $baseline_format, current $current_format"; exit 1; }
             echo "baseline_sha=$sha" | tee -a "$GITHUB_OUTPUT"
           fi
-      # the seforim.db archive: full-library-setup restores it from the cache; put there first if it is gone
-      - id: db
-        uses: actions/cache/restore@v4
-        with:
-          path: C:/bench/data/seforim-schema7.db.zst
-          key: seforim-db-${{ inputs.db_tag }}
-          lookup-only: true
-      - if: steps.db.outputs.cache-hit != 'true'
-        uses: actions/setup-python@v5
-        with: { python-version: "3.14" }
-      - name: download seforim.db (not in the cache)
-        if: steps.db.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
-          dev/full-library-runs/run-all.sh --steps db
-      - if: steps.db.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: C:/bench/data/seforim-schema7.db.zst
-          key: seforim-db-${{ inputs.db_tag }}
       - uses: ./.github/actions/full-library-setup
         with: { db_tag: "${{ inputs.db_tag }}" }
       - uses: dart-lang/setup-dart@v1
@@ -115,22 +106,26 @@ jobs:
             names+=("$name"); pids+=($!)
           }
           # from its own folder: its .cargo/config.toml and rust-toolchain.toml
-          baseline_engine() { cd C:/bench/base && CARGO_TARGET_DIR=C:/bench/base-target cargo build --release -p seforim-engine; }
+          baseline_engine() (
+            cd C:/bench/base
+            faiss="$(dev/faiss-prebuilt/fetch_prebuilt.sh)"
+            OTZARIA_FAISS_DIR="$(cygpath -m "$faiss")" CARGO_TARGET_DIR=C:/bench/base-target \
+              cargo build --release --locked -p seforim-engine
+          )
           mkdir -p /c/bench
           # the same commands as run-all.sh's build-tools, which then finds them built
-          if [ "$OTZARIA" = true ]; then
-            build otzaria cargo build --release --manifest-path dev/otzaria-reference-engine/Cargo.toml
-          fi
           if [ -n "$BASELINE_SHA" ]; then
-            git fetch -q --depth 1 origin "$BASELINE_SHA"
-            git worktree add -q C:/bench/base FETCH_HEAD
+            git worktree add --detach -q C:/bench/base "$BASELINE_SHA"
             (cd C:/bench/base && git submodule update --init -q engine/tantivy engine/SeforimSemanticSearch)
             # the baseline starts from the same restored third-party crates (rust-cache keeps none of the
             # workspace's own; what cargo finds stale it builds again), copied before our build adds to them
-            [ ! -d target ] || cp -r --preserve=timestamps target C:/bench/base-target || rm -rf C:/bench/base-target
+            [ ! -d target ] || cp -R --preserve=timestamps target C:/bench/base-target || rm -rf C:/bench/base-target
             build baseline baseline_engine
           fi
-          build ours cargo build --release -p seforim-engine
+          if [ "$OTZARIA" = true ]; then
+            build otzaria cargo build --release --locked --manifest-path dev/otzaria-reference-engine/Cargo.toml
+          fi
+          build ours cargo build --release --locked -p seforim-engine
           failed=()
           for i in "${!pids[@]}"; do wait "${pids[$i]}" || failed+=("${names[$i]}"); done
           [ ${#failed[@]} = 0 ] || { echo "::error::engine build failed: ${failed[*]}"; exit 1; }
@@ -140,7 +135,7 @@ jobs:
         run: |
           otz=""; [ "$OTZARIA" != true ] || otz=" otzaria"
           cat >> dev/full-library-runs/full-library.local.env <<EOF
-          TOOLS="engine demo$otz"
+          TOOLS="demo"
           INDEXES="marks$otz"
           EOF
           dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes 2>&1 | tee /c/bench/machine-and-builds.log
@@ -159,6 +154,7 @@ jobs:
           [ -z "$BASELINE_SHA" ] || dev/full-library-runs/build_dart_demo.sh C:/bench/base C:/bench/base-target/release/seforim_search_native.dll C:/bench/dartcli-base
           sync || true # the indexes and builds are on the disk before anything is timed
       - name: first-page speed per type (Dart, C#, engine, Otzaria; same runner)
+        id: timed
         shell: bash
         # the Dart Library's per-read stages of hits the texts decide (a line regex), in q-<id>-dart.log
         env: { SEFORIM_LIBRARY_TIMING: "1" }
@@ -172,28 +168,28 @@ jobs:
             --index C:/bench/indexes/ours-marks \
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
             --queries "$QUERIES" --out C:/bench/typespeed \
-            --runs "${{ inputs.warm_runs }}" --page "${{ inputs.page }}" \
+            --runs "$WARM_RUNS" --page "$PAGE" \
             --dart C:/bench/dartcli/bundle/bin/otzaria_demo.exe \
             --cs "$PWD/kitveihakodesh/demo/bin/Release/net10.0/SeforimSearch.Demo.exe" \
             --otz dev/otzaria-reference-engine/target/release/otzaria-reference-engine.exe --otz-index C:/bench/indexes/otzaria \
             "${only[@]}" 2>&1 | tee /c/bench/typespeed/typespeed.log
       - name: the same rows on the baseline engine, then before / after
-        if: ${{ !cancelled() && inputs.baseline != '' }}
+        if: ${{ !cancelled() && steps.timed.outcome != 'skipped' && inputs.baseline != '' }}
         shell: bash
-        env: { SEFORIM_LIBRARY_TIMING: "1" }
+        env: { SEFORIM_LIBRARY_TIMING: "1", BASELINE_DART_ARGS: "${{ inputs.baseline_dart_args }}" }
         run: |
           set -o pipefail
           base_lib="$PWD/target/release/seforim_search_native.dll"; base_dart=C:/bench/dartcli
           if [ "$BASELINE" != head ]; then base_lib=C:/bench/base-target/release/seforim_search_native.dll; base_dart=C:/bench/dartcli-base; fi
           only=()
           [ -z "$ONLY" ] || only=(--only "$ONLY")
-          python -I -X utf8 dev/full-library-runs/search_speed_by_type.py --lib "$base_lib" --dart-args="${{ inputs.baseline_dart_args }}" \
+          python -I -X utf8 dev/full-library-runs/search_speed_by_type.py --lib "$base_lib" --dart-args="$BASELINE_DART_ARGS" \
             --index C:/bench/indexes/ours-marks \
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
             --queries "$QUERIES" --out C:/bench/typespeed/baseline \
-            --runs "${{ inputs.warm_runs }}" --page "${{ inputs.page }}" \
+            --runs "$WARM_RUNS" --page "$PAGE" \
             --dart "$base_dart/bundle/bin/otzaria_demo.exe" "${only[@]}" 2>&1 | tee /c/bench/typespeed/baseline.log
-          echo "## before ($BASELINE ${{ inputs.baseline_dart_args }}) / after ($GITHUB_SHA)"
+          echo "## before ($BASELINE $BASELINE_DART_ARGS) / after ($GITHUB_SHA)"
           python -I -X utf8 dev/full-library-runs/search_speed_by_type.py compare C:/bench/typespeed/baseline/typespeed.json \
             C:/bench/typespeed/typespeed.json | tee C:/bench/typespeed/before-after.md
       - name: print results into the log
@@ -224,6 +220,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
+      ONLY: ${{ inputs.perf }}
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
       RUSTFLAGS: -C force-frame-pointers=yes
@@ -231,7 +228,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
       - name: check the input (query ids)
-        run: python3 -I -X utf8 dev/full-library-runs/search_speed_by_type.py plan dev/full-library-runs/search-speed-by-type-queries.json "${{ inputs.perf }}"
+        run: python3 -I -X utf8 dev/full-library-runs/search_speed_by_type.py plan dev/full-library-runs/search-speed-by-type-queries.json "$ONLY"
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
       - uses: actions/setup-python@v5
         with: { python-version: "3.14" }
@@ -251,7 +248,7 @@ jobs:
           nproc; free -g; grep -m1 'model name' /proc/cpuinfo
       - name: tools, DB and index (positions + keep marks)
         run: |
-          printf 'OUT_DIR=/mnt/bench\nDB_TAG=%s\nTOOLS="engine demo"\nINDEXES="marks"\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
+          printf 'OUT_DIR=/mnt/bench\nDB_TAG=%q\nTOOLS="engine demo"\nINDEXES="marks"\n' "$DB_TAG" > dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes
       - name: Dart demo (requests are built by the Dart simple API)
         run: |
@@ -263,8 +260,8 @@ jobs:
             --index /mnt/bench/indexes/ours-marks \
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py /mnt/bench/data --find-only | tail -n1)" \
             --queries dev/full-library-runs/search-speed-by-type-queries.json --out /mnt/bench/typespeed \
-            --runs "${{ inputs.warm_runs }}" --page "${{ inputs.page }}" \
-            --dart /mnt/bench/dartcli/bundle/bin/otzaria_demo --only "${{ inputs.perf }}" --perf "$PERF" 2>&1 \
+            --runs "$WARM_RUNS" --page "$PAGE" \
+            --dart /mnt/bench/dartcli/bundle/bin/otzaria_demo --only "$ONLY" --perf "$PERF" 2>&1 \
             | sed 's/[^ -~]/?/g'
       - if: always()
         name: engine stage timings
