@@ -8,6 +8,9 @@
 # vcruntime140_1.dll, msvcp140.dll, vcomp140.dll, x64, from the Visual Studio that built it;
 # dev/release/vc_runtime.py) and their SHA-256 sums (vc-runtime.sha256), for a host to ship beside it:
 # Windows 10 and later then need no installed redistributable (ENGINE-REFERENCE.md, "Windows runtime").
+# A pushed commit that changes nothing the library is built from gets the assets of the commit before it
+# (dev/release/reuse_windows_dll.sh; the release's notes name the commit the library was built from, as its
+# se_build_info does); every master commit still has its own complete release. A dispatch always builds.
 # Dispatch with `sha` = an older master commit: builds its release if it has none, or adds the runtime
 # DLLs (and sums) to a release that lacks them.
 name: native-windows-dll-per-commit
@@ -95,16 +98,24 @@ jobs:
           # cannot be built here.
           [ -f .github/actions/checkout-engine-sources-and-faiss/action.yml ] || {
             echo "::error::$SHA predates .github/actions/checkout-engine-sources-and-faiss: this workflow cannot build it"; exit 1; }
+      # Leaves `built` unset (so the commit is built below) whenever the reuse is not certain.
+      - name: The library of an earlier commit with the same inputs
+        id: reuse
+        if: github.event_name == 'push' && steps.have.outputs.release != '1'
+        continue-on-error: true
+        timeout-minutes: 5
+        env: { GH_TOKEN: "${{ github.token }}", SHA: "${{ steps.have.outputs.sha }}", REPO: "${{ github.repository }}" }
+        run: dev/release/reuse_windows_dll.sh "$SHA"
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
-        if: steps.have.outputs.release != '1'
+        if: steps.have.outputs.release != '1' && !steps.reuse.outputs.built
       - name: Build
-        if: steps.have.outputs.release != '1'
+        if: steps.have.outputs.release != '1' && !steps.reuse.outputs.built
         run: |
           set -o pipefail
           cargo build --release --locked -p seforim-engine 2>&1 | tee build.log
           ls -l target/release/seforim_search_native.dll
       - name: Visual C++ runtime DLLs to ship beside the library
-        if: steps.have.outputs.release != '1' || steps.have.outputs.runtime_missing == '1'
+        if: (steps.have.outputs.release != '1' && !steps.reuse.outputs.built) || steps.have.outputs.runtime_missing == '1'
         run: python -I -X utf8 "$RUNNER_TEMP/release-scripts/vc_runtime.py" --arch x64 --out vc-runtime
       - name: The existing release's library (to check its imports)
         if: steps.have.outputs.release == '1' && steps.have.outputs.runtime_missing == '1'
@@ -117,9 +128,10 @@ jobs:
         run: python -I -X utf8 "$RUNNER_TEMP/release-scripts/windows_imports.py" target/release/seforim_search_native.dll --shipped vc-runtime
       - name: Release
         if: steps.have.outputs.release != '1'
-        env: { GH_TOKEN: "${{ github.token }}", SHA: "${{ steps.have.outputs.sha }}", REPO: "${{ github.repository }}" }
+        env: { GH_TOKEN: "${{ github.token }}", SHA: "${{ steps.have.outputs.sha }}", BUILT: "${{ steps.reuse.outputs.built || steps.have.outputs.sha }}", REPO: "${{ github.repository }}" }
         run: |
-          notes="seforim_search_native.dll (windows-x64) built from $SHA by native-windows-dll-per-commit.yml, and the Visual C++ runtime DLLs it imports (x64, from the Visual Studio that built it) to ship beside it, with their SHA-256 sums (vc-runtime.sha256)."
+          notes="seforim_search_native.dll (windows-x64) built from $BUILT by native-windows-dll-per-commit.yml, and the Visual C++ runtime DLLs it imports (x64, from the Visual Studio that built it) to ship beside it, with their SHA-256 sums (vc-runtime.sha256)."
+          [ "$BUILT" = "$SHA" ] || notes="$notes $SHA changes nothing the library is built from, so it has that commit's library."
           create() { gh release create "native-$SHA" target/release/seforim_search_native.dll vc-runtime/* \
             --target "$1" --prerelease --title "Native Windows x64 ${SHA::8}" --notes "$notes$2" 2>err.txt; }
           # A draft the refused create left behind (gh drafts, uploads, then publishes; publishing makes the tag).
