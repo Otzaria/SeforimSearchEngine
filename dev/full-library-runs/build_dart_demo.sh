@@ -14,13 +14,18 @@ out="$(cd "$3" && pwd)"
 [ -f "$lib" ] || { echo "no engine library: $lib" >&2; exit 1; }
 lib="$(cd "$(dirname "$lib")" && pwd)/$(basename "$lib")"
 # Windows: a native path (D:/a/...), which Dart reads
-if command -v cygpath >/dev/null; then lib="$(cygpath -m "$lib")"; out="$(cygpath -m "$out")"; fi
+python_bin=python3
+if command -v cygpath >/dev/null; then
+  lib="$(cygpath -m "$lib")"
+  out="$(cygpath -m "$out")"
+  python_bin=python
+fi
 cd "$1/otzaria"
 pubspec="$PWD/demo/pubspec.yaml"
 keep="$(mktemp)"
 cp "$pubspec" "$keep"
 trap 'cp "$keep" "$pubspec"; rm -f "$keep"' EXIT
-python -I -X utf8 - demo/pubspec.yaml "$lib" <<'PY'
+"$python_bin" -I -X utf8 - demo/pubspec.yaml "$lib" <<'PY'
 import json
 import sys
 path, lib = sys.argv[1:]
