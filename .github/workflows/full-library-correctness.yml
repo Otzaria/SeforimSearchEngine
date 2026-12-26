@@ -87,15 +87,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
+      # push-checks' csharp-selftest keeps the library of each engine version
+      - uses: ./.github/actions/built-engine
+        id: built
+        with: { name: library }
       - uses: ./.github/actions/full-library-setup
         with:
           db_tag: "${{ inputs.db_tag }}"
           db: "false"
-          rust_cache_save: "${{ github.ref == 'refs/heads/master' }}"
-      - name: build the engine, the C# demo and the Otzaria driver
+          rust_cache_save: "${{ github.ref == 'refs/heads/master' && steps.built.outputs.hit != 'true' }}"
+      - name: build the engine (unless kept), the C# demo and the Otzaria driver
         shell: bash
         run: |
-          echo 'TOOLS="engine demo otzaria"' >> dev/full-library-runs/full-library.local.env
+          engine="engine "
+          if [ "${{ steps.built.outputs.hit }}" = true ]; then
+            mkdir -p target/release; cp dev/.built/library/seforim_search_native.dll target/release/; engine=""
+          fi
+          echo "TOOLS=\"${engine}demo otzaria\"" >> dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps build-tools
       - uses: actions/upload-artifact@v4
         with:

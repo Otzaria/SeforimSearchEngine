@@ -81,7 +81,7 @@ jobs:
           dll=target/release/seforim_search_native.dll
           tools="engine demo"
           for c in $(git rev-list --first-parent HEAD); do
-            dev/release/same_engine_inputs.sh "$c" HEAD || break
+            dev/release/engine_inputs.sh --same "$c" HEAD || break
             digest="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/native-$c" \
               --jq 'select(.draft | not) | .assets[] | select(.name == "seforim_search_native.dll") | .digest // empty' 2>/dev/null)" || continue
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || continue

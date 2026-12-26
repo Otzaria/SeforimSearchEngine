@@ -6,3 +6,5 @@ __pycache__/
 native-artifacts/
 # prebuilt static FAISS prefixes (dev/faiss-prebuilt/fetch_prebuilt.sh)
 .faiss/
+# what CI takes from an earlier run (.github/actions/built-engine)
+.built/

@@ -19,7 +19,7 @@ runtime=(vcruntime140.dll vcruntime140_1.dll msvcp140.dll vcomp140.dll)
 build() { echo "building $sha: $1"; rm -rf "$dll" vc-runtime; exit 0; }
 
 same_inputs() {
-  dev/release/same_engine_inputs.sh "$1" "$2" &&
+  dev/release/engine_inputs.sh --same "$1" "$2" &&
   git diff --quiet "$1" "$2" -- dev/release/vc_runtime.py dev/release/windows_imports.py \
     .github/workflows/native-windows-dll-per-commit.yml
 }
