@@ -21,7 +21,9 @@ Footnotes: Otzaria rehydrates a line's notes into the line; ours indexes them as
 books account for, book by book, is classified `notes` automatically.
 For a case whose count differs (Otzaria total <= --diff-max), every hit of both sides is listed (ours: the
 request the Dart API built, through the C ABI; Otzaria: --limit all), notes lines mapped to their line, and
-sampled ours-only / Otzaria-only lines (with features) go into the result. Hand classes:
+sampled ours-only / Otzaria-only lines (with features) go into the result. Otzaria's list is read without
+the lines' text (`catalogue_db`: rendering 100,000 snippets a call was 90% of this script's time); the text of
+the sampled lines is read row by row. Hand classes:
 dev/full-library-runs/otzaria-parity-classes.json (case id -> [class, reason]; section `cases`, or `--variant`'s
 own whole section, e.g. `text_parts` for an index of lines of parts); else `unclassified`. --reclassify: a published result
 folder's classes and report again with the current hand classes.
@@ -157,6 +159,30 @@ class Ours:
         return [buf[3 * i + 1] for i in range(n)]
 
 
+def catalogue_db(db, path):
+    """The library's catalogue (book, category; `--books` reads them) in a database with no line text. Otzaria
+    picks and orders a page's hits from its index alone and reads seforim.db only to render each row's
+    snippet (7.6.2 search_engine.rs: run_search_and_count = ranked_page, then build_results; a row whose text
+    is unavailable is kept, with an empty text), so over this file it lists the same rows, only much faster."""
+    path.unlink(missing_ok=True)
+    con = sqlite3.connect(path, uri=True)
+    con.execute("ATTACH ? AS lib", (f"file:{db}?mode=ro",))
+    for t in ("book", "category"):
+        con.execute(f"CREATE TABLE {t} AS SELECT * FROM lib.{t}")
+    con.commit()
+    con.close()
+    return str(path)
+
+
+def without_generations(args):
+    """The args less `--generations <file>`: the search before stored that order in the index (set_book_order),
+    where `--order generation` reads it."""
+    if "--generations" not in args:
+        return list(args)
+    i = args.index("--generations")
+    return args[:i] + args[i + 2:]
+
+
 def parent(x):
     return ((x - R) >> 16) if x >= R else x
 
@@ -225,6 +251,7 @@ def main():
     classes = load_classes(o.variant)
     L = Lines(o.db)
     T = Texts(o.db)
+    cat_db = catalogue_db(o.db, out / "logs" / "catalogue.db")
     con = sqlite3.connect(f"file:{o.db}?mode=ro", uri=True)
     real_books = {r[0] for r in con.execute("SELECT id FROM book")}
     ours_lib = Ours(o.lib, o.index)
@@ -298,21 +325,30 @@ def main():
             if (ours["total"] != z["total"] or diffs) and z["total"] <= o.diff_max and req.exists() and not regex:
                 try:
                     raw = ours_lib.lines(req)
-                    zl, snip, errs = set(), {}, []
+                    zl, row_of, errs = set(), {}, []
                     for off in range(0, max(z["total"], 1), o.chunk):
-                        rc, so, se = run([o.otz, "search", o.db, o.otz_index, "--limit", str(o.chunk), "--offset", str(off)] + otz,
-                                         out / "logs" / f"{tag}-otz-all-{off}.log")
+                        rc, so, se = run([o.otz, "search", cat_db, o.otz_index, "--limit", str(o.chunk), "--offset", str(off)]
+                                         + without_generations(otz), out / "logs" / f"{tag}-otz-all-{off}.log")
                         if rc:
                             errs.append(f"offset {off}: exit {rc}: {ascii_(se[-200:])}")
                             break
-                        for ln in so.splitlines():
-                            if ln.startswith("{"):
-                                j = json.loads(ln)
-                                lid = L.line_id(j["book"], j["segment"] + (offset or 0))
-                                if lid is not None:
-                                    zl.add(lid); snip[lid] = j.get("text") or ""
+                        for k, ln in enumerate(l for l in so.split("\n") if l.startswith("{")):
+                            j = json.loads(ln)
+                            lid = L.line_id(j["book"], j["segment"] + (offset or 0))
+                            if lid is not None:
+                                zl.add(lid); row_of[lid] = (off + k, j["book"], j["segment"])
                     ol = {parent(x) for x in raw}
                     oo, zo = sorted(ol - zl), sorted(zl - ol)
+                    snip = {}
+                    for lid in zo[:o.sample]:  # Otzaria's text of the sampled lines, each at its own row
+                        row, book, seg = row_of[lid]
+                        rc, so, se = run([o.otz, "search", o.db, o.otz_index, "--limit", "1", "--offset", str(row)] + otz,
+                                         out / "logs" / f"{tag}-otz-row-{row}.log")
+                        j = next((json.loads(l) for l in so.split("\n") if l.startswith("{")), {})
+                        if rc or (j.get("book"), j.get("segment")) != (book, seg):
+                            errs.append(f"text of row {row}: exit {rc}, not the listed line: {ascii_(se[-200:])}")
+                            continue
+                        snip[lid] = j.get("text") or ""
                     smp = lambda ids: [[lid, ("footnoted," if lid in notes_lines else "") + features(T.get(lid)),
                                         code(T.get(lid) or "")[:400], code(snip.get(lid, ""))[:300]] for ids_ in [ids] for lid in ids_[:o.sample]]
                     c["lines"] = dict(ours_raw=len(raw), ours_lines=len(ol), otz_lines=len(zl), both=len(ol & zl),
@@ -330,6 +366,7 @@ def main():
               f"{'-' if not pg else 'same' if pg.get('same') else 'diff@' + str(pg.get('first_diff'))} lines "
               f"{ln.get('ours_only', '-')}/{ln.get('otz_only', '-')} -> {c['class']}", flush=True)
         res.append(c)
+    Path(cat_db).unlink()
     meta = dict(otzaria="otzaria_search_engine 7.6.2 (e5b040a)", commit=os.environ.get("GITHUB_SHA", "?")[:10],
                 run=os.environ.get("GITHUB_RUN_ID", "local"), index=Path(o.index).name, page=o.page,
                 segment_offset=offset)

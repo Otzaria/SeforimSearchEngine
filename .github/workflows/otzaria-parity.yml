@@ -34,60 +34,151 @@ on:
 env:
   OUT: C:/bench
   PYTHONUTF8: "1"
+  GH_TOKEN: ${{ github.token }} # find_or_download_seforim_db.py, gh
+
+permissions:
+  contents: read
+  actions: read # the reference artifact of an earlier run
 
 jobs:
-  db:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.14" }
-      - id: cache
-        uses: actions/cache@v4
-        with:
-          path: C:/bench/data/seforim-schema7.db.zst
-          key: seforim-db-${{ inputs.db_tag }}
-      - name: download seforim.db
-        if: steps.cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
-          dev/full-library-runs/run-all.sh --steps db
-          rm -f /c/bench/data/seforim.db
-
+  # One job: a second one only to fill the seforim.db cache waited a second time in the runner queue.
+  # Its id is full-library-correctness.yml's `parity` too: they share one rust-cache entry.
   parity:
-    needs: db
     runs-on: windows-latest
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
-        with: { submodules: recursive }
-      - uses: ./.github/actions/full-library-setup
-        with: { db_tag: "${{ inputs.db_tag }}" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.14" }
+      - uses: actions/setup-dotnet@v4
+        if: ${{ !inputs.text_parts }}
+        with: { dotnet-version: "10.0.x" }
       - uses: dart-lang/setup-dart@v1
+      - run: printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
+        shell: bash
+      - id: db
+        uses: actions/cache/restore@v4
+        with:
+          path: C:/bench/data/seforim-schema7.db.zst
+          key: seforim-db-${{ inputs.db_tag }}
+      - name: download seforim.db
+        if: steps.db.outputs.cache-hit != 'true'
+        shell: bash
+        run: dev/full-library-runs/run-all.sh --steps db
+      - if: steps.db.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:/bench/data/seforim-schema7.db.zst
+          key: seforim-db-${{ inputs.db_tag }}
+
+      # What is already built. The engine: this commit's DLL from native-windows-dll-per-commit.yml (the same
+      # cargo command on the same runner type), when that run is done. Otzaria's side (driver + index): fixed
+      # by the db tag and dev/otzaria-reference-engine, so the first run keeps it as an artifact (not a
+      # cache: 10 GB for the whole repo). Whatever is missing is built here.
+      - name: find what is already built
+        id: built
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          REFERENCE: otzaria-reference-${{ inputs.db_tag }}-${{ hashFiles('dev/otzaria-reference-engine/Cargo.toml', 'dev/otzaria-reference-engine/Cargo.lock', 'dev/otzaria-reference-engine/main.rs') }}
+        run: |
+          mkdir -p target/release
+          if gh release download "native-$GITHUB_SHA" -p seforim_search_native.dll -D target/release; then
+            echo "engine: the DLL of release native-$GITHUB_SHA"
+            echo "engine=true" >> "$GITHUB_OUTPUT"
+          else echo "engine: built here (no DLL of $GITHUB_SHA yet)"; fi
+          # only an artifact of a run of this repository, never of a fork's pull request
+          run_id="$(gh api "repos/$GH_REPO/actions/artifacts?name=$REFERENCE&per_page=100" --jq \
+            '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | first | .workflow_run.id // empty')" || run_id=""
+          echo "Otzaria's driver and index: $([ -n "$run_id" ] && echo "the artifact of run $run_id" || echo "built here")"
+          echo "reference_name=$REFERENCE" >> "$GITHUB_OUTPUT"
+          echo "reference_run=$run_id" >> "$GITHUB_OUTPUT"
+      - id: download
+        if: steps.built.outputs.reference_run != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.built.outputs.reference_name }}
+          run-id: ${{ steps.built.outputs.reference_run }}
+          github-token: ${{ github.token }}
+          path: C:/bench/reference
+      - name: unpack Otzaria's driver and index
+        id: reference
+        if: steps.built.outputs.reference_run != '' && steps.download.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          cd /c/bench
+          zstd -dc reference/otzaria-reference.tar.zst | tar -xf -
+          rm -r reference
+          mkdir -p "$GITHUB_WORKSPACE/dev/otzaria-reference-engine/target/release"
+          mv otzaria-reference-engine.exe "$GITHUB_WORKSPACE/dev/otzaria-reference-engine/target/release/"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/checkout-engine-sources-and-faiss
+        if: steps.built.outputs.engine != 'true' || steps.reference.outputs.ready != 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.built.outputs.engine != 'true' || steps.reference.outputs.ready != 'true'
+        with:
+          workspaces: |
+            . -> target
+            dev/otzaria-reference-engine -> target
+          # only a run that built both saves: a part would take the full entry's key
+          save-if: ${{ steps.built.outputs.engine != 'true' && steps.reference.outputs.ready != 'true' }}
       - name: tools and indexes (ours positions + keep marks, Otzaria)
         shell: bash
         run: |
-          # text_parts: ours is built below by the Dart demo (the package's index builder)
-          indexes="marks otzaria"
-          [ "${{ inputs.text_parts }}" = "true" ] && indexes="otzaria"
+          tools=""; indexes="otzaria" # Otzaria's index unpacked above is current: run-all.sh keeps it
+          [ "${{ steps.built.outputs.engine }}" = "true" ] || tools="engine"
+          # text_parts: ours is built below by the Dart demo (the package's index builder), not the C# one
+          [ "${{ inputs.text_parts }}" = "true" ] || { tools="$tools demo"; indexes="marks otzaria"; }
+          [ "${{ steps.reference.outputs.ready }}" = "true" ] || tools="$tools otzaria"
           cat >> dev/full-library-runs/full-library.local.env <<EOF
-          TOOLS="engine demo otzaria"
+          TOOLS="$tools"
           INDEXES="$indexes"
           EOF
           mkdir -p /c/bench
           dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes 2>&1 | tee /c/bench/machine-and-builds.log
           exit ${PIPESTATUS[0]}
+      # before the parity step: its generation cases store another book order in the index
+      - name: pack Otzaria's driver and index for the next runs
+        id: pack
+        if: steps.reference.outputs.ready != 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          cp dev/otzaria-reference-engine/target/release/otzaria-reference-engine.exe /c/bench/
+          cd /c/bench
+          # the done marker last: an archive cut short unpacks to an index run-all.sh builds again
+          tar -cf - otzaria-reference-engine.exe logs/build-otzaria.log indexes/otzaria .done/index-otzaria | zstd -q -T0 -1 -o otzaria-reference.tar.zst
+          ls -l otzaria-reference.tar.zst
+      - if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.built.outputs.reference_name }}
+          path: C:/bench/otzaria-reference.tar.zst
+          compression-level: 0
+          retention-days: 90
       - name: build summaries (stages, sizes)
         if: always()
         shell: bash
         run: |
           for f in /c/bench/logs/build-*.log; do echo "===== $f"; grep -E 'stage: |index size: |build: |EXIT |^ +\.[a-z]+ +[0-9.]+ MB|error' "$f" | sed 's/[^ -~]/?/g' | tail -n 60 || true; done
-      - name: Dart demo (AOT bundle; the engine library from the cargo build above)
+      - name: Dart demo (AOT bundle; bundles the engine library from above)
         shell: bash
         run: |
           set -o pipefail
+          # source: file, not cargo: the build hook's cargo compiled the whole engine a second time
+          python -I - "$(cygpath -m "$PWD")/target/release/seforim_search_native.dll" <<'EOF'
+          import sys
+          p = 'otzaria/demo/pubspec.yaml'
+          s = open(p, encoding='utf-8').read()
+          old = '      source: cargo\n'
+          assert old in s, 'demo pubspec: no source: cargo user-define'
+          s = s.replace(old, f"      source: file\n      path: '{sys.argv[1]}'\n")
+          open(p, 'w', encoding='utf-8', newline='\n').write(s)
+          EOF
           (cd otzaria && dart pub get >/dev/null)
           cd otzaria/demo
           dart pub get >/dev/null
@@ -117,7 +208,7 @@ jobs:
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
             --dart C:/bench/dartcli/bundle/bin/otzaria_demo.exe \
             --otz dev/otzaria-reference-engine/target/release/otzaria-reference-engine.exe --otz-index C:/bench/indexes/otzaria \
-            --out C:/bench/otzaria-parity --page "${{ inputs.page }}" "${only[@]}" 2>&1 | sed 's/[^ -~]/?/g'
+            --out C:/bench/otzaria-parity --page "${{ inputs.page }}" "${only[@]}" 2>&1 | sed -u 's/[^ -~]/?/g'
       - name: print results into the log
         if: always()
         shell: bash
