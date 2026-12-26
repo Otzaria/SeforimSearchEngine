@@ -1,0 +1,49 @@
+name: index-build-setup
+description: Everything before the measured builds of the index-build-*.yml workflows, on Windows (OUT_DIR C:/bench) and Linux (/mnt/bench) - toolchains, seforim.db and the benchmark tools (run-all.sh detect,db,build-tools).
+inputs:
+  db_tag: { required: true, description: Otzaria/SeforimLibrary release tag }
+  tools: { required: false, default: engine demo, description: "run-all.sh TOOLS (add otzaria only when its build is measured: 4-5 min to compile)" }
+  rust-cache:
+    required: false
+    default: ""
+    description: >-
+      shared-key of another workflow's rust-cache to start from (empty = none). Read only: these rare
+      manual runs saved 0.5-0.7 GB per job, which pushed the caches of the frequent runs out of the
+      repository's 10 GB. A missing cache costs compile time only.
+  rust-workspaces: { required: false, default: ". -> target", description: must equal the list of the workflow that saves that cache }
+runs:
+  using: composite
+  steps:
+    # the engine links FAISS (semantic search): submodules + the prebuilt, OTZARIA_FAISS_DIR
+    - uses: ./.github/actions/checkout-engine-sources-and-faiss
+    - uses: actions/setup-python@v5
+      with: { python-version: "3.14" }
+    - uses: actions/setup-dotnet@v4
+      with: { dotnet-version: "10.0.x" }
+    - if: inputs.rust-cache != ''
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.rust-cache }}
+        workspaces: ${{ inputs.rust-workspaces }}
+        save-if: "false"
+    # the archive full-library-correctness.yml caches; not there = run-all.sh downloads it below, so
+    # no job of its own has to run (and queue) first. Linux always downloads (under 30 s).
+    - if: runner.os == 'Windows'
+      uses: actions/cache/restore@v4
+      with:
+        path: C:/bench/data/seforim-schema7.db.zst
+        key: seforim-db-${{ inputs.db_tag }}
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo mkdir -p /mnt/bench && sudo chown "$USER" /mnt/bench
+        df -h / /mnt; nproc; free -m; grep -m1 'model name' /proc/cpuinfo
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }} # find_or_download_seforim_db.py
+        DB_TAG: ${{ inputs.db_tag }}
+        TOOLS: ${{ inputs.tools }}
+        OUT_DIR: ${{ runner.os == 'Windows' && '/c/bench' || '/mnt/bench' }}
+      run: |
+        printf 'OUT_DIR=%s\nDB_TAG=%s\nTOOLS="%s"\n' "$OUT_DIR" "$DB_TAG" "$TOOLS" > dev/full-library-runs/full-library.local.env
+        dev/full-library-runs/run-all.sh --steps detect,db,build-tools

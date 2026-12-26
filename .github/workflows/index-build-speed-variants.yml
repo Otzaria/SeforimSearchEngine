@@ -27,26 +27,6 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
-  db: # as full-library-correctness.yml's: the seforim.db archive cached for this tag
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.14" }
-      - id: cache
-        uses: actions/cache@v4
-        with:
-          path: C:/bench/data/seforim-schema7.db.zst
-          key: seforim-db-${{ inputs.db_tag }}
-      - name: download seforim.db
-        if: steps.cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
-          dev/full-library-runs/run-all.sh --steps db
-          rm -f /c/bench/data/seforim.db
-
   plan:
     runs-on: ubuntu-latest
     outputs: { variants: "${{ steps.v.outputs.variants }}" }
@@ -56,7 +36,7 @@ jobs:
           echo "variants=$(for v in ${{ inputs.windows_variants }}; do [ "$v" = base ] || echo "$v"; done | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
 
   windows:
-    needs: [db, plan]
+    needs: plan
     if: needs.plan.outputs.variants != '[]'
     strategy:
       fail-fast: false
@@ -69,13 +49,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
-      - uses: ./.github/actions/full-library-setup
-        with: { db_tag: "${{ inputs.db_tag }}" }
-      - name: tools + DB
-        shell: bash
-        run: |
-          printf 'TOOLS="engine demo"\n' >> dev/full-library-runs/full-library.local.env
-          dev/full-library-runs/run-all.sh --steps detect,db,build-tools
+      - uses: ./.github/actions/index-build-setup
+        with:
+          db_tag: "${{ inputs.db_tag }}"
+          rust-cache: otzaria
+          rust-workspaces: |
+            . -> target
+            dev/otzaria-reference-engine -> target
       - name: variants
         shell: bash
         run: |
@@ -102,24 +82,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
-      # the engine links FAISS (semantic search, default feature): its prebuilt and OTZARIA_FAISS_DIR
-      - uses: ./.github/actions/checkout-engine-sources-and-faiss
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.14" }
-      - uses: actions/setup-dotnet@v4
-        with: { dotnet-version: "10.0.x" }
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/index-build-setup
         with:
-          workspaces: |
-            . -> target
-      - name: disk
-        run: |
-          sudo mkdir -p /mnt/bench && sudo chown "$USER" /mnt/bench
-          df -h / /mnt; nproc; free -g; grep -m1 'model name' /proc/cpuinfo
-      - name: tools + DB
-        run: |
-          printf 'OUT_DIR=/mnt/bench\nDB_TAG=%s\nTOOLS="engine demo"\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
-          dev/full-library-runs/run-all.sh --steps detect,db,build-tools
+          db_tag: "${{ inputs.db_tag }}"
+          rust-cache: bench
       - name: variants
         run: |
           set -u +e +o pipefail
