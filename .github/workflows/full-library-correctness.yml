@@ -2,11 +2,11 @@
 # Otzaria), the FtsLib parity sets, the Otzaria hit-count comparison and the cross-line +
 # sameSection verification, all through dev/full-library-runs/run-all.sh.
 # Jobs: `tools` builds the engine, the C# demo and the Otzaria driver once; `speed` times the four
-# index builds and then the search speed of all four engines (ours both flavours, FtsLib, Otzaria) on
-# that one runner, one thing at a time, so they compare with each other (user's rule; absolute times
-# are a shared runner's, not a user machine's); `correctness` has every check, on indexes of its own,
-# so that no check lengthens the timed job, which decides how long the run takes (about 2 of its
-# hours are the timed searches).
+# index builds and then the search speed of all four engines (ours both flavours, FtsLib, Otzaria), one
+# thing at a time. The timed searches are about 2 hours, so the queries are dealt out to several runners
+# (input `speed_parts`); a query's four engines always run on one runner, so they compare with each other
+# (user's rule; absolute times are a shared runner's, not a user machine's); `correctness` has every check, on indexes of its own,
+# so that no check lengthens the timed jobs or runs beside a timed step.
 # Result: one artifact `fullrun-report` (logs, parity diffs, hit counts, verification,
 # build reports, regenerated specs, summary.json). Fetch: gh run download <run id> -n fullrun-report
 name: full-library-correctness
@@ -22,9 +22,9 @@ on:
       parity_sets:
         description: FtsLib parity sets
         default: diff10 large words rules ketiv
-      speed_jobs:
-        description: 'Speed query sets, one runner per list item (each times all four engines on its sets)'
-        default: '["large words rules"]'
+      speed_parts:
+        description: 'Speed: one runner per item I/K, each times every K-th query in all four engines (["1/1"] = one runner)'
+        default: '["1/4","2/4","3/4","4/4"]'
   workflow_call:
     inputs:
       db_tag:
@@ -33,9 +33,9 @@ on:
       parity_sets:
         type: string
         default: diff10 large words rules ketiv
-      speed_jobs:
+      speed_parts:
         type: string
-        default: '["large words rules"]'
+        default: '["1/4","2/4","3/4","4/4"]'
 
 permissions:
   contents: read
@@ -103,7 +103,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sets: ${{ fromJSON(inputs.speed_jobs) }}
+        part: ${{ fromJSON(inputs.speed_parts) }}
     runs-on: windows-latest
     timeout-minutes: 355
     steps:
@@ -130,7 +130,7 @@ jobs:
           TOOLS="ftslibdump otzaria"
           INDEXES="ftslib otzaria"
           SPEED_ENGINES="pos nopos fts otz"
-          SPEED_SETS="${{ matrix.sets }}"
+          SPEED_PART="${{ matrix.part }}"
           RUNS=3
           EOF
           dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes
@@ -223,8 +223,7 @@ jobs:
         run: |
           set -o pipefail; rc=0
           mkdir -p out/logs results
-          # last wins: the index build times and Otzaria's timings of the report are job speed's
-          for p in parts/part-tools parts/part-correctness parts/part-speed-*; do [ ! -d "$p" ] || cp -r "$p"/. out/; done
+          python3 -X utf8 dev/full-library-runs/merge_run_parts.py parts out || rc=1
           printf 'OUT_DIR=%s\nRESULTS_DIR=%s\n' "$PWD/out" "$PWD/results" > dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps report 2>&1 | tee out/logs/report-step.log || true
           mkdir -p out/specs && cp BENCHMARK-RESULTS.md ENGINE-REFERENCE.md out/specs/ && cp -r results out/specs/bench-results

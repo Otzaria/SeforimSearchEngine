@@ -17,6 +17,13 @@ if it fails it is kept as the failing sample and no timed runs follow), then N
 runs per query; each stage is the median of the N (mean of the two middle values
 for even N). Every run is appended to search-<n>.log.
 
+--part I/K (I from 1 to K): only every K-th query, from the I-th on; the queries keep their
+numbers. K machines time one query file together: every engine runs a query on the same machine,
+so the engines still compare with each other, query by query and in total. Then:
+  python -I dev/full-library-runs/search_report.py --merge <out dir> <part dir> [<part dir> ...]
+writes the one search-report.json (and .md, where the parts have one) of the K parts, the same
+for the reports of otzaria_search_timing.py; exit 1 and no report when a query is missing or there twice.
+
 Load mode (issue #31):
   python -I dev/full-library-runs/search_report.py <demo exe> <index dir> <queries.txt> <out dir> --load N
       [--db <seforim.db>] [--rounds R] [--commit-every MS] [--update-lines K]
@@ -53,6 +60,7 @@ Every run's full stdout/stderr is in <out dir>/search-<n>.log; the exit code
 of each run is in the report, and a non-zero exit is flagged.
 """
 import datetime
+import json
 import os
 import re
 import subprocess
@@ -69,7 +77,15 @@ def median(values):
     return v[h] if len(v) % 2 else (v[h - 1] + v[h]) / 2
 
 
-def main(exe, index, queries, out, ftslib_db=None, runs=1, db=None):
+def parse_part(text):
+    """"I/K" -> (I, K), I from 1 to K."""
+    m = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
+        sys.exit("--part needs I/K, I from 1 to K")
+    return int(m.group(1)), int(m.group(2))
+
+
+def main(exe, index, queries, out, ftslib_db=None, runs=1, db=None, part=(1, 1)):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, SEFORIM_ENGINE_TIMING="1")
@@ -77,6 +93,8 @@ def main(exe, index, queries, out, ftslib_db=None, runs=1, db=None):
     lines = [l for l in Path(queries).read_text(encoding="utf-8").splitlines()
              if l.strip() and not l.startswith("#")]
     for n, line in enumerate(lines):
+        if n % part[1] != part[0] - 1:
+            continue
         query, _, dist = line.partition("\t")
         if ftslib_db:
             args = [exe, "search", ftslib_db, index]
@@ -123,34 +141,65 @@ def main(exe, index, queries, out, ftslib_db=None, runs=1, db=None):
         status = "OK" if code == 0 else f"FAILED exit {code} (see {log.name})"
         print(f"[{n + 1}/{len(lines)}] {query}: {status}, total {total} ms", flush=True)
 
-    def f(v, digits=0):
-        return "-" if v is None else f"{v:,.{digits}f}"
-
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     size = sum(f2.stat().st_size for f2 in Path(index).iterdir() if f2.is_file())
     engine = "FtsLib (KitveiHakodesh Core searcher)" if ftslib_db else "tantivy engine (SeforimSearch.Demo)"
-    md = [f"# Search timing report ({stamp})", "",
-          f"Engine: {engine}. Runs per query: {runs}" + (" (median, after one warm-up)" if runs > 1 else "") + f". Index: `{index}` ({size / 1e6:,.1f} MB). Runner: `{exe}`.", "",
-          "| # | query | dist | exit | engine hits | shown hits | weight ms | walks + collect ms | host ms | first batch ms | total ms | process ms |",
-          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    for (n, q, d, code, raw, hits, w, c, h, first, total, wall) in rows:
-        md.append(f"| {n} | {q} | {d} | {code} | {f(raw)} | {f(hits)} | {f(w, 1)} | {f(c, 1)} | {f(h)} | {f(first)} | {f(total)} | {f(wall)} |")
-    failed = [r for r in rows if r[3] != 0]
-    md += ["", f"{len(rows)} queries, {len(failed)} failed." + (" Failed: " + ", ".join(str(r[0]) for r in failed) if failed else ""),
-           "", "Stages: weight = query weight build (engine); walks + collect = FST walks / FM lookups + caps and postings to hits (engine); "
-           "host = text fetch from seforim.db + snippet locate + neighbour widening; process = whole process incl. start-up and index open.",
-           "Full logs: search-<n>.log next to this report."]
-    import json
-    (out / "search-report.json").write_text(json.dumps({
+    data = {
         "engine": engine, "index": index, "index_bytes": size, "runs": runs,
+        "exe": exe, "date": stamp, "queries": len(lines),
         "rows": [dict(n=r[0], query=r[1], dist=r[2], exit=r[3], engine_hits=r[4], hits=r[5],
                       weight_ms=r[6], walks_collect_ms=r[7], host_ms=r[8], first_ms=r[9],
                       total_ms=r[10], process_ms=r[11]) for r in rows],
-    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    }
+    write_json(out, data)
+    print(f"report: {write_markdown(out, data)}", flush=True)
+    return 1 if any(r[3] != 0 for r in rows) else 0
+
+
+def write_json(out, data):
+    (out / "search-report.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def write_markdown(out, d):
+    def f(v, digits=0):
+        return "-" if v is None else f"{v:,.{digits}f}"
+
+    runs = d["runs"]
+    md = [f"# Search timing report ({d['date']})", "",
+          f"Engine: {d['engine']}. Runs per query: {runs}" + (" (median, after one warm-up)" if runs > 1 else "") + f". Index: `{d['index']}` ({d['index_bytes'] / 1e6:,.1f} MB). Runner: `{d['exe']}`.", "",
+          "| # | query | dist | exit | engine hits | shown hits | weight ms | walks + collect ms | host ms | first batch ms | total ms | process ms |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in d["rows"]:
+        md.append(f"| {r['n']} | {r['query']} | {r['dist']} | {r['exit']} | {f(r['engine_hits'])} | {f(r['hits'])} | {f(r['weight_ms'], 1)} | {f(r['walks_collect_ms'], 1)} | {f(r['host_ms'])} | {f(r['first_ms'])} | {f(r['total_ms'])} | {f(r['process_ms'])} |")
+    failed = [r["n"] for r in d["rows"] if r["exit"] != 0]
+    md += ["", f"{len(d['rows'])} queries, {len(failed)} failed." + (" Failed: " + ", ".join(map(str, failed)) if failed else ""),
+           "", "Stages: weight = query weight build (engine); walks + collect = FST walks / FM lookups + caps and postings to hits (engine); "
+           "host = text fetch from seforim.db + snippet locate + neighbour widening; process = whole process incl. start-up and index open.",
+           "Full logs: search-<n>.log next to this report."]
     report = out / "search-report.md"
     report.write_text("\n".join(md) + "\n", encoding="utf-8")
-    print(f"report: {report}", flush=True)
-    return 1 if failed else 0
+    return report
+
+
+def merge(out, parts):
+    """One report of the --part reports in `parts` (directories); none when a query is missing."""
+    out = Path(out)
+    parts = [Path(p) for p in parts]
+    cut = [p for p in parts if not (p / "search-report.json").exists()]
+    if cut:
+        print(f"{out.name}: no search-report.json in {', '.join(map(str, cut))}: NOT merged", flush=True)
+        return 1
+    data = [json.loads((p / "search-report.json").read_text(encoding="utf-8")) for p in parts]
+    d = dict(data[0], rows=sorted((r for x in data for r in x["rows"]), key=lambda r: r["n"]))
+    whole = [r["n"] for r in d["rows"]] == list(range(d["queries"]))
+    print(f"{out.name}: {len(d['rows'])} of {d['queries']} queries from {len(parts)} parts" + ("" if whole else ": NOT merged"), flush=True)
+    if not whole:
+        return 1
+    out.mkdir(parents=True, exist_ok=True)
+    write_json(out, d)
+    if (parts[0] / "search-report.md").exists():
+        write_markdown(out, d)
+    return 0
 
 
 def pct(values, p):
@@ -163,7 +212,6 @@ def pct(values, p):
 
 
 def load_main(exe, index, queries, out, searchers, db=None, rounds=3, commit_every=1000, update_lines=100):
-    import json
     import shutil
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -274,6 +322,15 @@ def load_main(exe, index, queries, out, searchers, db=None, rounds=3, commit_eve
 
 if __name__ == "__main__":
     a = sys.argv[1:]
+    if a and a[0] == "--merge":
+        if len(a) < 3:
+            sys.exit("--merge <out dir> <part dir> [<part dir> ...]")
+        sys.exit(merge(a[1], a[2:]))
+    part = (1, 1)
+    if "--part" in a:
+        i = a.index("--part")
+        part = parse_part(a[i + 1])
+        del a[i:i + 2]
     ftslib_db = None
     if "--ftslib" in a:
         i = a.index("--ftslib")
@@ -313,4 +370,4 @@ if __name__ == "__main__":
         sys.exit(load_main(*a[:4], searchers=load_n, db=demo_db, rounds=int_opt("--rounds", 3),
                            commit_every=int_opt("--commit-every", 1000),
                            update_lines=int_opt("--update-lines", 100)))
-    sys.exit(main(*a[:4], ftslib_db=ftslib_db, runs=runs, db=demo_db))
+    sys.exit(main(*a[:4], ftslib_db=ftslib_db, runs=runs, db=demo_db, part=part))
