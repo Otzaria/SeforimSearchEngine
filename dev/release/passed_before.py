@@ -12,7 +12,7 @@ What counts, for each of the two (anything else, and any doubt or API error, mea
 - a finished run on exactly this commit: an earlier release.yml run (or an earlier attempt of this
   run), or a manual run of the workflow itself;
 - every one of its jobs succeeded, its last job (`report`) included;
-- a manual run used the workflow's default inputs (read from its logs: the API does not give inputs);
+- a manual run used the workflow's default inputs (recorded in the run title);
 - the newest finished result decides: a failure after a pass means it runs again;
 - it is at most MAX_AGE_DAYS old (the runner images and their toolchain move on).
 
@@ -31,16 +31,12 @@ MAX_AGE_DAYS = 7
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# output name: (its job in release.yml, the workflow file, the job that ends it (None: a plain
-# matrix), {workflow_call input: how a job's log shows its value})
+# A partial rerun may contain only a subset of the previous attempt's jobs.
+# The full-library report gates all shards. Cold start has one job per runner.
 CHECKS = {
-    "full_library": ("full-library", "full-library-correctness.yml", "report", {
-        "db_tag": r"^\S+\s+db_tag: (\S+)\s*$",
-        "parity_sets": r'PARITY_SETS="([^"$]*)"',
-        "speed_parts": r'SPEED_PART="([^"$]*)"',
-    }),
-    "cold_start": ("cold-start", "search-cold-start.yml", None, {
-        "lines": r'search_cold_start build "\$RUNNER_TEMP/idx" "([^"$]*)"',
+    "full_library": ("full-library", "full-library-correctness.yml", {"report"}),
+    "cold_start": ("cold-start", "search-cold-start.yml", {
+        "bench (ubuntu-latest)", "bench (windows-latest)", "bench (macos-latest)",
     }),
 }
 
@@ -77,7 +73,7 @@ def default_inputs(workflow):
             re.findall(r"^      (\w+):\n(?:        (?!default:).*\n)*        default: (.*)$", call, re.M)}
 
 
-def verdict(jobs, last_job):
+def verdict(jobs, required):
     """(finished at, passed) of one set of jobs, or None when it does not decide (never ran, cancelled)."""
     results = [j["conclusion"] for j in jobs]
     if not jobs or any(j["status"] != "completed" for j in jobs):
@@ -85,30 +81,21 @@ def verdict(jobs, last_job):
     finished = max(j["completed_at"] for j in jobs)
     if any(r in ("failure", "timed_out", "startup_failure") for r in results):
         return finished, False
-    if any(r != "success" for r in results) or (last_job and last_job not in [j["name"] for j in jobs]):
+    if any(r != "success" for r in results) or not required <= {j["name"] for j in jobs}:
         return None
     return finished, True
 
 
-def ran_with_defaults(jobs, workflow, shown):
-    # as sets of words: a list input's sets may be spread over several jobs, in any order
-    words = lambda text: set(re.findall(r"[\w./-]+", text))
-    want = {name: words(default) for name, default in default_inputs(workflow).items()}
-    if not want or set(want) - set(shown):
-        print(f"{workflow}: inputs {sorted(want)}, known here {sorted(shown)}: a manual run cannot be judged")
+def ran_with_defaults(run, workflow):
+    try:
+        used = json.loads(run["display_title"])
+    except (TypeError, ValueError):
         return False
-    seen = {name: set() for name in want}
-    for job in jobs:
-        log = fetch(f"actions/jobs/{job['id']}/logs")
-        for name in want:
-            for value in re.findall(shown[name], log, re.M):
-                seen[name] |= words(value)
-    print(f"{workflow}: inputs {seen}")
-    return seen == want
+    return used == default_inputs(workflow)
 
 
 def passed(sha, check):
-    caller, workflow, last_job, shown = CHECKS[check]
+    caller, workflow, required = CHECKS[check]
     this_run, this_attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
     found = []  # (finished at, passed, url)
     for run in pages(f"actions/workflows/release.yml/runs?head_sha={sha}", "workflow_runs"):
@@ -119,16 +106,15 @@ def passed(sha, check):
             jobs = [dict(j, name=j["name"].split(" / ", 1)[1])
                     for j in pages(f"actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
                     if j["name"].startswith(caller + " / ")]
-            v = verdict(jobs, last_job)
+            v = verdict(jobs, required)
             if v:
                 found.append((*v, f"{run['html_url']}/attempts/{attempt}"))
-    for run in pages(f"actions/workflows/{workflow}/runs?head_sha={sha}", "workflow_runs"):
-        if run["head_sha"] != sha or run["status"] != "completed":
+    for run in pages(f"actions/workflows/{workflow}/runs?head_sha={sha}&event=workflow_dispatch", "workflow_runs"):
+        if run["head_sha"] != sha or run["status"] != "completed" or not ran_with_defaults(run, workflow):
             continue
-        jobs = pages(f"actions/runs/{run['id']}/jobs", "jobs")
-        v = verdict(jobs, last_job)
-        if v and (not v[1] or ran_with_defaults(jobs, workflow, shown)):
-            found.append((*v, run["html_url"]))
+        result = run["conclusion"]
+        if result in ("success", "failure", "timed_out", "startup_failure"):
+            found.append((run["updated_at"], result == "success", run["html_url"]))
     for f in sorted(found):
         print(f"{check}: {f[0]} {'passed' if f[1] else 'FAILED'} {f[2]}")
     if not found:

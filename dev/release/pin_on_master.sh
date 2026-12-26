@@ -36,7 +36,7 @@ for attempt in 1 2 3; do
   git diff --quiet "$released" "$master" -- .github/workflows || fail "master moved to $master and changed .github/workflows"
   git checkout -q --detach "$master"
   git merge -q --no-ff -m "Merge the pinned native library hashes of $tag" "$pin" || fail "the pin commit conflicts with master $master"
-  python3 -I -X utf8 dev/release/check_sync.py || fail "the pin commit does not fit master $master"
+  python3 -I -X utf8 dev/release/check_sync.py --tag "$tag" --pinned || fail "the pin commit does not fit master $master"
   next="$(git rev-parse HEAD)"
 done
 fail "master refused the push three times"
