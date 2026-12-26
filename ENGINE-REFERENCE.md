@@ -583,15 +583,20 @@ and keeps the libraries as workflow artifacts only (no release, no pin).
    desktop library is loaded and searched once on a runner of its own OS and CPU
    (`load-check`, `dev/release/load_check.py`) and the full-library workflows
    (`full-library-correctness.yml`, `search-cold-start.yml`) run; a failure stops the release.
+   Either is not repeated when its newest finished result on this very commit is a pass, at most
+   7 days old (`dev/release/passed_before.py`): a manual run of it with the default inputs made ahead of
+   the publish, or an earlier publish that stopped later on. The libraries are always built by the
+   release run itself. A commit whose push-checks already failed is refused at the start.
    The workflow builds every target, creates the GitHub release with the libraries, the Windows
    PDBs (`seforim_search_native-<target>-pdb.zip`, holding `seforim_search_native.pdb`
    with line tables: release builds on Windows add `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`),
    `SHA256SUMS`, `asset_hashes.g.dart` and the `.nupkg`, and pins the hashes
    (`otzaria/lib/native_asset_hashes.g.dart`):
    - `publish: true`: commits "Pin native library hashes for vX.Y.Z" on top of the run's
-     commit, pushes it to master (fast-forward only: a master that moved meanwhile fails
-     the run before anything is published) and creates the tag on that commit with the
-     release, so the tag holds its own hashes. No pull request.
+     commit, brings it to master (`dev/release/pin_on_master.sh`: fast-forward, or a merge of
+     that commit when master moved meanwhile; it fails the run before anything is published
+     when the merge conflicts or `.github/workflows` changed on master since) and creates the
+     tag on that commit with the release, so the tag holds its own hashes. No pull request.
    - a pushed tag: the tag is fixed already, so the workflow opens a pull request
      "Pin native library hashes for vX.Y.Z" (branch `pin-native-vX.Y.Z`; needs the
      repository setting Actions > "Allow GitHub Actions to create and approve pull

@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish v<version>: commit the pinned hashes on master (fast-forward), tag that commit and create the GitHub release. master only; refused when the tag or release exists.'
+        description: 'Publish v<version>: commit the pinned hashes on master, tag that commit and create the GitHub release. master only; refused when the tag or release exists.'
         type: boolean
         default: false
       allow_mobile_failure:
@@ -47,6 +47,9 @@ jobs:
       tag: ${{ steps.mode.outputs.tag }}
       allow_mobile_failure: ${{ steps.mode.outputs.allow_mobile_failure }}
       mobile_faiss: ${{ steps.mode.outputs.mobile_faiss }}
+      # the run in which each full-library workflow already passed on this commit (empty: it runs here)
+      full_library_passed: ${{ steps.before.outputs.full_library }}
+      cold_start_passed: ${{ steps.before.outputs.cold_start }}
     steps:
       - uses: actions/checkout@v4
       - id: mode
@@ -79,6 +82,24 @@ jobs:
           fi
           python3 -I -X utf8 dev/release/check_sync.py --tag "$tag"
           { echo "publish=$publish"; echo "tag=$tag"; echo "allow_mobile_failure=$allow"; echo "mobile_faiss=$IN_MOBILE_FAISS"; } | tee -a "$GITHUB_OUTPUT"
+      # The `release` job requires push-checks to have passed on this commit; one that already failed
+      # is refused here, not after the full-library runs. Still running (or unreadable now): decided there.
+      - name: push-checks has not failed on this commit
+        if: steps.mode.outputs.publish == 'true'
+        env: { GH_TOKEN: '${{ github.token }}', SHA: '${{ github.sha }}' }
+        run: |
+          run=$(gh api "repos/${{ github.repository }}/actions/workflows/push-checks.yml/runs?head_sha=$SHA&per_page=20" \
+            --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | sort_by(.created_at) | last | "\(.status) \(.conclusion) \(.id)"') || run=unreadable
+          echo "push-checks: $run"
+          case "$run" in
+            "completed success "*) ;;
+            completed*) echo "::error::push-checks did not pass on $SHA ($run): re-run it (or fix master), then publish"; exit 1 ;;
+          esac
+      - name: full-library runs that already passed on this commit
+        id: before
+        if: steps.mode.outputs.publish == 'true'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: python3 -I -X utf8 dev/release/passed_before.py "$GITHUB_SHA"
 
   desktop:
     needs: check
@@ -171,14 +192,16 @@ jobs:
           python -I -X utf8 dev/release/load_check.py "dist/$rel"
 
   # The full-library workflows run before a publish (issue #55 item 185, the maintainer's
-  # decision: before publish and on manual dispatch, never per push); a dry run skips them.
+  # decision: before publish and on manual dispatch, never per push); a dry run skips them. One that
+  # already passed on this very commit is not repeated (dev/release/passed_before.py): a manual run made
+  # ahead of the publish, or an earlier publish that stopped later on.
   full-library:
     needs: check
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.publish == 'true' && needs.check.outputs.full_library_passed == ''
     uses: ./.github/workflows/full-library-correctness.yml
   cold-start:
     needs: check
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.publish == 'true' && needs.check.outputs.cold_start_passed == ''
     uses: ./.github/workflows/search-cold-start.yml
 
   # Every mobile build is required (issue #50): a failure fails the release. A dry run with
@@ -237,8 +260,8 @@ jobs:
   release:
     needs: [check, desktop, load-check, mobile, full-library, cold-start]
     # mobile's result is success when every build passed, or in a dry run with allow_mobile_failure;
-    # the full-library runs must pass before a publish (skipped in a dry run)
-    if: ${{ always() && needs.check.result == 'success' && needs.desktop.result == 'success' && needs.load-check.result == 'success' && needs.mobile.result == 'success' && (needs.check.outputs.publish != 'true' || (needs.full-library.result == 'success' && needs.cold-start.result == 'success')) }}
+    # the full-library runs must pass before a publish, here or earlier on this commit (skipped in a dry run)
+    if: ${{ always() && needs.check.result == 'success' && needs.desktop.result == 'success' && needs.load-check.result == 'success' && needs.mobile.result == 'success' && (needs.check.outputs.publish != 'true' || ((needs.full-library.result == 'success' || (needs.full-library.result == 'skipped' && needs.check.outputs.full_library_passed != '')) && (needs.cold-start.result == 'success' || (needs.cold-start.result == 'skipped' && needs.check.outputs.cold_start_passed != '')))) }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.check.outputs.tag }}
@@ -300,18 +323,18 @@ jobs:
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then echo "::error::release $TAG already exists"; exit 1; fi
           # the release step creates the tag (the git refs API refuses the workflow token here: HTTP 403)
-      # publish: true (manual): the pinned hashes are committed on top of this run's commit and pushed to
-      # master (fast-forward only: a master that moved meanwhile fails here, before anything is
-      # published), and the release's tag goes on that commit, so the tag holds its own hashes.
+      # publish: true (manual): the pinned hashes are committed on top of this run's commit and brought to
+      # master (fast-forward, or a merge when master moved meanwhile; a merge that is refused fails here,
+      # before anything is published), and the release's tag goes on that commit, so the tag holds the
+      # tested sources and its own hashes.
       - name: pin the hashes on master (manual publish)
         if: env.PUBLISH == 'true' && github.ref_type != 'tag'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add otzaria/lib/native_asset_hashes.g.dart
-          git commit -m "Pin native library hashes for ${TAG}"
-          git push origin "HEAD:refs/heads/master" || { echo "::error::master moved since $GITHUB_SHA: re-run the publish on the new master"; exit 1; }
-          echo "PIN_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          set -o pipefail
+          dev/release/pin_on_master.sh "$TAG" | tee "$RUNNER_TEMP/pin.log"
+          grep '^PIN_SHA=' "$RUNNER_TEMP/pin.log" >> "$GITHUB_ENV"
       - name: GitHub release
         if: env.PUBLISH == 'true'
         env:
