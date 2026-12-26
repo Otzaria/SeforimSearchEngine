@@ -42,6 +42,9 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write # may start push-checks (step "push-checks has not failed on this commit")
     outputs:
       publish: ${{ steps.mode.outputs.publish }}
       tag: ${{ steps.mode.outputs.tag }}
@@ -84,6 +87,9 @@ jobs:
           { echo "publish=$publish"; echo "tag=$tag"; echo "allow_mobile_failure=$allow"; echo "mobile_faiss=$IN_MOBILE_FAISS"; } | tee -a "$GITHUB_OUTPUT"
       # The `release` job requires push-checks to have passed on this commit; one that already failed
       # is refused here, not after the full-library runs. Still running (or unreadable now): decided there.
+      # A check that waits for the one before it on master, or was replaced by a later push while it waited, gets
+      # a run by hand, which no push replaces: the `release` job takes the newest run. Such a run checks the
+      # branch's newest commit, so when master has moved on this one is refused.
       - name: push-checks has not failed on this commit
         if: steps.mode.outputs.publish == 'true'
         env: { GH_TOKEN: '${{ github.token }}', SHA: '${{ github.sha }}' }
@@ -93,6 +99,10 @@ jobs:
           echo "push-checks: $run"
           case "$run" in
             "completed success "*) ;;
+            pending*|"completed cancelled "*)
+              newest="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)"
+              [ "$newest" = "$SHA" ] || { echo "::error::$SHA was not checked: a later push ($newest) took its place. Publish from that commit"; exit 1; }
+              gh workflow run push-checks.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" ;;
             completed*) echo "::error::push-checks did not pass on $SHA ($run): re-run it (or fix master), then publish"; exit 1 ;;
           esac
       - name: full-library runs that already passed on this commit
