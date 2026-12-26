@@ -25,5 +25,7 @@ tempfile = "3"
 tantivy-fst = { git = "https://github.com/Otzaria/otzaria_search_engine", rev = "e5b040a56797a9ad8b0091516ec706b45adcc163" }
 tantivy = { git = "https://github.com/Otzaria/tantivy", rev = "08766af6c9bcc07e380d9e369e0489d3ef6b71d2" }
 
+# Built for one short run on a small fixture, never timed: compile time is all that counts.
 [profile.release]
 debug = false
+opt-level = 0
