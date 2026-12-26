@@ -37,7 +37,7 @@ CHECKS = {
     "full_library": ("full-library", "full-library-correctness.yml", "report", {
         "db_tag": r"^\S+\s+db_tag: (\S+)\s*$",
         "parity_sets": r'PARITY_SETS="([^"$]*)"',
-        "speed_jobs": r'SPEED_SETS="([^"$]*)"',
+        "speed_parts": r'SPEED_PART="([^"$]*)"',
     }),
     "cold_start": ("cold-start", "search-cold-start.yml", None, {
         "lines": r'search_cold_start build "\$RUNNER_TEMP/idx" "([^"$]*)"',
@@ -92,7 +92,7 @@ def verdict(jobs, last_job):
 
 def ran_with_defaults(jobs, workflow, shown):
     # as sets of words: a list input's sets may be spread over several jobs, in any order
-    words = lambda text: set(re.findall(r"[\w.-]+", text))
+    words = lambda text: set(re.findall(r"[\w./-]+", text))
     want = {name: words(default) for name, default in default_inputs(workflow).items()}
     if not want or set(want) - set(shown):
         print(f"{workflow}: inputs {sorted(want)}, known here {sorted(shown)}: a manual run cannot be judged")
