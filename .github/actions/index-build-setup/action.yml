@@ -45,5 +45,5 @@ runs:
         TOOLS: ${{ inputs.tools }}
         OUT_DIR: ${{ runner.os == 'Windows' && '/c/bench' || '/mnt/bench' }}
       run: |
-        printf 'OUT_DIR=%s\nDB_TAG=%s\nTOOLS="%s"\n' "$OUT_DIR" "$DB_TAG" "$TOOLS" > dev/full-library-runs/full-library.local.env
+        printf 'OUT_DIR=%q\nDB_TAG=%q\nTOOLS=%q\n' "$OUT_DIR" "$DB_TAG" "$TOOLS" > dev/full-library-runs/full-library.local.env
         dev/full-library-runs/run-all.sh --steps detect,db,build-tools
