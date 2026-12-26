@@ -37,9 +37,13 @@ def med(v):
     return v[len(v) // 2] if v else None
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from search_report import parse_part
+
+
 def main(exe, db, index, queries, out, runs="3", part="1/1"):
     runs = int(runs)
-    part_i, part_k = map(int, part.split("/"))
+    part_i, part_k = parse_part(part)
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     lines = [l for l in Path(queries).read_text(encoding="utf-8").splitlines()
              if l.strip() and not l.startswith("#")]

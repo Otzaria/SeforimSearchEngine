@@ -30,6 +30,6 @@ runs:
       with:
         path: C:/bench/data/seforim-schema7.db.zst
         key: seforim-db-${{ inputs.db_tag }}
-        fail-on-cache-miss: true
     - shell: bash
-      run: printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
+      env: { DB_TAG: "${{ inputs.db_tag }}" }
+      run: printf 'OUT_DIR=/c/bench\nDB_TAG=%q\n' "$DB_TAG" > dev/full-library-runs/full-library.local.env

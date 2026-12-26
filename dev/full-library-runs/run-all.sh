@@ -309,7 +309,7 @@ publish_results() {
 }
 
 step_report() {
-  [ $DRY = 0 ] && detect > "$OUT_DIR/machine.txt" 2>&1
+  [ $DRY = 0 ] && [ ! -f "$OUT_DIR/machine.txt" ] && detect > "$OUT_DIR/machine.txt" 2>&1
   [ $DRY = 0 ] && publish_results
   run report report "$PY" -I -X utf8 dev/full-library-runs/benchmark_results_report.py "$(wp "$RESULTS_DIR")"
 }
