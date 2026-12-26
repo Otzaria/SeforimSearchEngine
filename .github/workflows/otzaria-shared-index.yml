@@ -42,7 +42,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
+      # push-checks' csharp-selftest makes the same cargo build on the same OS: one cache entry for both
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: csharp-selftest
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: '10.0.x' }
       - uses: dart-lang/setup-dart@v1
@@ -50,8 +54,21 @@ jobs:
         with: { python-version: "3.14" }
       - run: cargo build --release --locked -p seforim-engine
       - run: dotnet build kitveihakodesh/demo -c Release -f net10.0 -p:SeforimFetchPrebuiltNative=false -nologo -v q
+      # The demo's build hook (otzaria/hook/build.dart) bundles the library built above (source: file). With the
+      # pubspec's `source: cargo` it builds the engine a second time: Dart passes hooks a filtered environment
+      # without OTZARIA_FAISS_DIR, the hook sets its own spelling of that path, and cargo then rebuilds what
+      # depends on it (4-6 min, inside check.py's first `dart run`).
       - name: Dart packages
         run: |
+          python -I - <<'EOF'
+          p = 'otzaria/demo/pubspec.yaml'
+          s = open(p, encoding='utf-8').read()
+          old = '      source: cargo\n'
+          assert s.count(old) == 1, 'demo pubspec: no source: cargo user-define'
+          s = s.replace(old, '      source: file\n      path: ../../target/release/seforim_search_native.dll\n')
+          open(p, 'w', encoding='utf-8', newline='\n').write(s)
+          EOF
+          grep -A5 '^hooks:' otzaria/demo/pubspec.yaml
           (cd otzaria && dart pub get >/dev/null)
           (cd otzaria/demo && dart pub get >/dev/null)
       - id: cache
