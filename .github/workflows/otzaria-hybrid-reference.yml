@@ -1,7 +1,8 @@
 # Combined search ranking beside Otzaria 7.6.2's (dev/otzaria-hybrid-reference/README.md): builds
 # Otzaria's engine (unmodified, with its semantic sidecar's test embedding) and runs its combined
 # search on the fixture, then the same queries here with the host's texts, and prints both lists
-# side by side. On demand only; it asserts nothing (the differences are read and explained).
+# side by side. On demand only; the test asserts that `otzaria_ranking` gives Otzaria's lists (the
+# other differences are read and explained). Nothing here is timed, so neither side is built optimized.
 name: otzaria-hybrid-reference
 
 on:
@@ -14,18 +15,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
+      # push-checks' engine-tests cache (the same dev build of the same tests), read only
       - uses: Swatinem/rust-cache@v2
+        with: { shared-key: engine-tests, save-if: false }
+      # Otzaria's side is pinned, so its program changes only with these files; the queries and the
+      # fixture are its input: it runs every time
+      - uses: actions/cache/restore@v4
+        id: otzaria
         with:
-          workspaces: |
-            .
-            dev/otzaria-hybrid-reference
+          path: dev/otzaria-hybrid-reference/target/release/otzaria-hybrid-reference
+          key: otzaria-hybrid-reference-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev/otzaria-hybrid-reference/Cargo.toml', 'dev/otzaria-hybrid-reference/Cargo.lock', 'dev/otzaria-hybrid-reference/main.rs') }}
+      - name: Build Otzaria 7.6.2
+        if: steps.otzaria.outputs.cache-hit != 'true'
+        run: cargo build --release --locked --manifest-path dev/otzaria-hybrid-reference/Cargo.toml
+      # saved here, not at the job's end: a failing comparison keeps it too
+      - uses: actions/cache/save@v4
+        if: steps.otzaria.outputs.cache-hit != 'true'
+        with:
+          path: dev/otzaria-hybrid-reference/target/release/otzaria-hybrid-reference
+          key: ${{ steps.otzaria.outputs.cache-primary-key }}
       - name: Otzaria 7.6.2's lists
         run: |
           d="$GITHUB_WORKSPACE/dev/otzaria-hybrid-reference"
-          cargo run --release --locked --manifest-path $d/Cargo.toml -- $d/fixture.json $d/queries.json > "$RUNNER_TEMP/otzaria.json"
+          "$d/target/release/otzaria-hybrid-reference" "$d/fixture.json" "$d/queries.json" > "$RUNNER_TEMP/otzaria.json"
           cat "$RUNNER_TEMP/otzaria.json"; echo
       - name: Ours beside them
         run: |
           d="$GITHUB_WORKSPACE/dev/otzaria-hybrid-reference"
           SEFORIM_OTZARIA_REFERENCE="$d/fixture.json,$d/queries.json,$RUNNER_TEMP/otzaria.json" \
-            cargo test --release --locked -p engine-tests --test units -- search::_hybrid::the_ranking_beside_otzaria --nocapture --exact
+            cargo test --locked -p engine-tests --test units -- search::_hybrid::the_ranking_beside_otzaria --nocapture --exact

@@ -14,3 +14,7 @@ Only the lexical-only lists are compared: the two sides' embeddings differ (Otza
 vs the semantic test library's model), so their hybrid lists cannot be. This is the part the host's
 texts change (phrase / rare-word bonuses, identical-text grouping). `Cargo.lock` = Otzaria's own lock at
 that commit, trimmed by cargo to this crate.
+
+Neither side is timed, so both are built unoptimized: Otzaria's with `opt-level = 0`, ours in the dev profile
+with push-checks' `engine-tests` cache (read only). Otzaria's built program is cached by `Cargo.toml`,
+`Cargo.lock` and `main.rs`; it runs in every run.
