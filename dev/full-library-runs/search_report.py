@@ -191,7 +191,11 @@ def merge(out, parts):
         return 1
     data = [json.loads((p / "search-report.json").read_text(encoding="utf-8")) for p in parts]
     d = dict(data[0], rows=sorted((r for x in data for r in x["rows"]), key=lambda r: r["n"]))
-    whole = [r["n"] for r in d["rows"]] == list(range(d["queries"]))
+    comparable = all(
+        x.get(field) == d.get(field) for x in data for field in ("queries", "engine", "index", "runs")
+    )
+    whole = comparable and [r["n"] for r in d["rows"]] == list(range(d["queries"]))
+    whole = whole and all(r["exit"] == 0 for r in d["rows"])
     print(f"{out.name}: {len(d['rows'])} of {d['queries']} queries from {len(parts)} parts" + ("" if whole else ": NOT merged"), flush=True)
     if not whole:
         return 1

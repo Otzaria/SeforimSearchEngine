@@ -47,7 +47,18 @@ env:
   GH_TOKEN: ${{ github.token }} # find_or_download_seforim_db.py
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      parts: ${{ steps.parts.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: parts
+        env: { PARTS: "${{ inputs.speed_parts }}" }
+        run: python3 dev/full-library-runs/merge_run_parts.py --plan "$PARTS" >> "$GITHUB_OUTPUT"
+
   db:
+    needs: plan
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -62,12 +73,14 @@ jobs:
       - name: download seforim.db
         if: steps.cache.outputs.cache-hit != 'true'
         shell: bash
+        env: { DB_TAG: "${{ inputs.db_tag }}" }
         run: |
-          printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
+          printf 'OUT_DIR=/c/bench\nDB_TAG=%q\n' "$DB_TAG" > dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps db
           rm -f /c/bench/data/seforim.db
 
   tools:
+    needs: plan
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -87,6 +100,7 @@ jobs:
         with:
           name: fullrun-tools
           retention-days: 7
+          overwrite: true
           if-no-files-found: error
           path: |
             target/release/seforim_search_native.dll
@@ -96,14 +110,13 @@ jobs:
         uses: ./.github/actions/full-library-upload-results
         with: { name: part-tools }
 
-  # Nothing runs beside a timed step here. FtsLib's and Otzaria's indexes come first: they need no
-  # engine, so the engine's build (about 9 minutes) goes on meanwhile in job `tools`.
+  # FtsLib's index needs no Rust engine and can start while the shared tools build on another runner.
   speed:
-    needs: db
+    needs: [plan, db]
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.speed_parts) }}
+        part: ${{ fromJSON(needs.plan.outputs.parts) }}
     runs-on: windows-latest
     timeout-minutes: 355
     steps:
@@ -120,36 +133,41 @@ jobs:
           sparse-checkout: KitveiHakodesh
       - uses: ./.github/actions/full-library-setup
         with: { db_tag: "${{ inputs.db_tag }}" }
-      - name: FtsLib and Otzaria (tools, timed index builds)
+      - name: FtsLib (tool and timed index build)
         shell: bash
+        env: { SPEED_PART: "${{ matrix.part }}" }
         run: |
           # the KitveiHakodesh checkout is read by git from run-all.sh (its FtsLib baseline commit)
           git config --global --add safe.directory '*'
           cat >> dev/full-library-runs/full-library.local.env <<EOF
           KITVEI_DIR=$(cygpath -u "$GITHUB_WORKSPACE")/kkp/KitveiHakodesh
-          TOOLS="ftslibdump otzaria"
-          INDEXES="ftslib otzaria"
+          TOOLS="ftslibdump"
+          INDEXES="ftslib"
           SPEED_ENGINES="pos nopos fts otz"
-          SPEED_PART="${{ matrix.part }}"
+          SPEED_PART="$SPEED_PART"
           RUNS=3
           EOF
-          dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes
+          mkdir -p C:/bench
+          dev/full-library-runs/run-all.sh --steps detect > C:/bench/machine.txt
+          dev/full-library-runs/run-all.sh --steps db,build-tools,build-indexes
       - id: tools
         name: the engine from job tools (or, when that job is not running, built here)
         shell: bash
         run: dev/full-library-runs/wait_for_tools.sh fullrun-tools tools
-      - if: steps.tools.outputs.ready == 'true'
+      - id: download
+        if: steps.tools.outputs.ready == 'true'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with: { name: fullrun-tools }
-      - if: steps.tools.outputs.ready != 'true'
+      - if: steps.download.outcome != 'success'
         shell: bash
         run: |
-          echo 'TOOLS="engine demo"' >> dev/full-library-runs/full-library.local.env
+          echo 'TOOLS="engine demo otzaria"' >> dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps build-tools
-      - name: run (timed index builds pos/nopos, then the speed of all four engines on this one machine)
+      - name: run (timed index builds pos/nopos/Otzaria, then the speed of all four engines on this one machine)
         shell: bash
         run: |
-          echo 'INDEXES="pos nopos"' >> dev/full-library-runs/full-library.local.env
+          echo 'INDEXES="pos nopos otzaria"' >> dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps build-indexes,speed
       - if: always()
         uses: ./.github/actions/full-library-upload-results
@@ -179,6 +197,7 @@ jobs:
         with: { name: fullrun-tools }
       - name: run (db, FtsLibDump, indexes pos/nopos/ftslib/otzaria, parity, Otzaria counts, hit counts, cross-line + sameSection)
         shell: bash
+        env: { PARITY_SETS: "${{ inputs.parity_sets }}" }
         run: |
           # the KitveiHakodesh checkout is read by git from run-all.sh (its FtsLib baseline commit)
           git config --global --add safe.directory '*'
@@ -187,11 +206,11 @@ jobs:
           KITVEI_DIR=$(cygpath -u "$GITHUB_WORKSPACE")/kkp/KitveiHakodesh
           TOOLS="ftslibdump"
           INDEXES="pos nopos ftslib otzaria"
-          PARITY_SETS="${{ inputs.parity_sets }}"
           PARITY_STRICT=1
           SPEED_ENGINES="otz"
           RUNS=1
           EOF
+          printf 'PARITY_SETS=%q\n' "$PARITY_SETS" >> dev/full-library-runs/full-library.local.env
           dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes,parity,speed,hitcount,verify-xl
       - name: explain the positions-flavour parity differences (line by line, into the log)
         if: always()
@@ -211,8 +230,8 @@ jobs:
         with: { name: part-correctness }
 
   report:
-    needs: [tools, speed, correctness]
-    if: always()
+    needs: [plan, tools, speed, correctness]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -220,17 +239,25 @@ jobs:
         with: { pattern: part-*, path: parts }
       - name: merge, regenerate specs, summarise
         shell: bash
+        env: { PARTS: "${{ needs.plan.outputs.parts }}" }
         run: |
           set -o pipefail; rc=0
           mkdir -p out/logs results
-          python3 -X utf8 dev/full-library-runs/merge_run_parts.py parts out || rc=1
-          printf 'OUT_DIR=%s\nRESULTS_DIR=%s\n' "$PWD/out" "$PWD/results" > dev/full-library-runs/full-library.local.env
-          dev/full-library-runs/run-all.sh --steps report 2>&1 | tee out/logs/report-step.log || true
-          mkdir -p out/specs && cp BENCHMARK-RESULTS.md ENGINE-REFERENCE.md out/specs/ && cp -r results out/specs/bench-results
+          source dev/full-library-runs/full-library.env
+          python3 -X utf8 dev/full-library-runs/merge_run_parts.py parts out "$PARTS" "$SPEED_SETS" || rc=1
+          [ "${{ needs.tools.result }} ${{ needs.speed.result }} ${{ needs.correctness.result }}" = "success success success" ] || rc=1
+          if [ "$rc" -eq 0 ]; then
+            printf 'OUT_DIR=%q\nRESULTS_DIR=%q\n' "$PWD/out" "$PWD/results" > dev/full-library-runs/full-library.local.env
+            dev/full-library-runs/run-all.sh --steps report 2>&1 | tee out/logs/report-step.log || rc=1
+            if [ "$rc" -eq 0 ]; then
+              mkdir -p out/specs
+              cp BENCHMARK-RESULTS.md ENGINE-REFERENCE.md out/specs/
+              cp -R results out/specs/bench-results
+            fi
+          fi
           python3 -I -X utf8 dev/full-library-runs/run_summary.py out out/summary.json out/summary.md || rc=1
           printf '\nJobs: tools %s, speed %s, correctness %s\n' "${{ needs.tools.result }}" "${{ needs.speed.result }}" "${{ needs.correctness.result }}" >> out/summary.md
           cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
-          [ "${{ needs.tools.result }} ${{ needs.speed.result }} ${{ needs.correctness.result }}" = "success success success" ] || rc=1
           exit $rc
       - name: print key results into the log (artifact downloads may be blocked)
         if: always()
@@ -239,12 +266,15 @@ jobs:
           show() { for f in "$@"; do [ -f "$f" ] || continue; echo "===== $f"; sed 's/[^ -~]/?/g' "$f" | head -n 400 || true; done; }
           show out/summary.md out/logs/parity-*-compare.log out/logs/hitcount.log out/logs/verify-xl.log out/logs/explain-pos-diffs.log out/logs/hitcount-diff.log
           for f in out/logs/build-*.log; do echo "===== $f"; grep -E 'stage: |index size: |build: |EXIT |^ +\.[a-z]+ +[0-9.]+ MB' "$f" | sed 's/[^ -~]/?/g' || true; done
-          ls out/logs 2>/dev/null | sed 's/[^ -~]/?/g' || true
+          find out/logs -maxdepth 1 -type f -print 2>/dev/null | sed 's/[^ -~]/?/g' || true
           # the published bench-results/ as base64 tar.gz, for hosts that cannot download the artifact:
           # copy the lines between the markers, strip the timestamps, `base64 -d | tar xz`
-          echo "BENCH-RESULTS-B64-BEGIN"; tar czf - -C out/specs bench-results | base64 -w 0 | fold -w 4000 || true; echo; echo "BENCH-RESULTS-B64-END"
+          if [ -d out/specs/bench-results ]; then
+            echo "BENCH-RESULTS-B64-BEGIN"; tar czf - -C out/specs bench-results | base64 -w 0 | fold -w 4000; echo; echo "BENCH-RESULTS-B64-END"
+          fi
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fullrun-report
+          overwrite: true
           path: out
