@@ -54,7 +54,8 @@ jobs:
         if: ${{ !inputs.text_parts }}
         with: { dotnet-version: "10.0.x" }
       - uses: dart-lang/setup-dart@v1
-      - run: printf 'OUT_DIR=/c/bench\nDB_TAG=%s\n' "${{ inputs.db_tag }}" > dev/full-library-runs/full-library.local.env
+      - env: { DB_TAG: "${{ inputs.db_tag }}" }
+        run: printf 'OUT_DIR=/c/bench\nDB_TAG=%q\n' "$DB_TAG" > dev/full-library-runs/full-library.local.env
         shell: bash
       - id: db
         uses: actions/cache/restore@v4
@@ -86,10 +87,17 @@ jobs:
           if gh release download "native-$GITHUB_SHA" -p seforim_search_native.dll -D target/release; then
             echo "engine: the DLL of release native-$GITHUB_SHA"
             echo "engine=true" >> "$GITHUB_OUTPUT"
-          else echo "engine: built here (no DLL of $GITHUB_SHA yet)"; fi
-          # only an artifact of a run of this repository, never of a fork's pull request
-          run_id="$(gh api "repos/$GH_REPO/actions/artifacts?name=$REFERENCE&per_page=100" --jq \
-            '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | first | .workflow_run.id // empty')" || run_id=""
+          else rm -f target/release/seforim_search_native.dll; echo "engine: built here (no DLL of $GITHUB_SHA yet)"; fi
+          # Only master artifacts from this workflow can supply an executable.
+          run_id=""
+          candidates="$(gh api "repos/$GH_REPO/actions/artifacts?name=$REFERENCE&per_page=100" --jq             '.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "master" and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id')" || candidates=""
+          for candidate in $candidates; do
+            workflow="$(gh api "repos/$GH_REPO/actions/runs/$candidate" --jq 'select(.event == "workflow_dispatch") | .path')" || continue
+            if [ "$workflow" = ".github/workflows/otzaria-parity.yml" ]; then
+              run_id="$candidate"
+              break
+            fi
+          done
           echo "Otzaria's driver and index: $([ -n "$run_id" ] && echo "the artifact of run $run_id" || echo "built here")"
           echo "reference_name=$REFERENCE" >> "$GITHUB_OUTPUT"
           echo "reference_run=$run_id" >> "$GITHUB_OUTPUT"
@@ -109,10 +117,17 @@ jobs:
         shell: bash
         run: |
           cd /c/bench
-          zstd -dc reference/otzaria-reference.tar.zst | tar -xf -
-          rm -r reference
-          mkdir -p "$GITHUB_WORKSPACE/dev/otzaria-reference-engine/target/release"
-          mv otzaria-reference-engine.exe "$GITHUB_WORKSPACE/dev/otzaria-reference-engine/target/release/"
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging" reference' EXIT
+          zstd -dc reference/otzaria-reference.tar.zst | tar -xf - -C "$staging"
+          test -s "$staging/otzaria-reference-engine.exe"
+          test -s "$staging/indexes/otzaria/meta.json"
+          test -s "$staging/.done/index-otzaria"
+          mkdir -p indexes logs .done "$GITHUB_WORKSPACE/dev/otzaria-reference-engine/target/release"
+          mv "$staging/otzaria-reference-engine.exe" "$GITHUB_WORKSPACE/dev/otzaria-reference-engine/target/release/"
+          mv "$staging/indexes/otzaria" indexes/
+          mv "$staging/logs/build-otzaria.log" logs/
+          mv "$staging/.done/index-otzaria" .done/
           echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
@@ -124,7 +139,7 @@ jobs:
             . -> target
             dev/otzaria-reference-engine -> target
           # only a run that built both saves: a part would take the full entry's key
-          save-if: ${{ steps.built.outputs.engine != 'true' && steps.reference.outputs.ready != 'true' }}
+          save-if: false # full-library-correctness's tools job owns this shared entry
       - name: tools and indexes (ours positions + keep marks, Otzaria)
         shell: bash
         run: |
@@ -143,7 +158,7 @@ jobs:
       # before the parity step: its generation cases store another book order in the index
       - name: pack Otzaria's driver and index for the next runs
         id: pack
-        if: steps.reference.outputs.ready != 'true'
+        if: github.ref == 'refs/heads/master' && steps.reference.outputs.ready != 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -160,6 +175,7 @@ jobs:
           path: C:/bench/otzaria-reference.tar.zst
           compression-level: 0
           retention-days: 90
+          overwrite: true
       - name: build summaries (stages, sizes)
         if: always()
         shell: bash
@@ -196,11 +212,12 @@ jobs:
           test -f C:/bench/indexes/ours-marks/meta.json
       - name: parity (ours through Dart vs Otzaria's engine)
         shell: bash
+        env: { ONLY: "${{ inputs.only }}", PAGE: "${{ inputs.page }}" }
         run: |
           set -o pipefail
           mkdir -p /c/bench/otzaria-parity
           only=()
-          [ -n "${{ inputs.only }}" ] && only=(--only "${{ inputs.only }}")
+          [ -z "$ONLY" ] || only=(--only "$ONLY")
           [ "${{ inputs.otzaria_relevance }}" = "true" ] && only+=(--otzaria-relevance)
           [ "${{ inputs.text_parts }}" = "true" ] && only+=(--variant text_parts)
           python -I -X utf8 dev/full-library-runs/otzaria_parity.py --lib "$PWD/target/release/seforim_search_native.dll" \
@@ -208,7 +225,7 @@ jobs:
             --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
             --dart C:/bench/dartcli/bundle/bin/otzaria_demo.exe \
             --otz dev/otzaria-reference-engine/target/release/otzaria-reference-engine.exe --otz-index C:/bench/indexes/otzaria \
-            --out C:/bench/otzaria-parity --page "${{ inputs.page }}" "${only[@]}" 2>&1 | sed -u 's/[^ -~]/?/g'
+            --out C:/bench/otzaria-parity --page "$PAGE" "${only[@]}" 2>&1 | sed -u 's/[^ -~]/?/g'
       - name: print results into the log
         if: always()
         shell: bash
@@ -226,4 +243,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: otzaria-parity
+          overwrite: true
           path: C:/bench/otzaria-parity
