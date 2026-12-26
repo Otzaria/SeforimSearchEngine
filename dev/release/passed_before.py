@@ -37,6 +37,7 @@ CHECKS = {
     "full_library": ("full-library", "full-library-correctness.yml", "report", {
         "db_tag": r"^\S+\s+db_tag: (\S+)\s*$",
         "parity_sets": r'PARITY_SETS="([^"$]*)"',
+        "speed_jobs": r'SPEED_SETS="([^"$]*)"',
     }),
     "cold_start": ("cold-start", "search-cold-start.yml", None, {
         "lines": r'search_cold_start build "\$RUNNER_TEMP/idx" "([^"$]*)"',
@@ -90,17 +91,20 @@ def verdict(jobs, last_job):
 
 
 def ran_with_defaults(jobs, workflow, shown):
-    want = default_inputs(workflow)
-    if set(want) != set(shown):
-        print(f"{workflow}: its inputs {sorted(want)} are not the ones known here {sorted(shown)}")
+    # as sets of words: a list input's sets may be spread over several jobs, in any order
+    words = lambda text: set(re.findall(r"[\w.-]+", text))
+    want = {name: words(default) for name, default in default_inputs(workflow).items()}
+    if not want or set(want) - set(shown):
+        print(f"{workflow}: inputs {sorted(want)}, known here {sorted(shown)}: a manual run cannot be judged")
         return False
     seen = {name: set() for name in want}
     for job in jobs:
         log = fetch(f"actions/jobs/{job['id']}/logs")
-        for name, pattern in shown.items():
-            seen[name].update(re.findall(pattern, log, re.M))
+        for name in want:
+            for value in re.findall(shown[name], log, re.M):
+                seen[name] |= words(value)
     print(f"{workflow}: inputs {seen}")
-    return all(seen[name] == {want[name]} for name in want)
+    return seen == want
 
 
 def passed(sha, check):
