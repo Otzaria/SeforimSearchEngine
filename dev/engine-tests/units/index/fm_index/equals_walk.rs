@@ -268,6 +268,13 @@ fn astral_chars_are_fm_indexed() {
     }
 }
 
+/// Puts `bytes` in the place of the file at `path` as a new file. Never written over in place: a warmer thread of
+/// an index just dropped may still have the old one mapped, and a mapped file cut short is a SIGBUS.
+fn replace_file(path: &std::path::Path, bytes: impl AsRef<[u8]>) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn fmi_path(dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::read_dir(dir)
         .unwrap()
@@ -300,7 +307,7 @@ fn unusable_sidecar_falls_back_to_the_walk_with_a_notice() {
     for bad in [vec![7u8; 100], good[..good.len() / 2].to_vec(), stale] {
         // a fresh index object: no cached sidecar (the file is broken before
         // the open: the open's page warmer reads the sidecar)
-        std::fs::write(&path, &bad).unwrap();
+        replace_file(&path, &bad);
         let index = LineIndex::open(dir.path()).unwrap();
         index.set_fm_auto_repair(false); // the file stays broken until the explicit build
         assert!(!index.has_fm_sidecar());
@@ -328,7 +335,7 @@ fn a_broken_sidecar_is_remembered_until_the_file_changes() {
     assert!(index.build_fm_sidecar().unwrap());
     let path = fmi_path(dir.path());
     drop(index);
-    std::fs::write(&path, vec![7u8; 100]).unwrap();
+    replace_file(&path, vec![7u8; 100]);
     let index = LineIndex::open(dir.path()).unwrap();
     index.set_fm_auto_repair(false); // this test watches the broken file stay broken
     let opens = || index.fm_sidecar_stats().opens;
@@ -348,7 +355,7 @@ fn a_broken_sidecar_is_remembered_until_the_file_changes() {
     // another broken content (other size): re-checked, a new reason
     let mut bytes = vec![0u8; 50];
     bytes[..4].copy_from_slice(&seforim_engine::index::fm_index::MAGIC.to_le_bytes());
-    std::fs::write(&path, &bytes).unwrap();
+    replace_file(&path, &bytes);
     let second = index.fm_sidecar_problem().expect("unusable");
     assert_ne!(second, first);
     assert_eq!(opens(), after_first + 1, "a changed file must be re-checked once");
@@ -423,7 +430,7 @@ fn broken_index(lines: &[LineDoc]) -> (tempfile::TempDir, LineIndex, std::path::
     assert!(index.build_fm_sidecar().unwrap());
     let path = fmi_path(dir.path());
     drop(index);
-    std::fs::write(&path, vec![7u8; 100]).unwrap();
+    replace_file(&path, vec![7u8; 100]);
     let index = LineIndex::open(dir.path()).unwrap();
     index.set_fm_auto_repair(true);
     (dir, index, path)
@@ -669,7 +676,7 @@ fn concurrent_lookups_open_the_sidecar_once() {
     // a broken file is shared too: one open, every caller gets its reason
     let path = fmi_path(dir.path());
     drop(index);
-    std::fs::write(&path, vec![7u8; 100]).unwrap();
+    replace_file(&path, vec![7u8; 100]);
     let index = LineIndex::open(dir.path()).unwrap();
     let barrier = std::sync::Barrier::new(8);
     std::thread::scope(|scope| {
@@ -693,7 +700,7 @@ fn an_unusable_sidecar_met_by_an_exclude_word_still_gives_the_notice() {
     assert!(index.build_fm_sidecar().unwrap());
     let path = fmi_path(dir.path());
     drop(index);
-    std::fs::write(&path, vec![7u8; 100]).unwrap();
+    replace_file(&path, vec![7u8; 100]);
     let index = LineIndex::open(dir.path()).unwrap();
     index.set_fm_auto_repair(false);
     let o = ftslib_query_syntax::opts_neg(&s(&[SHIN, LAMED]), &format!("*{}", s(&[ALEF, BET])));

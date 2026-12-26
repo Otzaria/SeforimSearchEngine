@@ -396,11 +396,18 @@ fn same_section_reads_do_not_grow_outside_the_scope() {
 fn many_line_ranges_read_the_lines_between_them_once() {
     const LINES: u64 = 1200;
     let dir = tempfile::tempdir().unwrap();
-    let index =
-        LineIndex::create_sample(dir.path(), IndexOptions { positions: true, keep_marks: false }).unwrap();
+    let index = LineIndex::create_sample(
+        dir.path(),
+        IndexOptions {
+            positions: true,
+            keep_marks: false,
+        },
+    )
+    .unwrap();
     // sections of five lines: A, D, D, D, B
-    let lines: Vec<LineDoc> =
-        (0..LINES).map(|i| line(i, 1, i / 5 * 5, [A, D, D, D, B][(i % 5) as usize])).collect();
+    let lines: Vec<LineDoc> = (0..LINES)
+        .map(|i| line(i, 1, i / 5 * 5, [A, D, D, D, B][(i % 5) as usize]))
+        .collect();
     // (book 2 keeps the first segment alive)
     let mut first = lines.clone();
     first.extend((LINES..LINES + 10).map(|i| line(i, 2, i, C)));
