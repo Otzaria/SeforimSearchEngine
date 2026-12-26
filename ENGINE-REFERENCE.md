@@ -408,6 +408,8 @@ runs these builds on GitHub Actions (Windows timings + CPU sampling, Linux `perf
 the disjoint build replaced it). Each variant's hits on the buildexp + diff10 queries are hashed and compared
 with base's; memexp also samples the build under `dev/full-library-runs/memory_sampler.py` (Linux anon /
 file-backed RSS, Windows private / shared working set) and the demo prints the peak private bytes.
+The four `index-build-*.yml` workflows prepare a runner through `.github/actions/index-build-setup`: Otzaria's
+tool is compiled only when its build is chosen, and the rust caches are read, never saved.
 
 Build report (issue #20): both demos print each stage's time AND its peak process memory
 (`stage memory: <stage>: peak X MB (+Y MB over the stage start)`). The OS keeps only a lifetime
