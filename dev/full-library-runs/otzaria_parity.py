@@ -166,7 +166,7 @@ def catalogue_db(db, path):
     is unavailable is kept, with an empty text), so over this file it lists the same rows, only much faster."""
     path.unlink(missing_ok=True)
     con = sqlite3.connect(path, uri=True)
-    con.execute("ATTACH ? AS lib", (f"file:{db}?mode=ro",))
+    con.execute("ATTACH ? AS lib", (f"{Path(db).resolve().as_uri()}?mode=ro",))
     for t in ("book", "category"):
         con.execute(f"CREATE TABLE {t} AS SELECT * FROM lib.{t}")
     con.commit()
@@ -192,6 +192,8 @@ def classify(c, classes):
     if o.get("error") or z.get("error"):
         return "error", "a side failed: " + ascii_(str(o.get("error") or z.get("error")))[:200]
     pg, ln = c.get("page"), c.get("lines") or {}
+    if ln.get("error") or ln.get("errors"):
+        return "error", "line-level diff failed: " + ascii_(str(ln.get("error") or ln["errors"]))[:200]
     if o["total"] == z["total"] and not c["book_diffs"] and (not pg or pg["same"]):
         return "equal", "same count, books and first page"
     if c["id"] in classes:
@@ -237,17 +239,21 @@ def main():
     ap.add_argument("--variant", help="hand classes of this section of the classes file (text_parts: lines of parts)")
     ap.add_argument("--page", type=int, default=50)
     ap.add_argument("--only")
-    ap.add_argument("--diff-max", type=int, default=1_500_000)
+    ap.add_argument("--diff-max", type=int, default=1_000_000)
     ap.add_argument("--sample", type=int, default=6)
     ap.add_argument("--chunk", type=int, default=100_000, help="Otzaria rows per call when listing every hit")
     ap.add_argument("--otzaria-relevance", action="store_true", help="ours: relevance ranked as Otzaria 7.6.2")
     o = ap.parse_args()
+    if not 1 <= o.chunk <= 100_000 or not 1 <= o.page <= 100_000 or o.diff_max < 0 or o.sample < 0:
+        ap.error("page and chunk must be 1-100000; diff-max and sample must be nonnegative")
     out = Path(o.out); (out / "logs").mkdir(parents=True, exist_ok=True)
     spec = json.loads((HERE / "search-speed-by-type-queries.json").read_text(encoding="utf-8"))
     cases = type_cases(spec) + [c for st in SETS for c in set_cases(st)]
     if o.only:
         only = set(o.only.split(","))
         cases = [c for c in cases if c["id"] in only or c["group"] in only]
+        if not cases:
+            ap.error("--only did not select any cases")
     classes = load_classes(o.variant)
     L = Lines(o.db)
     T = Texts(o.db)
@@ -322,17 +328,22 @@ def main():
                                  notes_on_page=sum(1 for _, l in ours["page"] if l >= R),
                                  one_side=len(miss), one_side_footnoted=sum(1 for l in miss if l in notes_lines))
             # line-level diff of a differing count (a line regex: ours lists candidates, not hits)
-            if (ours["total"] != z["total"] or diffs) and z["total"] <= o.diff_max and req.exists() and not regex:
+            if (ours["total"] != z["total"] or diffs) and z["total"] <= min(o.diff_max, 1_000_000) and req.exists() and not regex:
                 try:
                     raw = ours_lib.lines(req)
                     zl, row_of, errs = set(), {}, []
-                    for off in range(0, max(z["total"], 1), o.chunk):
-                        rc, so, se = run([o.otz, "search", cat_db, o.otz_index, "--limit", str(o.chunk), "--offset", str(off)]
+                    for off in range(0, z["total"], o.chunk):
+                        size = min(o.chunk, z["total"] - off)
+                        rc, so, se = run([o.otz, "search", cat_db, o.otz_index, "--limit", str(size), "--offset", str(off)]
                                          + without_generations(otz), out / "logs" / f"{tag}-otz-all-{off}.log")
                         if rc:
                             errs.append(f"offset {off}: exit {rc}: {ascii_(se[-200:])}")
                             break
-                        for k, ln in enumerate(l for l in so.split("\n") if l.startswith("{")):
+                        rows = [l for l in so.split("\n") if l.startswith("{")]
+                        if len(rows) != size:
+                            errs.append(f"offset {off}: expected {size} rows, got {len(rows)}")
+                            break
+                        for k, ln in enumerate(rows):
                             j = json.loads(ln)
                             lid = L.line_id(j["book"], j["segment"] + (offset or 0))
                             if lid is not None:
