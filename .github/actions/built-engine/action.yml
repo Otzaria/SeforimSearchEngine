@@ -1,0 +1,64 @@
+name: Restore the native build
+description: Restores build outputs for matching sources, runner image and Rust toolchain. Each producer saves only after its tests pass.
+inputs:
+  name:
+    description: Build output to restore (library, engine-tests, semantic-bindings or search-cold-start)
+    required: true
+  inputs:
+    description: Additional tracked build inputs, space separated
+    default: ""
+outputs:
+  hit:
+    description: Whether an exact entry containing all expected files was found
+    value: ${{ steps.files.outputs.hit == 'true' }}
+  key:
+    description: Exact cache key to save under, or empty on an unsupported runner image
+    value: ${{ steps.key.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env: { NAME: "${{ inputs.name }}", INPUTS: "${{ inputs.inputs }}" }
+      run: |
+        if [ -z "${ImageOS:-}" ] || [ -z "${ImageVersion:-}" ]; then exit 0; fi
+        read -r -a paths <<< "$INPUTS"
+        paths+=(.github/actions/built-engine dev/release/engine_inputs.sh dev/release/keep_test_binaries.py)
+        if [ "$NAME" = library ]; then
+          paths+=(otzaria/hook otzaria/lib/native_source.dart otzaria/pubspec.yaml otzaria/demo/pubspec.yaml .github/workflows/push-checks.yml)
+        fi
+        engine="$(dev/release/engine_inputs.sh)"
+        more="$(dev/release/engine_inputs.sh --of "${paths[@]}")"
+        rust="$(rustc -vV | git hash-object --stdin)"
+        echo "key=built-$NAME-$RUNNER_OS-$RUNNER_ARCH-$ImageOS-$ImageVersion-$rust-$engine-$more" >> "$GITHUB_OUTPUT"
+    - id: restore
+      if: steps.key.outputs.key != ''
+      uses: actions/cache/restore@v4
+      with:
+        path: dev/.built/${{ inputs.name }}
+        key: ${{ steps.key.outputs.key }}
+    - id: files
+      if: steps.restore.outputs.cache-hit == 'true'
+      shell: bash
+      env: { NAME: "${{ inputs.name }}" }
+      run: |
+        suffix=""
+        case "$RUNNER_OS" in
+          Windows) lib=seforim_search_native.dll; suffix=.exe ;;
+          macOS) lib=libseforim_search_native.dylib ;;
+          *) lib=libseforim_search_native.so ;;
+        esac
+        case "$NAME" in
+          library) files=("$lib") ;;
+          engine-tests) files=("units$suffix") ;;
+          semantic-bindings) files=("$lib" "semantic-test-library$suffix" "hybrid$suffix" "sss_ffi$suffix") ;;
+          search-cold-start) files=("search_cold_start$suffix") ;;
+          *) exit 2 ;;
+        esac
+        for file in "${files[@]}"; do
+          if [ ! -s "dev/.built/$NAME/$file" ]; then
+            echo "::warning::Cached $NAME is incomplete; building it"
+            exit 0
+          fi
+        done
+        echo "hit=true" >> "$GITHUB_OUTPUT"

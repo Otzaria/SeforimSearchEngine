@@ -72,8 +72,12 @@ jobs:
           path: C:/bench/data/seforim-schema7.db.zst
           key: seforim-db-${{ inputs.db_tag }}
 
-      # What is already built. The engine: this commit's DLL from native-windows-dll-per-commit.yml (the same
-      # cargo command on the same runner type), when that run is done. Otzaria's side (driver + index): fixed
+      # push-checks' csharp-selftest keeps the library of each engine version
+      - uses: ./.github/actions/built-engine
+        id: engine
+        with: { name: library }
+      # What is already built. The engine: the library above, else this commit's DLL from
+      # native-windows-dll-per-commit.yml (the same cargo command on the same runner type), when that run is done. Otzaria's side (driver + index): fixed
       # by the db tag and dev/otzaria-reference-engine, so the first run keeps it as an artifact (not a
       # cache: 10 GB for the whole repo). Whatever is missing is built here.
       - name: find what is already built
@@ -84,7 +88,11 @@ jobs:
           REFERENCE: otzaria-reference-${{ inputs.db_tag }}-${{ hashFiles('dev/otzaria-reference-engine/Cargo.toml', 'dev/otzaria-reference-engine/Cargo.lock', 'dev/otzaria-reference-engine/main.rs') }}
         run: |
           mkdir -p target/release
-          if gh release download "native-$GITHUB_SHA" -p seforim_search_native.dll -D target/release; then
+          if [ "${{ steps.engine.outputs.hit }}" = true ]; then
+            cp dev/.built/library/seforim_search_native.dll target/release/
+            echo "engine: the library an earlier run built from the same sources"
+            echo "engine=true" >> "$GITHUB_OUTPUT"
+          elif gh release download "native-$GITHUB_SHA" -p seforim_search_native.dll -D target/release; then
             echo "engine: the DLL of release native-$GITHUB_SHA"
             echo "engine=true" >> "$GITHUB_OUTPUT"
           else rm -f target/release/seforim_search_native.dll; echo "engine: built here (no DLL of $GITHUB_SHA yet)"; fi

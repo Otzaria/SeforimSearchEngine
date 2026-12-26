@@ -31,30 +31,48 @@ jobs:
     timeout-minutes: 90
     defaults: { run: { shell: bash } }
     env:
-      # One package and feature selection for every cargo call below, so they all share one set of
-      # build units: the test steps only run what the build step linked.
+      # One package and feature selection for both cargo calls below, so they share one set of
+      # build units: the second only names the test programs the first one linked.
       SSS_CARGO: >-
         --release --locked --target-dir target/sss-test
         -p seforim-engine -p semantic-test-library -p engine-tests
         --no-default-features --features seforim-engine/semantic-test,seforim-engine/faiss,engine-tests/semantic-test
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/built-engine
+        id: built
+        with: { name: semantic-bindings, inputs: "dev/engine-tests dev/ftslib-query-syntax dev/semantic-test-library .github/workflows/semantic-bindings.yml" }
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
+        if: steps.built.outputs.hit != 'true'
       - uses: Swatinem/rust-cache@v2
+        if: steps.built.outputs.hit != 'true'
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: '10.0.x' }
       - uses: dart-lang/setup-dart@v1
       - name: Build the test library, the fixture and the Rust tests
+        if: steps.built.outputs.hit != 'true'
         run: |
-          # one call: each program is a fat-LTO link of its own on one core, so they link side by side
-          cargo build $SSS_CARGO --lib --bins --test hybrid --test sss_ffi
+          set -o pipefail
+          # One cargo call builds all four targets and reports the test programs' paths.
+          cargo build $SSS_CARGO --lib --bins --test hybrid --test sss_ffi --message-format=json-render-diagnostics |
+            python -I dev/release/keep_test_binaries.py dev/.built/semantic-bindings hybrid sss_ffi
+          case "$RUNNER_OS" in
+            Windows) files="seforim_search_native.dll semantic-test-library.exe" ;;
+            macOS) files="libseforim_search_native.dylib semantic-test-library" ;;
+            *) files="libseforim_search_native.so semantic-test-library" ;;
+          esac
+          for f in $files; do cp "target/sss-test/release/$f" dev/.built/semantic-bindings/; done
+      - name: The fixture
+        run: |
+          built="$PWD/dev/.built/semantic-bindings"
+          ls -l "$built"
           # --serve: the fixture's stand-in GitHub keeps answering (updates through the host's HTTP)
           # until the job ends; its JSON is written once the library is built.
           # The output stays open while it serves (Windows: .NET cannot read a file open for writing),
           # so the tests read a copy.
           out="$RUNNER_TEMP/semantic-test-library.out"
           fixture="$RUNNER_TEMP/semantic-test-library.json"
-          target/sss-test/release/semantic-test-library "$RUNNER_TEMP/semantic-test-library" --serve > "$out" &
+          "$built/semantic-test-library" "$RUNNER_TEMP/semantic-test-library" --serve > "$out" &
           pid=$!
           for i in $(seq 300); do
             kill -0 "$pid" || { echo "::error::the semantic fixture process exited"; exit 1; }
@@ -69,11 +87,14 @@ jobs:
             macOS) lib=libseforim_search_native.dylib ;;
             *) lib=libseforim_search_native.so ;;
           esac
-          echo "SSS_NATIVE=$(pwd -W 2>/dev/null || pwd)/target/sss-test/release/$lib" >> "$GITHUB_ENV"
+          echo "SSS_NATIVE=$(pwd -W 2>/dev/null || pwd)/dev/.built/semantic-bindings/$lib" >> "$GITHUB_ENV"
+      # from the package's folder, as `cargo test` runs them
       - name: Rust hybrid search (dev/engine-tests/hybrid.rs)
-        run: SEFORIM_SEMANTIC_TEST_LIBRARY="$RUNNER_TEMP/semantic-test-library.json" cargo test $SSS_CARGO --test hybrid
+        working-directory: dev/engine-tests
+        run: SEFORIM_SEMANTIC_TEST_LIBRARY="$RUNNER_TEMP/semantic-test-library.json" ../.built/semantic-bindings/hybrid
       - name: Rust se_sss_* through the C ABI (dev/engine-tests/ffi/sss.rs)
-        run: cargo test $SSS_CARGO --test sss_ffi
+        working-directory: dev/engine-tests
+        run: ../.built/semantic-bindings/sss_ffi
       - name: C# (JSON, then MessagePack)
         run: |
           p=kitveihakodesh/demo
@@ -93,3 +114,7 @@ jobs:
           # seforim.db's zstd through the engine (no system libzstd) and the host's own zstd / sqlite open
           # (roadmap G11); several databases as one library (G5): on every desktop OS
           SEFORIM_SEARCH_NATIVE="$SSS_NATIVE" dart test test/zstd_engine_test.dart test/composite_source_test.dart -r expanded
+      - name: keep it for the next runs
+        if: steps.built.outputs.hit != 'true' && github.ref == 'refs/heads/master' && steps.built.outputs.key != ''
+        uses: actions/cache/save@v4
+        with: { path: dev/.built/semantic-bindings, key: "${{ steps.built.outputs.key }}" }

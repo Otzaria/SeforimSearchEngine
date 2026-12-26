@@ -552,6 +552,13 @@ requests keep only the newest). Each OS builds the default library once, through
 hook (`otzaria-text`, `csharp-selftest`), and the `semantic-test` one once
 (`sss-bindings`): a build is a 4-8 min fat-LTO link, so don't add a second one to a job.
 
+**Native CI build cache.** The frequent checks on master save successful native builds under an
+exact key for the inputs, Rust toolchain and runner image version (`.github/actions/built-engine`).
+Each run still executes the tests. Full-library correctness and the Otzaria parity and shared-index
+checks can also take the saved Windows library. A reused library's `se_build_info` names its build
+commit. The search-speed comparison builds both versions on its measurement runner, and release.yml
+builds all the binaries it publishes. The Cargo cache stores third-party dependencies separately.
+
 **macOS runners.** GitHub gives us 5 at a time, so a Mac runs only what needs one: building and
 loading the Apple libraries (`release.yml` job `apple`, `mobile-builds.yml` job `ios`; both
 `dev/release/build_apple.sh`), the x64 `load-check`, and one test run of the semantic search, C# and

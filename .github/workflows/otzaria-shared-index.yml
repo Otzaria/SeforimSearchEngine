@@ -41,9 +41,15 @@ jobs:
     defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v4
+      # push-checks' csharp-selftest keeps the library of each engine version
+      - uses: ./.github/actions/built-engine
+        id: built
+        with: { name: library }
       - uses: ./.github/actions/checkout-engine-sources-and-faiss
+        if: steps.built.outputs.hit != 'true'
       # push-checks' csharp-selftest makes the same cargo build on the same OS: one cache entry for both
       - uses: Swatinem/rust-cache@v2
+        if: steps.built.outputs.hit != 'true'
         with:
           shared-key: csharp-selftest
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -52,7 +58,10 @@ jobs:
       - uses: dart-lang/setup-dart@v1
       - uses: actions/setup-python@v5
         with: { python-version: "3.14" }
-      - run: cargo build --release --locked -p seforim-engine
+      - name: the engine library
+        run: |
+          if [ "${{ steps.built.outputs.hit }}" = true ]; then mkdir -p target/release; cp dev/.built/library/seforim_search_native.dll target/release/
+          else cargo build --release --locked -p seforim-engine; fi
       - run: dotnet build kitveihakodesh/demo -c Release -f net10.0 -p:SeforimFetchPrebuiltNative=false -nologo -v q
       # The demo's build hook (otzaria/hook/build.dart) bundles the library built above (source: file). With the
       # pubspec's `source: cargo` it builds the engine a second time: Dart passes hooks a filtered environment
