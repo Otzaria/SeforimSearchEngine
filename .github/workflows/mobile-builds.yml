@@ -1,7 +1,7 @@
 # Mobile builds with semantic search (FAISS) compiled in, and a smoke test of each library
 # (ROADMAP-OTZARIA.md G12). Builds the release library for Android (arm64-v8a, armeabi-v7a,
-# x86_64) and iOS (device arm64, simulator arm64 and x86_64) exactly as release.yml's mobile job
-# does, reports each library's size, then loads it on an Android API 30 x86_64 emulator (ARM ABIs through its ARM translation) / iOS simulator and runs
+# x86_64) and iOS (device arm64, simulator arm64 and x86_64) exactly as release.yml's jobs mobile
+# and apple do, reports each library's size, then loads it on an Android API 30 x86_64 emulator (ARM ABIs through its ARM translation) / iOS simulator and runs
 # dev/mobile-smoke/smoke.c: documents index create + search, and the semantic test set's info and
 # open (dev/semantic-test-library). Separate from release.yml: publishes nothing.
 name: mobile-builds
@@ -12,15 +12,14 @@ on:
 permissions:
   contents: read
 
-# A new run replaces the running one on the same branch: each run needs three macOS runners, and
-# the iOS jobs of overlapping runs only queue behind each other (run 51074951007: up to 8.5 min).
+# A new run replaces the running one on the same branch: overlapping runs only queue behind each other.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   # The semantic test set (mock embedding, platform-independent files) every smoke test opens. Only
-  # that: the iOS jobs join the macOS queue when it ends.
+  # that: the iOS job joins the macOS queue when it ends.
   test-set:
     runs-on: ubuntu-latest
     steps:
@@ -167,67 +166,62 @@ jobs:
       - if: always()
         run: cat summary.md >> "$GITHUB_STEP_SUMMARY" || true
 
+  # One macOS runner for the three targets (we have 5 at a time), built as release.yml's job apple does.
   ios:
     needs: test-set
     if: ${{ always() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: ios-arm64,     triple: aarch64-apple-ios,     sim: '' }
-          - { name: ios_sim-arm64, triple: aarch64-apple-ios-sim, sim: 'arm64-apple-ios13.0-simulator' }
-          - { name: ios_sim-x64,   triple: x86_64-apple-ios,      sim: 'x86_64-apple-ios13.0-simulator' }
     runs-on: macos-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-engine-sources-and-faiss
-        with: { target: '${{ matrix.triple }}' }
-      - run: rustup target add ${{ matrix.triple }}
       - name: build
-        # As release.yml: one deployment target for rustc and the C code.
-        env: { IPHONEOS_DEPLOYMENT_TARGET: '13.0' }
+        run: dev/release/build_apple.sh ios-arm64 ios_sim-arm64 ios_sim-x64
+      - name: sign and size
+        if: ${{ !cancelled() }}
         run: |
-          set -o pipefail
-          cargo build --release --locked -p seforim-engine --target ${{ matrix.triple }} 2>&1 | tee build.log
-      - name: collect and size
-        run: |
-          mkdir out
-          lib=out/libseforim_search_native.dylib
-          cp target/${{ matrix.triple }}/release/libseforim_search_native.dylib $lib
-          install_name_tool -id "@rpath/libseforim_search_native.dylib" $lib
-          codesign -f -s - $lib
-          otool -L $lib
-          size=$(stat -f %z $lib); gz=$(gzip -9c $lib | wc -c | tr -d ' ')
-          echo "| ${{ matrix.name }} | $size | $gz |" | tee -a "$GITHUB_STEP_SUMMARY"
+          for lib in out/*.dylib; do
+            codesign -f -s - "$lib"
+            otool -L "$lib"
+            size=$(stat -f %z "$lib"); gz=$(gzip -9c "$lib" | wc -c | tr -d ' ')
+            name="${lib#out/seforim_search_native-}"
+            echo "| ${name%.dylib} | $size | $gz |" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@v4
-        with: { name: 'mobile-${{ matrix.name }}', path: 'out/*' }
-      - if: matrix.sim != '' && needs.test-set.result == 'success'
+        if: ${{ !cancelled() }}
+        with: { name: mobile-ios, path: 'out/*' }
+      - if: ${{ !cancelled() && needs.test-set.result == 'success' }}
         uses: actions/download-artifact@v4
         with: { name: semantic-test-set, path: sset }
-      - name: simulator smoke test
-        if: matrix.sim != '' && needs.test-set.result == 'success'
-        timeout-minutes: 15
+      - name: simulator smoke tests
+        if: ${{ !cancelled() && needs.test-set.result == 'success' }}
+        timeout-minutes: 30
         run: |
           set -o pipefail
-          xcrun -sdk iphonesimulator clang -target ${{ matrix.sim }} -O1 -Wall -o smoke dev/mobile-smoke/smoke.c
-          codesign -f -s - smoke
           (cd sset && tar -xf vectors.tar)
           udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys
           d=json.load(sys.stdin)["devices"]
           print(next(x["udid"] for k in sorted(d, reverse=True) if "iOS" in k for x in d[k] if x["name"].startswith("iPhone")))')
           echo "simulator $udid"
-          smoke() {
+          smoke() { # <simctl spawn options>: $name's library
             rm -rf scratch && mkdir scratch
-            xcrun simctl spawn "$@" "$udid" "$PWD/smoke" "$PWD/out/libseforim_search_native.dylib" "$PWD/scratch" "$PWD/sset/vectors" 2>&1 | tee smoke.log
+            xcrun simctl spawn "$@" "$udid" "$PWD/smoke-$name" "$PWD/out/seforim_search_native-$name.dylib" "$PWD/scratch" "$PWD/sset/vectors" 2>&1 | tee smoke.log
           }
-          # --standalone runs the program on the simulator's own runtime without booting the device
-          # (a boot and the first spawn after it take 2-3 min); the smoke test uses no system
-          # service. If it does not pass that way, the booted device decides.
-          if ! smoke --standalone || ! grep -q 'SMOKE PASS' smoke.log; then
-            echo "::notice::no pass without a boot: running on the booted simulator"
-            xcrun simctl boot "$udid" || true
-            xcrun simctl bootstatus "$udid" -b
-            smoke
-          fi
-          grep '^SEMANTIC_OPEN' smoke.log | sed 's/^/${{ matrix.name }}: /' >> "$GITHUB_STEP_SUMMARY" || true
-          grep -q 'SMOKE PASS' smoke.log
+          failed=""
+          for name in ios_sim-arm64 ios_sim-x64; do
+            case "$name" in *-x64) cpu=x86_64 ;; *) cpu=arm64 ;; esac
+            echo "== $name"
+            xcrun -sdk iphonesimulator clang -target $cpu-apple-ios13.0-simulator -O1 -Wall -o "smoke-$name" dev/mobile-smoke/smoke.c
+            codesign -f -s - "smoke-$name"
+            # --standalone runs the program on the simulator's own runtime without booting the device
+            # (a boot and the first spawn after it take 2-3 min); the smoke test uses no system
+            # service. If it does not pass that way, the booted device decides.
+            if ! smoke --standalone || ! grep -q 'SMOKE PASS' smoke.log; then
+              echo "::notice::$name: no pass without a boot: running on the booted simulator"
+              xcrun simctl boot "$udid" || true
+              xcrun simctl bootstatus "$udid" -b
+              smoke || failed="$failed $name"
+            fi
+            grep '^SEMANTIC_OPEN' smoke.log | sed "s/^/$name: /" >> "$GITHUB_STEP_SUMMARY" || true
+            grep -q 'SMOKE PASS' smoke.log || [[ "$failed" == *" $name" ]] || failed="$failed $name"
+          done
+          [ -z "$failed" ] || { echo "::error::no SMOKE PASS:$failed"; exit 1; }

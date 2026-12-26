@@ -2,8 +2,8 @@
 // frames decode through the engine's own zstd (C ABI se_zstd_*) by default; a host
 // plugs in its own zstd (a library with zstd's C API, e.g. Otzaria's
 // package:zstandard_native, or any ZstdFrameDecoder) and its own sqlite open, on the
-// caller's isolate and on an index build's isolate. Runs on Linux, Windows and macOS
-// (push-checks sss-bindings), with no libzstd on the library path required.
+// caller's isolate and on an index build's isolate. Runs on Linux, Windows (push-checks
+// sss-bindings) and macOS (before a release), with no libzstd on the library path required.
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';

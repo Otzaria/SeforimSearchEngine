@@ -36,7 +36,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 CHECKS = {
     "full_library": ("full-library", "full-library-correctness.yml", {"report"}),
     "cold_start": ("cold-start", "search-cold-start.yml", {
-        "bench (ubuntu-latest)", "bench (windows-latest)", "bench (macos-latest)",
+        "bench (ubuntu-latest)", "bench (windows-latest)",
     }),
 }
 
