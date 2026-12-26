@@ -60,6 +60,7 @@ jobs:
             dev/otzaria-reference-engine -> target
       - name: variants
         shell: bash
+        env: { VARIANT: "${{ matrix.variant }}" }
         run: |
           set -u +e +o pipefail
           export SEFORIM_ENGINE_TIMING=1
@@ -67,7 +68,7 @@ jobs:
           DEMO=kitveihakodesh/demo/bin/Release/net10.0/SeforimSearch.Demo.exe
           mkdir -p C:/bench/logs
           nproc
-          for v in base ${{ matrix.variant }}; do
+          for v in base "$VARIANT"; do
             bash dev/full-library-runs/index_build_variant.sh "$v" "$DEMO" "$DB" C:/bench/indexes/x C:/bench/logs || fail=1
           done
           # a crashed build fails the job (issue #55 item 183)
