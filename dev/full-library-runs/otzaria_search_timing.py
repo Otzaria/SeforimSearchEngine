@@ -1,6 +1,7 @@
 """Otzaria (search_engine 5babbce) engine search timing over a parity query file, written in the
 search-report.json shape so dev/full-library-runs/compare_report.py can chart it.
-usage: python -I otzaria_search_timing.py <driver exe> <db> <index> <queries.txt> <out dir> [runs]
+usage: python -I otzaria_search_timing.py <driver exe> <db> <index> <queries.txt> <out dir> [runs] [I/K]
+I/K: only every K-th query, from the I-th on (search_report.py --part; its --merge joins the parts)
 Translation (FtsLib syntax -> Otzaria):
   one word, no operator           -> exact
   N words, no TAB distance        -> advanced, distance 1000 (any order in the line)
@@ -36,13 +37,16 @@ def med(v):
     return v[len(v) // 2] if v else None
 
 
-def main(exe, db, index, queries, out, runs="3"):
+def main(exe, db, index, queries, out, runs="3", part="1/1"):
     runs = int(runs)
+    part_i, part_k = map(int, part.split("/"))
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     lines = [l for l in Path(queries).read_text(encoding="utf-8").splitlines()
              if l.strip() and not l.startswith("#")]
     rows = []
     for n, line in enumerate(lines):
+        if n % part_k != part_i - 1:
+            continue
         q, _, d = line.partition("\t")
         d = d.strip()
         args, why = translate(q, d)
@@ -89,7 +93,7 @@ def main(exe, db, index, queries, out, runs="3"):
                          first_ms=med(fst), total_ms=med(tot), process_ms=med(wall), single_run=single))
         print(f"[{n + 1}/{len(lines)}] {args[1]} exit {code} hits {hits} total {med(tot)} ms first {med(fst)} ms", flush=True)
     (out / "search-report.json").write_text(json.dumps(
-        {"engine": "Otzaria search_engine 5babbce", "index": index, "rows": rows}, ensure_ascii=False, indent=1),
+        {"engine": "Otzaria search_engine 5babbce", "index": index, "queries": len(lines), "rows": rows}, ensure_ascii=False, indent=1),
         encoding="utf-8")
     bad = [r["n"] for r in rows if r["exit"]]
     print(f"done, failed: {bad}", flush=True)

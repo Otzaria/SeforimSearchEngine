@@ -251,12 +251,14 @@ step_parity() {
 
 step_speed() {
   resolve_db
+  # SPEED_PART=I/K: this machine times every K-th query; units, logs and sb-* directories are named by the part
+  local P="${SPEED_PART:-1/1}" T=""; [ "$P" = 1/1 ] || T="-part${P/\//of}"
   for s in $SPEED_SETS; do
     local Q; Q="$(qfile "$s")"
-    inlist otz "$SPEED_ENGINES" && { done_ok "speed-$s-otz" || { run "speed-$s-otz" "sb-$s-otz" "$PY" -I "$(wp "$HERE/otzaria_search_timing.py")" "$(wp "$OTZ")" "$DB" "$(wp "$IDX_OTZARIA")" "$Q" "$(wp "$OUT_DIR/sb-$s-otz")" "$RUNS" && [ $DRY = 0 ] && mark "speed-$s-otz"; }; }
-    inlist pos "$SPEED_ENGINES" && { done_ok "speed-$s-pos" || { run "speed-$s-pos" "sb-$s-pos" "$PY" -I -X utf8 dev/full-library-runs/search_report.py "$(wp "$DEMO")" "$(wp "$IDX_POS")" "$Q" "$(wp "$OUT_DIR/sb-$s-pos")" --db "$DB" --runs "$RUNS" && [ $DRY = 0 ] && mark "speed-$s-pos"; }; }
-    inlist nopos "$SPEED_ENGINES" && { done_ok "speed-$s-nopos" || { run "speed-$s-nopos" "sb-$s-nopos" "$PY" -I -X utf8 dev/full-library-runs/search_report.py "$(wp "$DEMO")" "$(wp "$IDX_NOPOS")" "$Q" "$(wp "$OUT_DIR/sb-$s-nopos")" --db "$DB" --runs "$RUNS" && [ $DRY = 0 ] && mark "speed-$s-nopos"; }; }
-    inlist fts "$SPEED_ENGINES" && { done_ok "speed-$s-fts" || { run "speed-$s-fts" "sb-$s-fts" "$PY" -I -X utf8 dev/full-library-runs/search_report.py "$(wp "$FTS")" "$(wp "$IDX_FTSLIB")" "$Q" "$(wp "$OUT_DIR/sb-$s-fts")" --ftslib "$DB" --runs "$RUNS" && [ $DRY = 0 ] && mark "speed-$s-fts"; }; }
+    inlist otz "$SPEED_ENGINES" && { done_ok "speed-$s-otz$T" || { run "speed-$s-otz$T" "sb-$s-otz$T" "$PY" -I "$(wp "$HERE/otzaria_search_timing.py")" "$(wp "$OTZ")" "$DB" "$(wp "$IDX_OTZARIA")" "$Q" "$(wp "$OUT_DIR/sb-$s-otz$T")" "$RUNS" "$P" && [ $DRY = 0 ] && mark "speed-$s-otz$T"; }; }
+    inlist pos "$SPEED_ENGINES" && { done_ok "speed-$s-pos$T" || { run "speed-$s-pos$T" "sb-$s-pos$T" "$PY" -I -X utf8 dev/full-library-runs/search_report.py "$(wp "$DEMO")" "$(wp "$IDX_POS")" "$Q" "$(wp "$OUT_DIR/sb-$s-pos$T")" --db "$DB" --runs "$RUNS" --part "$P" && [ $DRY = 0 ] && mark "speed-$s-pos$T"; }; }
+    inlist nopos "$SPEED_ENGINES" && { done_ok "speed-$s-nopos$T" || { run "speed-$s-nopos$T" "sb-$s-nopos$T" "$PY" -I -X utf8 dev/full-library-runs/search_report.py "$(wp "$DEMO")" "$(wp "$IDX_NOPOS")" "$Q" "$(wp "$OUT_DIR/sb-$s-nopos$T")" --db "$DB" --runs "$RUNS" --part "$P" && [ $DRY = 0 ] && mark "speed-$s-nopos$T"; }; }
+    inlist fts "$SPEED_ENGINES" && { done_ok "speed-$s-fts$T" || { run "speed-$s-fts$T" "sb-$s-fts$T" "$PY" -I -X utf8 dev/full-library-runs/search_report.py "$(wp "$FTS")" "$(wp "$IDX_FTSLIB")" "$Q" "$(wp "$OUT_DIR/sb-$s-fts$T")" --ftslib "$DB" --runs "$RUNS" --part "$P" && [ $DRY = 0 ] && mark "speed-$s-fts$T"; }; }
   done
 }
 
