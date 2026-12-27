@@ -27,14 +27,15 @@
 //!   widens the gap; a part too costly to expand (the alternatives multiply
 //!   past [`MAX_ALTERNATIVES`]) is kept only as the text it spans.
 //!
-//! The search side (`line_regex_search`) gives each atom its index terms;
-//! an atom that names too many terms or postings to narrow anything is
-//! dropped from its chain and the gaps around it add up (the condition stays
-//! necessary, only weaker). A line is a candidate when some chain's atoms
+//! The search side (`line_regex_search`) gives each atom its index terms, at
+//! most the request's expansion cap of them. In a search with no cap an atom
+//! that names too much to pay is dropped from its chain instead and the gaps
+//! around it add up (the condition stays necessary, only weaker). A line is a candidate when some chain's atoms
 //! sit at positions that meet every bound (positional postings,
 //! [`ShapeQuery`]). The host's text check then only CONFIRMS the candidates:
-//! by construction every line the pattern matches is one (a property test
-//! compares the candidates with a brute-force regex over every line).
+//! by construction every line the pattern matches is one, unless the cap cut a
+//! word list (the result is `truncated`; a property test compares the
+//! candidates with a brute-force regex over every line).
 //!
 //! Soundness rests on the line view of the pattern (`line::LineView`) having
 //! the index scanner's word breaks: every view char that can start a word
@@ -46,8 +47,8 @@
 //! Lines built of parts (`LineFields::text_parts`): the view keeps each part
 //! break (U+001F) as a separator char, and the index moves the next part's
 //! words [`crate::LINE_PART_GAP`] positions on, so a stretch that can match
-//! the break (`.`, `[^ ]`, `\W`) bounds no word count there
-//! ([`Shape::across_parts`]).
+//! the break (`.`, `[^ ]`, `\W`) spans either as many words as in one part, or
+//! at least that many positions more ([`Shape::gap_breaks`]).
 
 use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
 use tantivy::postings::Postings;
@@ -96,33 +97,25 @@ pub struct Shape {
     pub end_slack: Option<u32>,
     /// `gap_breaks[i]`: the text between `atoms[i]` and `atoms[i + 1]` can
     /// hold a part break (U+001F); `start_break`: the text before the first
-    /// atom can ([`Shape::across_parts`]).
+    /// atom can. On an index of lines built of parts (`LineFields::text_parts`)
+    /// each break moves the next words [`crate::LINE_PART_GAP`] positions on, so
+    /// the next atom is within the gap's bounds, or at least its lower one
+    /// and one such jump away ([`next_places`], [`first_places`]). `$` needs
+    /// nothing: the line's `line_last` is its first part's last content word, so
+    /// an atom in a later part always passes, and one in the first part has
+    /// every first-part word after it inside the matched tail, which
+    /// `end_slack` counts (a superset either way).
     pub gap_breaks: Vec<bool>,
     pub start_break: bool,
 }
 
 impl Shape {
-    /// The shape on an index of lines built of parts (`LineFields::text_parts`):
-    /// a line regex runs on the joined text, where each part break (U+001F,
-    /// a separator in the line view) moves the next part's words
-    /// [`crate::LINE_PART_GAP`] positions on. A gap (or the text before a
-    /// `^`'s first atom) that can hold a break has no upper bound there;
-    /// lower bounds stay (a break only adds positions). Chains inside one
-    /// part keep their bounds. `$` needs nothing: the line's `line_last` is
-    /// its first part's last content word, so the end check is one-sided
-    /// there: a last atom in a later part (1024 positions on) always passes,
-    /// and one in the first part has every first-part word after it inside
-    /// the matched tail, which `end_slack` counts (a superset either way).
-    pub fn across_parts(&self) -> Shape {
+    /// The shape on an index of lines that are not built of parts: U+001F is a separator there as
+    /// any other.
+    pub fn of_whole_lines(&self) -> Shape {
         let mut out = self.clone();
-        for (gap, crosses) in out.gaps.iter_mut().zip(&self.gap_breaks) {
-            if *crosses {
-                gap.1 = None;
-            }
-        }
-        if self.start_break {
-            out.start_max = None;
-        }
+        out.gap_breaks.fill(false);
+        out.start_break = false;
         out
     }
 }
@@ -744,32 +737,51 @@ pub fn without(shape: &Shape, keep: &[bool]) -> Option<Shape> {
     Some(out)
 }
 
+/// The positions a part break moves the next part's words on.
+const PART_JUMP: u32 = crate::LINE_PART_GAP as u32;
+
+/// The first atom's `positions` that `^` allows.
+fn first_places(shape: &Shape, positions: &[u32]) -> Vec<u32> {
+    let Some(most) = shape.start_max else {
+        return positions.to_vec();
+    };
+    let allowed = |p: &u32| *p <= most || (shape.start_break && *p >= PART_JUMP);
+    positions.iter().copied().filter(allowed).collect()
+}
+
+/// The `positions` of atom `i + 1` that one of `from`, places of atom `i`, reaches over the gap
+/// between them.
+fn next_places(shape: &Shape, i: usize, from: &[u32], positions: &[u32]) -> Vec<u32> {
+    let Some(&first) = from.first() else {
+        return Vec::new();
+    };
+    let (lo, hi) = shape.gaps[i];
+    let breaks = shape.gap_breaks[i];
+    let mut next = Vec::new();
+    let mut j = 0;
+    for &p in positions {
+        // some q in `from` with lo <= p - q <= hi
+        let min_q = hi.map_or(0, |h| p.saturating_sub(h));
+        while j < from.len() && from[j] < min_q {
+            j += 1;
+        }
+        // the smallest such q is the best: the farthest from p
+        let in_part = j < from.len() && from[j].saturating_add(lo) <= p;
+        // or a part break between them, or several: the farthest of all
+        if in_part || (breaks && first.saturating_add(PART_JUMP + lo) <= p) {
+            next.push(p);
+        }
+    }
+    next
+}
+
 /// The positions check of one shape: `positions[i]` = the sorted positions
 /// of `atoms[i]`'s terms in the line; `line_last` = the line's last content
 /// word's position + 1 (0: none, or unknown).
 pub fn positions_fit(shape: &Shape, positions: &[Vec<u32>], line_last: u64) -> bool {
-    let mut cur: Vec<u32> = match shape.start_max {
-        Some(m) => positions[0].iter().copied().take_while(|p| *p <= m).collect(),
-        None => positions[0].clone(),
-    };
-    for (i, (lo, hi)) in shape.gaps.iter().enumerate() {
-        if cur.is_empty() {
-            return false;
-        }
-        let mut next = Vec::new();
-        let mut j = 0;
-        for &p in &positions[i + 1] {
-            // some q in cur with lo <= p - q <= hi
-            let min_q = hi.map_or(0, |h| p.saturating_sub(h));
-            while j < cur.len() && cur[j] < min_q {
-                j += 1;
-            }
-            // the smallest such q is the best: the farthest from p
-            if j < cur.len() && cur[j].saturating_add(*lo) <= p {
-                next.push(p);
-            }
-        }
-        cur = next;
+    let mut cur = first_places(shape, &positions[0]);
+    for i in 0..shape.gaps.len() {
+        cur = next_places(shape, i, &cur, &positions[i + 1]);
     }
     let Some(&last) = cur.last() else { return false };
     match shape.end_slack {
@@ -787,8 +799,12 @@ pub struct ShapeQuery {
     pub field: tantivy::schema::Field,
     pub line_last: Option<String>,
     pub shape: Shape,
-    pub terms: Vec<Vec<Vec<u8>>>,
+    /// Each atom's terms.
+    pub terms: Vec<Terms>,
 }
+
+/// Index terms (their bytes), shared by the conditions that name the same ones.
+pub type Terms = std::sync::Arc<std::collections::BTreeSet<Vec<u8>>>;
 
 impl tantivy::query::Query for ShapeQuery {
     fn weight(&self, _: tantivy::query::EnableScoring<'_>) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
@@ -798,18 +814,31 @@ impl tantivy::query::Query for ShapeQuery {
 
 struct ShapeWeight {
     query: ShapeQuery,
-    /// Each atom's, shared by a segment's scorers (one per doc range).
+    /// Those of [`ShapeQuery::own_terms`], shared by a segment's scorers (one per doc range).
     lists: tantivy::query::SharedTermLists,
 }
 
 impl ShapeQuery {
-    /// Each atom's posting lists in one segment. None: an atom has no term there.
+    /// The atoms whose terms no atom before them has: atoms of the same terms read the same lists.
+    fn own_terms(&self) -> Vec<usize> {
+        (0..self.terms.len()).filter(|&i| self.first_with(i) == i).collect()
+    }
+
+    /// The first atom with the terms of atom `i`.
+    fn first_with(&self, i: usize) -> usize {
+        let same = |terms: &Terms| std::sync::Arc::ptr_eq(terms, &self.terms[i]);
+        self.terms.iter().position(same).unwrap_or(i)
+    }
+
+    /// The posting lists of the atoms of [`own_terms`](Self::own_terms) in one segment. None: an
+    /// atom has no term there.
     fn open_lists(&self, reader: &tantivy::SegmentReader) -> tantivy::Result<Option<Vec<TermLists>>> {
         let inverted = reader.inverted_index(self.field)?;
-        let mut atoms = Vec::with_capacity(self.terms.len());
-        for terms in &self.terms {
+        let own = self.own_terms();
+        let mut atoms = Vec::with_capacity(own.len());
+        for terms in own.into_iter().map(|i| &self.terms[i]) {
             let mut infos = Vec::with_capacity(terms.len());
-            for t in terms {
+            for t in terms.iter() {
                 infos.extend(inverted.terms().get(t)?);
             }
             if infos.is_empty() {
@@ -828,7 +857,13 @@ impl tantivy::query::Weight for ShapeWeight {
         let Some(lists) = self.lists.get_or_open(reader.segment_id(), || query.open_lists(reader))? else {
             return Ok(Box::new(tantivy::query::EmptyScorer));
         };
-        let unions: Vec<DocUnion> = lists.into_iter().map(DocUnion::new).collect();
+        let own = query.own_terms();
+        let of_atom = |i: usize| {
+            let first = query.first_with(i);
+            let at = own.iter().position(|&o| o == first).expect("the first atom with these terms has the lists");
+            DocUnion::new(lists[at].clone())
+        };
+        let unions: Vec<DocUnion> = (0..query.terms.len()).map(of_atom).collect();
         let line_last = match &query.line_last {
             Some(name) if query.shape.end_slack.is_some() => reader.fast_fields().u64(name).ok(),
             _ => None,
@@ -964,28 +999,13 @@ impl ShapeScorer {
             }
         };
         read(self, 0);
-        let mut cur: Vec<u32> = match self.shape.start_max {
-            Some(m) => self.positions[0].iter().copied().take_while(|p| *p <= m).collect(),
-            None => self.positions[0].clone(),
-        };
+        let mut cur = first_places(&self.shape, &self.positions[0]);
         for i in 0..self.shape.gaps.len() {
             if cur.is_empty() {
                 return false;
             }
             read(self, i + 1);
-            let (lo, hi) = self.shape.gaps[i];
-            let mut next = Vec::new();
-            let mut j = 0;
-            for &p in &self.positions[i + 1] {
-                let min_q = hi.map_or(0, |h| p.saturating_sub(h));
-                while j < cur.len() && cur[j] < min_q {
-                    j += 1;
-                }
-                if j < cur.len() && cur[j].saturating_add(lo) <= p {
-                    next.push(p);
-                }
-            }
-            cur = next;
+            cur = next_places(&self.shape, i, &cur, &self.positions[i + 1]);
         }
         let Some(&last) = cur.last() else { return false };
         match self.shape.end_slack {

@@ -3969,7 +3969,9 @@ pub extern "C" fn se_set_search_threads(threads: u32) -> i32 {
 /// lines at catalog positions after N.
 /// Both take `"max_expanded_terms":N`: the expansion cap per query word,
 /// one cap across all segments, shortest first, the exact word typed always
-/// kept (default 2000, FtsLib's; 0 = uncapped).
+/// kept (default 2000, FtsLib's; 0 = uncapped). Each word of a `line_regex` takes
+/// it too: there 0 finds every match, and may leave more lines whose texts the
+/// host has to read.
 /// Returns a search object holding every matching line (in the requested order, catalog by default) and
 /// the snippet session.
 ///

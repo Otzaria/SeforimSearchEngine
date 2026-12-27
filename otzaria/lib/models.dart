@@ -979,6 +979,9 @@ class SearchOptions {
   /// wildcard, fuzzy, `%`, regex word) may expand to, one cap across all
   /// segments, shortest first, the exact word typed always kept. Null: 2000
   /// (FtsLib's). 0: uncapped. Hitting it sets [SearchInfo.truncated].
+  /// Each word of a [lineRegex] takes it too: there 0 finds every match, and may
+  /// leave more lines whose texts the host has to read (slower on a pattern of
+  /// common words).
   int? maxExpandedTerms;
 
   /// Otzaria's fuzzy mode with its magic dictionary loaded: relevance scores

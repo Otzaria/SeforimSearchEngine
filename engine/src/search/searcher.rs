@@ -807,7 +807,7 @@ impl SearchResult {
     }
 
     /// A declined search: no hit, [`declined`](Self::declined) set.
-    fn declined_with(session: SnippetSession, notices: Vec<String>) -> SearchResult {
+    pub(crate) fn declined_with(session: SnippetSession, notices: Vec<String>) -> SearchResult {
         let mut r = SearchResult::new(Vec::new(), session).with_notices(notices);
         r.declined = true;
         r.truncated = true;
@@ -823,7 +823,7 @@ impl SearchResult {
         self.declined
     }
 
-    fn with_truncated(mut self, truncated: bool) -> SearchResult {
+    pub(crate) fn with_truncated(mut self, truncated: bool) -> SearchResult {
         self.truncated = truncated;
         self
     }
@@ -1662,8 +1662,12 @@ struct Walk<'a> {
     decline: bool,
     /// `SearchRequest::cap_in_scope`: the scope the caps count terms in, and
     /// its doc ranges per segment (for the FM sidecar's candidates).
-    scope: Option<&'a (tantivy::query::TermScope, Arc<std::collections::HashMap<tantivy::index::SegmentId, Vec<(DocId, DocId)>>>)>,
+    scope: Option<&'a CapScope>,
 }
+
+/// A scope the expansion caps count terms in, and its doc ranges per segment.
+pub(crate) type CapScope =
+    (tantivy::query::TermScope, Arc<std::collections::HashMap<tantivy::index::SegmentId, Vec<(DocId, DocId)>>>);
 
 /// What a search reads (see [`LineIndex::plan`]).
 struct Plan {
@@ -2540,6 +2544,24 @@ impl LineIndex {
         found
     }
 
+    /// Where the expansion caps of `request` count terms (`SearchRequest::cap_in_scope`; None:
+    /// everywhere), also as each segment's docs.
+    pub(crate) fn cap_scope(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<CapScope>> {
+        let Some(scope) = HitScope::of(request).filter(|_| request.cap_in_scope) else {
+            return Ok(None);
+        };
+        let mut ranges = std::collections::HashMap::new();
+        for segment in searcher.segment_readers() {
+            ranges.insert(segment.segment_id(), self.scope_doc_ranges(searcher, segment, &scope)?);
+        }
+        let ranges = Arc::new(ranges);
+        let of = ranges.clone();
+        let term_scope = tantivy::query::TermScope(Arc::new(move |segment: &SegmentReader| {
+            Ok(Some(of.get(&segment.segment_id()).cloned().unwrap_or_default()))
+        }));
+        Ok(Some((term_scope, ranges)))
+    }
+
     /// The exact terms for a group the sidecar can expand (a leading-`*`
     /// wildcard of FtsLib's FM shape, an open-letter word, a substring),
     /// verified and capped
@@ -3006,21 +3028,7 @@ impl LineIndex {
         let fm = FmSlot::new(self, peers, cancel.as_ref());
         let searcher = fm.searcher()?;
         // NE-013: the caps count only terms with a line in the book filter / position ranges
-        let cap_scope = match HitScope::of(request) {
-            Some(scope) if request.cap_in_scope => {
-                let mut ranges = std::collections::HashMap::new();
-                for segment in searcher.segment_readers() {
-                    ranges.insert(segment.segment_id(), self.scope_doc_ranges(&searcher, segment, &scope)?);
-                }
-                let ranges = Arc::new(ranges);
-                let of = ranges.clone();
-                let term_scope = tantivy::query::TermScope(Arc::new(move |segment: &SegmentReader| {
-                    Ok(Some(of.get(&segment.segment_id()).cloned().unwrap_or_default()))
-                }));
-                Some((term_scope, ranges))
-            }
-            _ => None,
-        };
+        let cap_scope = self.cap_scope(&searcher, request)?;
         let walk = Walk {
             fm: &fm,
             cap: request.max_expanded_terms,

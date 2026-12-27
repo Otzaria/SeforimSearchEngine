@@ -52,25 +52,40 @@ fn regex(q: &str) -> SearchOptions {
     SearchOptions { line_regex: Some(q.into()), ..Default::default() }
 }
 
-/// Every line `pattern` matches is a candidate; returns (matches, candidates),
+/// The candidate lines of `pattern` under an expansion cap, and whether it cut a word.
+fn candidates(index: &LineIndex, pattern: &str, cap: usize) -> (std::collections::BTreeSet<u64>, bool) {
+    let options = SearchOptions { max_expanded_terms: cap, ..regex(pattern) };
+    let mut result =
+        index.search_options_streaming(&options, None).unwrap_or_else(|e| panic!("{pattern}: the search failed: {e}"));
+    result.pull(usize::MAX, None).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+    (result.hits.iter().map(|h| h.line_id).collect(), result.truncated())
+}
+
+/// Every line `pattern` matches is a candidate, with no expansion cap and under each cap that cut
+/// no word; returns (matches, candidates) under the default one,
 /// None when the pattern is not a line pattern. A search error fails.
 fn check(index: &LineIndex, lines: &[String], pattern: &str, view: &mut LineView) -> Option<(usize, usize)> {
     let plan = parse_line(pattern).ok()?;
     view.set_parts(index.fields().text_parts);
-    let mut result = index
-        .search_options_streaming(&regex(pattern), None)
-        .unwrap_or_else(|e| panic!("{pattern}: the search failed: {e}"));
-    result.pull(usize::MAX, None).unwrap_or_else(|e| panic!("{pattern}: {e}"));
-    let found: std::collections::BTreeSet<u64> = result.hits.iter().map(|h| h.line_id).collect();
-    let mut matches = 0;
+    let mut matching = std::collections::BTreeSet::new();
     for (i, text) in lines.iter().enumerate() {
         view.fill(text, false);
         if plan.is_match(&view.text) {
-            matches += 1;
-            assert!(found.contains(&(100 + i as u64)), "{pattern}: line {text:?} matches but is no candidate");
+            matching.insert(100 + i as u64);
         }
     }
-    Some((matches, found.len()))
+    let mut count = 0;
+    for cap in [0, 3, DEFAULT_MAX_EXPANDED_TERMS] {
+        let (found, truncated) = candidates(index, pattern, cap);
+        assert!(cap != 0 || !truncated, "{pattern}: cut without a cap");
+        if !truncated {
+            for id in matching.difference(&found) {
+                panic!("{pattern}, cap {cap}: line {:?} matches but is no candidate", lines[*id as usize - 100]);
+            }
+        }
+        count = found.len();
+    }
+    Some((matching.len(), count))
 }
 
 /// A small deterministic generator (xorshift64*).
@@ -350,8 +365,8 @@ fn line_regex_on_lines_of_parts_cases() {
     }
 }
 
-/// The dropped-word paths: with caps this low most words name "too much",
-/// so chains lose atoms and their gaps add up. Process-wide caps: alone in
+/// The dropped-word paths of a search with no expansion cap: with bounds this low most words name
+/// "too much", so chains lose atoms and their gaps add up. Process-wide bounds: alone in
 /// a process of its own.
 #[test]
 fn line_regex_candidates_hold_every_match_with_words_dropped() {
@@ -366,7 +381,7 @@ fn line_regex_candidates_hold_every_match_with_words_dropped() {
         return;
     }
     let (patterns, lines) = sizes();
-    seforim_engine::search::_regex::line::set_clause_caps_for_tests(3, 40);
+    seforim_engine::search::_regex::line::set_word_bounds_for_tests(3, 40);
     fuzz(0x5555_AAAA_3333_CCCC, IndexOptions { positions: true, keep_marks: false }, 1, true, patterns, lines);
     fuzz(0x7777_1111_9999_EEEE, IndexOptions { positions: true, keep_marks: false }, 2, false, patterns, lines);
     fuzz_on(0x3333_BBBB_7777_DDDD, IndexOptions { positions: true, keep_marks: false }, true, 1, true, patterns, lines);
@@ -464,13 +479,11 @@ fn the_line_view_is_the_same_with_and_without_a_map() {
     }
 }
 
-/// Issue #55 item 6: when the caps drop every condition of a line pattern
-/// (here both atoms name more terms than the cap), the candidates are still
-/// narrowed by a dropped atom read after all (its postings are fewer than the
-/// lines), never every line; the matches are the same as with the default
-/// caps. Process-wide caps: alone in a process of its own.
+/// Issue #55 item 6: with no expansion cap a word of many terms is still read when it has fewer
+/// postings than there are lines, so the candidates are never every line where such a
+/// word narrows. Process-wide bounds: alone in a process of its own.
 #[test]
-fn line_regex_caps_never_leave_every_line_when_an_atom_narrows() {
+fn line_regex_without_a_cap_reads_a_rare_word_of_many_terms() {
     const CHILD: &str = "SEFORIM_TEST_ALONE";
     let letters: Vec<char> = "אבגדהוזחטיכלמנסעפצקרשת".chars().collect();
     // 100 lines of two 3-letter words; 10 lines of a distinct 8-letter word and a 3-letter one
@@ -484,20 +497,114 @@ fn line_regex_caps_never_leave_every_line_when_an_atom_narrows() {
     let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &lines, 1);
     let mut view = LineView::default();
     if std::env::var_os(CHILD).is_none() {
-        // default caps: the atoms narrow
         let (matches, candidates) = check(&index, &lines, pattern, &mut view).expect("a line pattern");
         assert_eq!((matches, candidates), (10, 10));
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["search::_regex::line_fuzz::line_regex_caps_never_leave_every_line_when_an_atom_narrows", "--exact", "--test-threads=1"])
+            .args(["search::_regex::line_fuzz::line_regex_without_a_cap_reads_a_rare_word_of_many_terms", "--exact", "--test-threads=1"])
             .env(CHILD, "1")
             .status()
             .unwrap();
         assert!(status.success(), "the check in its own process failed");
         return;
     }
-    seforim_engine::search::_regex::line::set_clause_caps_for_tests(3, 40);
-    let (matches, candidates) = check(&index, &lines, pattern, &mut view).expect("a line pattern");
-    assert_eq!(matches, 10);
-    assert!(candidates < lines.len(), "every line a candidate: {candidates}");
-    assert_eq!(candidates, 10);
+    seforim_engine::search::_regex::line::set_word_bounds_for_tests(3, 40);
+    let (found, truncated) = candidates(&index, pattern, 0);
+    assert_eq!((found.len(), truncated), (10, false));
+}
+
+/// A distinct word of nine letters for each `i`.
+fn nine_letters(i: usize) -> String {
+    let letters: Vec<char> = "אבגדהוזחטיכלמנסעפצקרשת".chars().collect();
+    (0..9).map(|k| letters[(i / 22usize.pow(k)) % 22]).collect()
+}
+
+/// Issue #72 item 3: a pattern of letter classes alone is held to all its words, the distances
+/// between them and `$`: a line with the words too far apart, or not at its end, is no candidate.
+#[test]
+fn line_regex_of_letter_classes_keeps_its_positions() {
+    let lines: Vec<String> = (0..240)
+        .map(|i| {
+            let (first, last) = (nine_letters(2 * i), nine_letters(2 * i + 1));
+            match i % 3 {
+                0 => format!("שמע אב {first} גד {last}"),
+                1 => format!("שמע אב {first} גד {last} שמע ישראל אמר רבי יוחנן שמע ישראל"),
+                _ => format!("שמע אב {first} שמע ישראל אמר רבי יוחנן גד {last}"),
+            }
+        })
+        .collect();
+    let pattern = "/[א-ת]{2} +[א-ת]{9}\\s+[א-ת]{2}\\s+[א-ת]{9}$/";
+    for (keep_marks, segments) in [(false, 1), (false, 3), (true, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = build(dir.path(), IndexOptions { positions: true, keep_marks }, &lines, segments);
+        for cap in [DEFAULT_MAX_EXPANDED_TERMS, 0] {
+            let (found, truncated) = candidates(&index, pattern, cap);
+            let expected: std::collections::BTreeSet<u64> = (0..240).step_by(3).map(|i| 100 + i).collect();
+            assert_eq!((found, truncated), (expected, false), "keep_marks {keep_marks}, segments {segments}, cap {cap}");
+        }
+    }
+}
+
+/// A word of a line regex expands to the request's cap of terms, as a wildcard: the shortest first,
+/// then those with the most lines, one cap over all segments, and the result says that it was cut.
+#[test]
+fn line_regex_words_take_the_expansion_cap() {
+    // the lines (from 100 on) end with: three words of two letters, one of three letters in three
+    // lines, two rarer ones, one of four letters in six lines
+    let last = ["אב", "עפצק", "מנס", "זחט", "עפצק", "גד", "יכל", "עפצק", "זחט", "עפצק", "יכל", "הו", "עפצק", "זחט", "עפצק"];
+    let lines: Vec<String> = last.iter().map(|word| format!("אמר {word}")).collect();
+    let pattern = "/אמר [א-ת]{2,4}$/";
+    for segments in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &lines, segments);
+        // the five best: אב גד הו, then אמר (every line has it) and זחט
+        let (found, truncated) = candidates(&index, pattern, 5);
+        assert_eq!((found, truncated), ([100, 103, 105, 108, 111, 113].into(), true), "segments {segments}");
+        let declining = SearchOptions { max_expanded_terms: 5, decline_over_cap: true, ..regex(pattern) };
+        let declined = index.search_options(&declining, None).unwrap();
+        assert!(declined.declined() && declined.hits.is_empty(), "segments {segments}");
+        for cap in [0, DEFAULT_MAX_EXPANDED_TERMS] {
+            let (found, truncated) = candidates(&index, pattern, cap);
+            assert_eq!((found.len(), truncated), (lines.len(), false), "segments {segments}, cap {cap}");
+        }
+    }
+}
+
+/// The cap keeps the same terms of a fixed part of a word through the FM sidecar as in the walk:
+/// the part itself as a word, then the shortest, then the ones with the most lines.
+#[test]
+fn line_regex_caps_a_part_of_a_word_alike_with_the_sidecar() {
+    let lines: Vec<String> =
+        ["חמר לו", "אמר לו", "אבגמר לו", "אמר לו", "מר לו", "גמר לו"].iter().map(|s| s.to_string()).collect();
+    for segments in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &lines, segments);
+        let expected = ([101, 103, 104].into(), true);
+        assert_eq!(candidates(&index, "/מר לו/", 2), expected, "the walk, segments {segments}");
+        assert!(index.build_fm_sidecar().unwrap());
+        assert_eq!(candidates(&index, "/מר לו/", 2), expected, "the sidecar, segments {segments}");
+    }
+}
+
+/// On lines built of parts a gap (and the text after `^`) that can hold a part break keeps its bound
+/// inside one part: words far apart there are no candidate, words across a break are.
+#[test]
+fn line_regex_gaps_that_can_cross_parts_stay_bounded() {
+    let far = ["שמע"; 15].join(" ");
+    let lines = vec![
+        join_parts(&format!("אמר {far} רבי"), &["ספר"]),
+        join_parts("ספר אמר", &["רבי"]),
+        join_parts("אמר", &["", "רבי"]),
+        join_parts("ספר", &[&format!("אמר {far} רבי")]),
+        join_parts("אמר רבי", &["ספר"]),
+        join_parts(&format!("{far} אמר"), &["ספר"]),
+        join_parts("אב", &["אמר"]),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_parts(dir.path(), false, &lines, 1);
+    let mut view = LineView::default();
+    for (pattern, expected) in [("/אמר.{0,6}רבי/", vec![101, 102, 104]), ("/^.{0,6}אמר/", vec![100, 101, 102, 103, 104, 106])] {
+        check(&index, &lines, pattern, &mut view).unwrap_or_else(|| panic!("{pattern}: not a line pattern"));
+        let (found, _) = candidates(&index, pattern, DEFAULT_MAX_EXPANDED_TERMS);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), expected, "{pattern}");
+    }
 }

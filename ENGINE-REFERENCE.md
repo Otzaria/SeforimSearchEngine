@@ -130,9 +130,11 @@ snippets and checks (marks are UTF-16 offsets into it). The cross-line edges
 (`first_word`, `last_word`, the edge-marker flags) are the first part's; the
 long-word flag is any part's. A line regex runs on the joined text (the break a
 separator char in its line view, no tag across it): its word-position shape holds
-with the bounds a break can widen dropped (`Shape::across_parts`: a gap, or the text
-before `^`'s first word, that can hold U+001F, such as `.` or `[^ ]`, has no upper
-bound; chains inside one part keep theirs) and a one-sided `$` (`line_last` is the
+across a break too: a gap, or the text before `^`'s first word, that can hold U+001F, such
+as `.` or `[^ ]` (`Shape::gap_breaks`, `start_break`), allows the next word within its bounds, or
+at least 1024 positions past its lower one, and nothing between (`_line_shape.rs`
+`next_places`, `first_places`; so words far apart in one part are no candidate; test
+`line_regex_gaps_that_can_cross_parts_stay_bounded`), and a one-sided `$` (`line_last` is the
 first part's last word, so a match ending in a later part always passes: a superset);
 test `search::_regex::line_fuzz` (lines of parts). Nothing
 changes on an index whose schema does not opt in: there U+001F stays a plain
@@ -1101,8 +1103,8 @@ way: every query, collector and statistic sees one index with more segments.
     Candidates: each clause's fragments give the index terms that can hold them (a fragment
     not anchored at a word start through the FM sidecar's substring rows when every part has
     one, else a dictionary walk over the fragment's automaton; marks read as zero width on a
-    keep-marks index); a clause with too many terms (`CLAUSE_MAX_TERMS`) or postings
-    (`CLAUSE_POSTINGS_CAP`) is not selective and dropped; the kept clauses are AND-ed rarest
+    keep-marks index), at most the search's expansion cap of them ("Walk cap" below: a cut
+    sets `truncated`); the clauses are AND-ed rarest
     first, plus the lines flagged as holding a word too long to index (`LINE_FLAG_LONG_WORD`).
     On an index with positions the candidates are also narrowed by WHERE the words sit
     (`engine/src/search/_line_shape.rs`, Russ Cox's regex-to-index-query method taken to
@@ -1114,8 +1116,9 @@ way: every query, collector and statistic sees one index with more segments.
     there, unbounded after `.*` / `\S+`); `^` puts the first atom within 2 positions (an edge
     enumerator) plus the words that can start before it of the line's start, `$` the last
     within as many of the line's last content word (`line_last`, already in the index);
-    alternation is an OR, a repetition's further copies and optional parts widen gaps, an
-    atom naming too much is dropped and the gaps around it add up. `ShapeQuery` checks a
+    alternation is an OR, a repetition's further copies and optional parts widen gaps. Every
+    atom, gap, `^` and `$` of a chain is asked for, however common its words (only a search with
+    no expansion cap may leave an atom out, the gaps around it added up). `ShapeQuery` checks a
     chain on the atoms' positional postings (an atom's terms as one `DocUnion`; `$` read first on the last
     atom, then each atom's positions only when the chain gets to it); a stretch that can hold no
     separator or quote (`[א-ת]+`) counts as one word at most; a lone atom with no edge bound
@@ -1128,8 +1131,8 @@ way: every query, collector and statistic sees one index with more segments.
     pattern with no fixed word no longer names every line. No index change; the host's texts only confirm
     the candidates. A property test (random patterns over a random library,
     `line_regex_candidates_hold_every_match`) checks the candidates hold every match a brute
-    force run finds.
-    No selective clause: every line is a candidate (Otzaria's full scan). The candidates
+    force run finds, with no cap and under a cap that cut nothing.
+    A pattern with no word: every line is a candidate (Otzaria's full scan). The candidates
     stream in catalog or generation order (resume, book filter and scope as any search;
     relevance order is not defined for a regex: catalog order with notice
     `line_regex_catalog_order`). The hits are CANDIDATES: `count_needs_text` is true and the
@@ -3998,11 +4001,21 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   (no in-memory length list, no index change) because we know of no real-life use for searching by
   word length. If it is ever needed it must be fixed with a by-length term list, which is an index
   format change.
-- **The clause caps never leave every line a candidate.** On the line, a fixed word or position
-  atom naming more than 50,000 terms / 3,000,000 postings is skipped only while another condition
-  narrows; when none is left, the dropped condition with the fewest postings (else one atom per
-  chain) is read after all, walked up to the library's line count in postings (issue #55 item 6,
-  `LineIndex::capped_fallback`).
+- **On the line every word takes the wildcard walk's cap** (`_regex.rs` `WordReader::best`): the
+  best `max_expanded_terms` terms (default 2000), one cap for the whole index, the same order
+  (shortest first, then the most lines; a word spelled out always kept), through the FM sidecar or
+  the walk, and `truncated` when it cut one (with `decline_over_cap` the search declines; with
+  `cap_in_scope` the cap counts the terms of the searched books). No word, distance, `^` or `$` is
+  dropped. Tests `line_regex_words_take_the_expansion_cap`,
+  `line_regex_of_letter_classes_keeps_its_positions` (issue #72 item 3).
+- **To find every match of a line regex** a host sends `max_expanded_terms: 0` (C#
+  `MaxExpandedTerms`, Dart `maxExpandedTerms`): no word is cut, nothing is `truncated`. Cost:
+  a word with more than 50,000 terms and more postings than the library has lines, or with over
+  1024 postings for each line the pattern's rarest word names (a word of up to 8 terms is always
+  read), is left out and the gaps around it add up (`Bounds`). More lines are then candidates, each
+  read and checked by the host; where no word is left that is every line. A word list has no fixed
+  limit of size, only the postings one, so the search can also hold far more terms in memory.
+  Test `line_regex_candidates_hold_every_match_with_words_dropped`.
 
 #### Wildcard limits (FtsLib)
 
@@ -4011,7 +4024,8 @@ cap is the only limit; only a pattern with no required letter is rejected.
 
 #### Walk cap
 
-- FST and FM walks stop at 2000 words; the app can change it (0 = no cap).
+- FST and FM walks stop at 2000 words, those of each word of a line regex too; the app can change
+  it (0 = no cap).
 - Capped inside the walk, by relevance: the words closest to the typed word are kept, per
   walk kind (appendix G, done).
 - The typed word itself is always kept.

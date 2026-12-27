@@ -163,6 +163,8 @@ pub struct SearchOptions {
     /// wildcard, fuzzy, `%`, regex word) may expand to, one cap across all
     /// segments, shortest first (the exact word typed always kept). Default
     /// 2000 (FtsLib's); 0 = uncapped. Hitting it sets the truncated flag.
+    /// Each word of a line regex (`line_regex`) takes it too: there 0 finds every
+    /// match, and may leave more lines whose texts the host has to read.
     pub max_expanded_terms: usize,
     /// Otzaria's fuzzy mode with its magic dictionary loaded (see
     /// `SearchRequest::lexical_fuzzy`): the relevance score of its lexical
@@ -634,6 +636,8 @@ impl SearchOptions {
                 after_position: self.after_position,
                 resume_stamp: self.resume_stamp.clone(),
                 max_expanded_terms: self.max_expanded_terms,
+                decline_over_cap: self.decline_over_cap,
+                cap_in_scope: self.cap_in_scope,
                 ..Default::default()
             });
         }
@@ -2177,6 +2181,8 @@ pub struct SearchRequest {
     /// wildcard, fuzzy, `%`, regex word) may expand to, one cap across all
     /// segments, shortest first (the exact word typed always kept). Default
     /// 2000 (FtsLib's); 0 = uncapped. Hitting it sets the truncated flag.
+    /// Each word of a line regex (`line_regex`) takes it too: there 0 finds every
+    /// match, and may leave more lines whose texts the host has to read.
     pub max_expanded_terms: usize,
     /// Otzaria's fuzzy mode with its magic dictionary loaded
     /// (`build_lexical_fuzzy_query`): relevance scores the fuzzy slots as
