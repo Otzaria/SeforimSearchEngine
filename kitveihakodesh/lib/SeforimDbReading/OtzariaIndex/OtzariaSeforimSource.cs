@@ -40,7 +40,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
     /// <summary>
     /// seforim.db read for an index build in Otzaria's format: the C# twin of the build reads of the Dart
     /// package's <c>SeforimSqlDb</c> (<c>otzaria/lib/seforim_sql_db.dart</c>: <c>ownBookOrder</c>,
-    /// <c>bookLines</c>, <c>lineNoteRows</c>, <c>bookLineCount</c>, <c>ownBookLineCounts</c>, <c>bookContentHashes</c>,
+    /// <c>bookLines</c>, <c>lineNoteRows</c>, <c>ownBookLineCounts</c>, <c>bookContentHashes</c>,
     /// <c>fingerprint</c>, <c>checkNoteIds</c>), query for query, so the documents and the payload equal
     /// Otzaria's own build. One read-only connection; every book read is chunked (no cursor stays open
     /// between chunks).
@@ -98,8 +98,12 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             return false;
         }
 
+        /// <summary>For the selftest: told each statement <see cref="Select"/> runs, with its arguments.</summary>
+        internal static Action<string, object[]>? Selected;
+
         private List<object?[]> Select(string sql, params object[] args)
         {
+            Selected?.Invoke(sql, args);
             using var c = _db.CreateCommand();
             c.CommandText = sql;
             for (int i = 0; i < args.Length; i++) c.Parameters.AddWithValue("$" + (i + 1), args[i]);
@@ -217,10 +221,6 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             if (!HasNotes) return;
             SeforimDbNoteIds.EnsureRepresentable(_db);
         }
-
-        /// <summary>How many lines <paramref name="bookId"/> feeds.</summary>
-        public long BookLineCount(long bookId) =>
-            Long(Select("SELECT COUNT(*) FROM line WHERE bookId = $1", bookId)[0][0]) ?? 0;
 
         /// <summary>Line counts per book id as the build feeds them (Dart <c>ownBookLineCounts</c>).</summary>
         public Dictionary<long, long> BookLineCounts()

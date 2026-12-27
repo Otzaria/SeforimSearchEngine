@@ -86,6 +86,12 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         public IEnumerable<(long Id, string Text, long BookId)> ReadDocumentsWithBookInResultOrder(long skip,
                                                                                                CancellationToken ct = default) =>
             Guard(C.ReadDocumentsWithBookInResultOrder(skip, ct));
+
+        /// <summary>The same, by the books already read (<see cref="BookPositionRanges(out List{long})"/>): the
+        /// library is not counted again.</summary>
+        internal IEnumerable<(long Id, string Text, long BookId)> ReadDocumentsWithBookInResultOrder(
+            long skip, List<long> bookOrder, Dictionary<long, (long First, long Count)> ranges, CancellationToken ct) =>
+            Guard(C.ReadDocumentsWithBookInResultOrder(skip, ct, (bookOrder, ranges)));
         public IEnumerable<(long Id, string Text)> ReadDocumentsAfter(long afterId, int limit = 0, CancellationToken ct = default) =>
             Guard(C.ReadDocumentsAfter(afterId, limit, ct));
         public IEnumerable<(long Id, string Text, string Title)> FetchDocuments(IEnumerable<long> ids) =>
@@ -212,8 +218,12 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             catch (SqliteException) { return true; }
         }
 
+        /// <summary>For the selftest: how many times the whole library's lines and notes were counted.</summary>
+        internal static int LibraryCounts;
+
         public long CountDocuments()
         {
+            Interlocked.Increment(ref LibraryCounts);
             using var command = _connection.CreateCommand();
             command.CommandText = SeforimDbSqlStrings.FtsCountLines;
             long lines = (long)command.ExecuteScalar()!;
@@ -274,14 +284,17 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         /// <summary><see cref="ReadDocumentsInResultOrder"/> plus each line's book id, which the
         /// engine index keeps for filtered search by book (the only placement it stores; the
         /// loop already reads book by book, so this costs no extra query). Not in Core: FtsLib
-        /// stored no book id.</summary>
+        /// stored no book id. <paramref name="books"/>: the order and ranges when the caller has read them.</summary>
         public IEnumerable<(long Id, string Text, long BookId)> ReadDocumentsWithBookInResultOrder(long skip,
-                                                                                               CancellationToken ct = default)
+            CancellationToken ct = default, (List<long> Order, Dictionary<long, (long First, long Count)> Ranges)? books = null)
         {
             // The guard, once per build: an id the notes encoding cannot hold fails the build
             // here, naming it, instead of colliding silently.
             if (_hasNotes) SeforimDbNoteIds.EnsureRepresentable(_connection);
-            var (bookOrder, lineCounts) = BooksInResultOrder();
+            List<long> bookOrder;
+            Dictionary<long, (long First, long Count)> ranges;
+            if (books != null) (bookOrder, ranges) = books.Value;
+            else ranges = BookPositionRanges(out bookOrder);
 
             // The full scan reads every line once, in order: a page cache and a mapped
             // window only add resident memory (each page is read once). A 2 MB cache and no
@@ -300,7 +313,7 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
                 var pNotesSkip = notes.Parameters.Add("@skip", SqliteType.Integer);
                 foreach (long bookId in bookOrder)
                 {
-                    long lines = lineCounts[bookId];
+                    long lines = ranges[bookId].Count;
                     if (skip >= lines) { skip -= lines; continue; }
                     if (SeforimDbNoteIds.TryDecodeBook(bookId, out long sourceBookId))
                     {
@@ -450,6 +463,7 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         /// </summary>
         private (List<long> BookOrder, Dictionary<long, long> LineCounts) BooksInResultOrder()
         {
+            Interlocked.Increment(ref LibraryCounts);
             var treeOrder = SeforimDbBookTreeOrder.Load(_connection);
 
             var lineCounts = new Dictionary<long, long>();

@@ -73,21 +73,19 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                 return NotApplicable(change);
 
             using var corpus = _openCorpus();
-            var ranges = corpus.BookPositionRanges(out var order);
-            var current = CurrentBookStamps(corpus, ranges);
-            if (current == null) return NotApplicable("the database has no book.contentHash");
+            var hashes = corpus.BookContentHashes();
+            if (hashes == null) return NotApplicable("the database has no book.contentHash");
 
-            string orderStamp = OrderStamp(order);
             // a build records its books when the database has book.contentHash (BuildLinesCore);
             // without the record nothing tells which books changed
             if (state.Books == null) return NotApplicable("the index has no per-book record");
             var recorded = ParseBooks(state.Books, out string? recordedOrder);
             report.Applicable = true;
             var todo = new HashSet<long>(ParsePending(state.Pending));
-            foreach (var kv in current)
-                if (!recorded.TryGetValue(kv.Key, out var was) || was.Hash != kv.Value.Hash) todo.Add(kv.Key);
+            foreach (var kv in hashes)
+                if (!recorded.TryGetValue(kv.Key, out var was) || was.Hash != kv.Value) todo.Add(kv.Key);
             foreach (long b in recorded.Keys)
-                if (!current.ContainsKey(b)) todo.Add(b);
+                if (!hashes.ContainsKey(b)) todo.Add(b);
             if (todo.Count == 0)
             {
                 // the DB file changed but no book did (e.g. catalog edits): only the stamp moves.
@@ -99,6 +97,10 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                 return report;
             }
 
+            // only now, with books to write, the library's lines and notes are counted
+            var ranges = corpus.BookPositionRanges(out var order);
+            var current = CurrentBookStamps(hashes, ranges);
+            string orderStamp = OrderStamp(order);
             foreach (long b in todo)
             {
                 bool inDb = current.TryGetValue(b, out var now), wasIndexed = recorded.TryGetValue(b, out var was);
@@ -181,12 +183,10 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         }
 
         /// <summary>Each book's stamp in the database now (its <c>book.contentHash</c>, line and
-        /// note counts); null when the database has no <c>book.contentHash</c>.</summary>
-        private static Dictionary<long, BookStamp>? CurrentBookStamps(
-            SeforimDbFtsCorpus corpus, Dictionary<long, (long First, long Count)> ranges)
+        /// note counts).</summary>
+        private static Dictionary<long, BookStamp> CurrentBookStamps(
+            Dictionary<long, long> hashes, Dictionary<long, (long First, long Count)> ranges)
         {
-            var hashes = corpus.BookContentHashes();
-            if (hashes == null) return null;
             var current = new Dictionary<long, BookStamp>(hashes.Count);
             foreach (var kv in hashes)
             {
@@ -195,17 +195,6 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                 current[kv.Key] = new BookStamp(kv.Value, lines, notes);
             }
             return current;
-        }
-
-        /// <summary>The per-book record of the database now, as a full build stores it in its last
-        /// commit (issue #55 item 192: a later database change then updates only the changed books);
-        /// null when the database has no <c>book.contentHash</c>. Read when the build reads its
-        /// fingerprint, so it describes the database the build indexes.</summary>
-        private string? CurrentBooksRecord()
-        {
-            using var corpus = _openCorpus();
-            var current = CurrentBookStamps(corpus, corpus.BookPositionRanges(out var order));
-            return current == null ? null : FormatBooks(current, OrderStamp(order));
         }
 
         /// <summary>True when the index is complete and a per-book update can bring it to the

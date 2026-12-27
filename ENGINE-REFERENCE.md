@@ -2860,6 +2860,17 @@ stay available):
   note alone. Hits expose `IsNote`, `SourceLineId`, `NoteIndex`,
   `SourceBookId` (Dart `noteSource`), so the app opens the source book at that
   line. A DB without `line_note` is unchanged.
+- **`line_note` is read only where it is needed**: which books have notes takes the whole
+  table (notes first, each note's `line` row: `CROSS JOIN`), so it is read once per opening of
+  the database, dropped when the database changes, and only for a full build and for an order
+  that holds notes books. An index of lines of parts feeds no notes books: its titles, order
+  and counts never ask (Dart `OwnBooksSource`, `fedBookOrder`, `fedLineCounts`; C#
+  `OtzariaSeforimSource`), and its full build looks up only the lines of books with notes
+  (`bookHasNotes` / `BookHasNotes`). A per-book update and a search look up the lines they
+  read. The library's lines are counted once per build and, in a per-book update, only when
+  there are books to write (Dart `_buildLocked`, `_updateBooks`; C# `BuildLinesCore`,
+  `UpdateChangedBooks`, `OtzariaIndexBuilder.BuildLocked`). Tests: `note_reads_test.dart`,
+  selftest `NoteReadsTest`.
 - **Rows are tri-state** (issue #13): a line's text is found, missing or
   unreadable. On the search path an undecodable row reads as empty and is
   recorded (line id, first error naming it, issue #8), and the search result
@@ -3319,7 +3330,8 @@ the old package. Results are byte-identical to the old engine's (golden tests be
   `lineIndex, id` order, TEXT bytes as stored, frames decoded, NULL empty) and Dart
   assembles and hashes the text (`libraryBookTextFingerprint`: `line_note` bodies put back,
   `data:` URIs of 64+ chars dropped, a leading BOM skipped only with a data URI), so
-  existing index stamps stay valid.
+  existing index stamps stay valid. A row's bytes are hashed as stored; it is decoded only
+  for its notes, a `data:` URI or bytes that are not UTF-8.
 
 Layers (ABI 68): Dart `otzaria/lib/otzaria_text.dart` (package
 `otzaria_search`) with the old package's names (`sanitizeQuery`, `splitQueryWords`,

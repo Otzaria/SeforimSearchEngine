@@ -1177,7 +1177,8 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
 
   @override
   Map<int, int> ownBookLineCounts() => {
-        for (final r in _select('SELECT bookId, COUNT(*) AS n FROM line GROUP BY bookId')) r[0] as int: r[1] as int
+        for (final r in _select('SELECT bookId, COUNT(*) AS n FROM line GROUP BY bookId'))
+          if (r[0] case final int book) book: r[1] as int
       };
 
   int countLines() => _select('SELECT COUNT(*) FROM line').first[0] as int;

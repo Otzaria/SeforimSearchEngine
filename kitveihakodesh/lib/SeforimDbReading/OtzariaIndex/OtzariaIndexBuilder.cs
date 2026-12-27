@@ -253,9 +253,11 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
         /// writes; also the parity dump's source). <paramref name="maxBooks"/> &gt; 0: the first books only.
         /// <paramref name="skipped"/>: as <see cref="BookLineDocuments"/>.</summary>
         public static IEnumerable<LineDocument> BuildFeed(OtzariaSeforimSource db, int maxBooks = 0,
-            ICollection<OtzariaSkippedLine>? skipped = null)
+            ICollection<OtzariaSkippedLine>? skipped = null) => BuildFeed(db, db.CatalogBookOrder(), maxBooks, skipped);
+
+        private static IEnumerable<LineDocument> BuildFeed(OtzariaSeforimSource db, List<long> order, int maxBooks,
+            ICollection<OtzariaSkippedLine>? skipped)
         {
-            var order = db.CatalogBookOrder();
             int books = 0;
             long position = 0;
             var keys = new ScopeKeys();
@@ -369,29 +371,23 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
         {
             using var db = new OtzariaSeforimSource(databasePath);
             db.CheckNoteIds();
-            long total = 0;
-            if (progress != null)
-            {
-                int n = 0;
-                foreach (long b in db.CatalogBookOrder())
-                {
-                    if (maxBooks > 0 && n++ >= maxBooks) break;
-                    total += db.BookLineCount(b);
-                }
-            }
             var skipped = new List<OtzariaSkippedLine>();
             // the database and the per-book record as of the build's start (Dart index_builder), stored with the last
             // commit: a change made while it runs is not stamped as built (the next update sees it)
             string fingerprint = db.Fingerprint();
             var hashes = db.BookContentHashes();
+            // one order and one count of the library's lines, for the feed, the record and the progress total
+            var order = db.CatalogBookOrder();
             if (hashes != null && maxBooks > 0)
             {
                 // a partial build records only the books it fed (the next update adds the rest)
-                var fed = new HashSet<long>(db.CatalogBookOrder().Take(maxBooks));
+                var fed = new HashSet<long>(order.Take(maxBooks));
                 hashes = hashes.Where(e => fed.Contains(e.Key)).ToDictionary(e => e.Key, e => e.Value);
             }
-            var counts = db.BookLineCounts();
-            var order = db.CatalogBookOrder();
+            var counts = hashes != null || progress != null ? db.BookLineCounts() : new Dictionary<long, long>();
+            long total = 0;
+            foreach (long b in maxBooks > 0 ? order.Take(maxBooks) : order)
+                if (counts.TryGetValue(b, out long lines)) total += lines;
             // The engine's create empties the folder, or replaces the index in place at the first commit while
             // another program has it open: never a folder delete.
             var index = SeforimIndex.Create(directory, OtzariaIndexFormat.Options());
@@ -405,7 +401,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
                     progress?.Report(new OtzariaBuildProgress("indexing", 0, total));
                     long sinceCommit = 0;
                     int inBatch = 0, reported = 0;
-                    foreach (var doc in BuildFeed(db, maxBooks, skipped))
+                    foreach (var doc in BuildFeed(db, order, maxBooks, skipped))
                     {
                         w.Add(doc);
                         position++;

@@ -363,7 +363,8 @@ void _buildLocked(
   final fingerprint = db.fingerprint();
   final hashes = maxBooks > 0 ? null : db.bookContentHashes();
   // each book's lines: as fed, once it is (the numbering the index has)
-  final counts = hashes == null ? null : Map.of(fedLineCounts(db, options.textParts));
+  // (counted at once for the whole library, for the record and the total)
+  final counts = maxBooks > 0 || (hashes == null && !countTotal) ? null : Map.of(fedLineCounts(db, options.textParts));
   final ordered = fedBookOrder(db, bookOrder, options.textParts);
   final books = maxBooks > 0 ? ordered.take(maxBooks).toList() : ordered;
   final stamp = bookOrderStamp(ordered);
@@ -371,7 +372,7 @@ void _buildLocked(
   var total = 0;
   if (countTotal) {
     for (final b in books) {
-      total += db.bookLineCount(b);
+      total += counts == null ? db.bookLineCount(b) : counts[b] ?? 0;
     }
   }
   var firstBook = 0, position = 0;

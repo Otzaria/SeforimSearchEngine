@@ -135,7 +135,12 @@ a search whose hits the texts decide (`lineRegex`) once it goes on past its firs
 hits' texts on background isolates, each through a source of its own (at most four), closed when the
 grouping or the search ends and before `close()` completes. For that check a source may also implement
 `LineBytesSource` (`lineBytes`: UTF-8 as stored, no string per line; `SeforimSqlDb` and
-`CompositeSeforimDataSource` do); any other is read with `lineTexts`.
+`CompositeSeforimDataSource` do); any other is read with `lineTexts`. A source with footnotes may
+implement `OwnBooksSource` (`ownBookTitles`, `ownBookOrder`, `ownBookLineCounts`: the books without the
+virtual notes books; `bookHasNotes`), as these two do: then an index of lines of parts never asks which books
+have footnotes to open or to update, and its build looks for notes only in the books that have some. Of
+any other source the full answers are read. `SeforimLibrary.bookTitles()` holds the notes books only when
+the index does (not with `textParts`).
 
 ```dart
 if (SeforimLibrary.needsBuild(indexDir)) {

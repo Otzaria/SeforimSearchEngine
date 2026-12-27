@@ -54,6 +54,7 @@ namespace SeforimSearch.Demo
                 ("per-book update (issue #29): changed / grown / removed books, crash mid-update, background merge", BookUpdates),
                 ("Otzaria-format index: the build records its books, only changed books are updated, no record = rebuild", OtzariaBookRecord),
                 ("Otzaria-format index: a row that cannot be read is indexed empty and reported, the build goes on", OtzariaUnreadableRows),
+                ("footnotes read only where there are any: one count of the library per build, which books have notes read once, places of many notes", NoteReadsTest),
                 ("substring find (issue G-K1): FtsLib FindSubstringCandidates order, ranges, decline", SubstringFind),
                 ("Otzaria-format index: a build cancelled in its merge or sidecar keeps the finished index (issue #55 item 199)", OtzariaBuildCancelledLate),
                 ("build cancelled in its final merge and in its sidecar build (issue #55 item 199): the index opens, the next build finishes", BuildCancelledLate),
