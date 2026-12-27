@@ -561,7 +561,10 @@ namespace KitveiHakodesh.Search
         /// <summary>The expansion cap: how many index terms one query word (walk, wildcard,
         /// fuzzy, %, regex word) may expand to, one cap across all segments, shortest first, the
         /// exact word typed always kept. Null: 2000 (FtsLib's). 0: uncapped. Hitting it sets
-        /// <see cref="SearchInfo.Truncated"/>.</summary>
+        /// <see cref="SearchInfo.Truncated"/>. Each word of a <see cref="LineRegex"/> takes it too:
+        /// there 0 finds every match, and may leave more lines whose texts the host has to read
+        /// (slower on a pattern of common words). A line regex in one book is never capped, whatever
+        /// this says.</summary>
         public int? MaxExpandedTerms { get; set; }
         /// <summary>Otzaria's fuzzy mode with its magic dictionary loaded: relevance scores the
         /// fuzzy words as its lexical fuzzy query does, and a quoted phrase keeps each word's own

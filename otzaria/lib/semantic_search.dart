@@ -988,7 +988,12 @@ class HybridSearchRequest {
   final bool relocateLines;
 
   /// This request with [hostTexts] on.
-  HybridSearchRequest withHostTexts() => HybridSearchRequest(
+  HybridSearchRequest withHostTexts() => _with(fullText, true);
+
+  /// This request with [options] as its [fullText].
+  HybridSearchRequest withFullText(SearchOptions? options) => _with(options, hostTexts);
+
+  HybridSearchRequest _with(SearchOptions? fullText, bool hostTexts) => HybridSearchRequest(
         fullText: fullText,
         query: query,
         k: k,
@@ -1006,7 +1011,7 @@ class HybridSearchRequest {
         lexicalPool: lexicalPool,
         order: order,
         bookOrder: bookOrder,
-        hostTexts: true,
+        hostTexts: hostTexts,
         plainFusion: plainFusion,
         foundationalBooks: foundationalBooks,
         relocateLines: relocateLines,

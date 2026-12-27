@@ -89,8 +89,13 @@ pub fn find_in_texts_request(request: &SearchRequest, texts: &[&str], cancel: Op
 
 /// `request` without what names the library (books, catalog places, resume,
 /// sources, same-section matching and its negative scope) or another order: the texts are their own documents, in the
-/// given order, and no match crosses from one into the next.
+/// given order, and no match crosses from one into the next. A regex is not capped: it finds what
+/// it does on the texts themselves (their dictionary is theirs alone).
 fn own_texts_only(request: &SearchRequest) -> SearchRequest {
+    let mut request = request.clone();
+    // (terms it was given are an index's)
+    request.drop_regex_terms();
+    request.uncap_regexes();
     SearchRequest {
         books: None,
         position_ranges: None,
@@ -105,7 +110,7 @@ fn own_texts_only(request: &SearchRequest) -> SearchRequest {
         same_section: false,
         exclude: request.exclude.clone().map(|e| crate::search::options::ExcludeSpec { same_section: false, ..e }),
         sources: Default::default(),
-        ..request.clone()
+        ..request
     }
 }
 

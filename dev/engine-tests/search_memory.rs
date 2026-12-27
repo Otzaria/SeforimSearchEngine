@@ -404,7 +404,9 @@ fn a_cursor_holds_no_decoder_per_form(dir: &std::path::Path) {
 }
 
 /// However many groups of books and doc ranges a search reads the segment in, one after the other
-/// or side by side, a word's posting lists are opened once.
+/// or side by side, a word's posting lists are opened once. By relevance the score reads those of the
+/// words' places the search has: it opens lists of its own only for other terms (fuzzy mode's typed
+/// words), and all are opened again where the first places passed hits over and the rest is asked.
 fn a_search_opens_each_words_lists_once(dir: &std::path::Path) {
     use tantivy::query::TermLists;
 
@@ -416,6 +418,18 @@ fn a_search_opens_each_words_lists_once(dir: &std::path::Path) {
         (TermLists::opened() - before, result.hits.len())
     };
     let books = 1 + (LINES - 1) / 10_000;
+    // by relevance, per search: the lists of its first places, with (or without) its other hits'
+    let by_relevance = [
+        // (the places are taken in the middle of the segment: what was read before is dropped, and
+        // the other hits' scan reads the segment again)
+        ("side by side", 2 * 2),
+        ("in one line", 2 * 3),
+        ("by relevance", 2 * 3),
+        (MANY_SPELLINGS, 2 * WORDS as usize),
+        // (fewer hits than places. For each word its typed form alone, and that again in the phrase)
+        ("one letter off", 3 + 3 + 3),
+    ];
+    let mut opened_by_relevance = Vec::new();
     for (name, request, words, _, hits) in searches() {
         let relevance = request.order == ResultsOrder::Relevance;
         if !relevance {
@@ -450,6 +464,7 @@ fn a_search_opens_each_words_lists_once(dir: &std::path::Path) {
         // (fewer where one scan of both groups was the complete order)
         let (plain, based) = (opened(&plain), opened(&based));
         assert_eq!(based.1, plain.1, "{name}: base books");
+        opened_by_relevance.push((name, plain.0));
         assert!(
             based.0 <= plain.0,
             "{name}: base books opened {} lists, {} without",
@@ -457,6 +472,7 @@ fn a_search_opens_each_words_lists_once(dir: &std::path::Path) {
             plain.0
         );
     }
+    assert_eq!(opened_by_relevance, by_relevance);
     // one word: its hits all score alike, or each group's in turn
     let one_word = |base_books: Vec<u64>| SearchRequest {
         groups: vec![GroupSpec::Wildcard {

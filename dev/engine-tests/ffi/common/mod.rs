@@ -233,6 +233,43 @@ pub fn round_trip(msgpack: bool) {
         assert_eq!(passing, [1]);
         assert_eq!(se_search_count_batch_passing(r, ptrs.as_ptr(), lens.as_ptr(), 1, ptr::null_mut()), -1, "past the last hit");
         se_search_close(r);
+        // ABI 99: the regex words of a search in one book, found first (here in the dictionary)
+        let q = enc(msgpack, &json!({"terms": [{"text": "b.*", "regex": "b.*"}], "books": [1]}));
+        let h = se_book_regex_open(lib, q.as_ptr(), q.len(), ptr::null());
+        assert!(!h.is_null(), "{:?}", CStr::from_ptr(se_last_error()));
+        let mut wanted = [0u64; 4];
+        assert_eq!(se_book_regex_wanted(h, wanted.as_mut_ptr(), 0), -1);
+        let n = se_book_regex_wanted(h, wanted.as_mut_ptr(), 4);
+        assert!((0..=4).contains(&n), "{:?}", CStr::from_ptr(se_last_error()));
+        // (a text not wanted harms nothing; null: the line is gone)
+        let (texts, lens) = (["beta".as_ptr(), ptr::null()], [4usize, 0]);
+        assert_eq!(se_book_regex_add_texts(h, [1u64, 2].as_ptr(), texts.as_ptr(), lens.as_ptr(), 2), 0);
+        assert_eq!(se_book_regex_add_texts(h, ptr::null(), texts.as_ptr(), lens.as_ptr(), 2), -1);
+        assert_eq!(se_book_regex_add_texts(h, ptr::null(), ptr::null(), ptr::null(), 0), 0);
+        if n > 0 {
+            assert!(se_book_regex_request(h).is_null(), "more lines may be wanted");
+            let gone = vec![ptr::null(); n as usize];
+            assert_eq!(se_book_regex_add_texts(h, wanted.as_ptr(), gone.as_ptr(), vec![0; n as usize].as_ptr(), n as usize), 0);
+        }
+        while se_book_regex_wanted(h, wanted.as_mut_ptr(), 4) > 0 {}
+        let request = take(msgpack, se_book_regex_request(h));
+        assert_eq!(request["terms"][0]["regex_terms"], json!(["beta"]), "{request}");
+        assert!(request["regex_terms_stamp"].is_string());
+        se_book_regex_free(h);
+        se_book_regex_free(ptr::null_mut());
+        let own = enc(msgpack, &request);
+        let hits = |q: &[u8]| {
+            let r = se_search(lib, q.as_ptr(), q.len());
+            assert!(!r.is_null(), "{:?}", CStr::from_ptr(se_last_error()));
+            let n = se_search_hit_count(r);
+            se_search_close(r);
+            n
+        };
+        assert_eq!(hits(&own), hits(&q));
+        assert!(hits(&own) > 0);
+        let plain = enc(msgpack, &json!({"terms": [{"text": "beta"}], "books": [1]}));
+        assert!(se_book_regex_open(lib, plain.as_ptr(), plain.len(), ptr::null()).is_null());
+        assert_eq!(CStr::from_ptr(se_last_error()).to_bytes(), b"", "nothing to do is no error");
         // find in texts with no index: the library search's words + flags on given texts
         let q = enc(msgpack, &json!({"terms": [{"text": "beta"}, {"text": "alpha"}], "max_word_distance": 1, "require_ordered": true}));
         let texts = ["alpha beta", "alpha x beta and alpha y y beta", "beta alpha"];

@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tantivy::postings::Postings;
-use tantivy::query::{Bm25StatisticsProvider, Bm25Weight, PhraseScorer, PrunedScan, ScoreClause, Scorer, TieredScore, Weight};
+use tantivy::query::{Bm25StatisticsProvider, Bm25Weight, PhraseScorer, PrunedScan, ScoreClause, Scorer, SharedTermLists, TieredScore, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term, TERMINATED};
 
@@ -434,7 +434,13 @@ pub(crate) struct MainPlan<'a> {
     pub slots: Vec<&'a GroupSpec>,
     /// The terms each slot's walk matched (aligned with `slots`).
     pub terms: Vec<SlotTerms>,
+    /// The lists of these terms the query itself reads, when it is a span query.
+    pub lists: Option<Arc<SharedTermLists>>,
 }
+
+/// A phrase alternative of a score: its slots, the terms each matched and, when it is searched as a
+/// span query, the lists of these terms that query reads.
+pub(crate) type PhrasePlan<'a> = (&'a [GroupSpec], Vec<SlotTerms>, Option<Arc<SharedTermLists>>);
 
 /// Everything a relevance score is made of.
 pub(crate) struct ScorePlan<'a> {
@@ -455,8 +461,7 @@ pub(crate) struct ScorePlan<'a> {
     /// The main query's doc set, when phrase alternatives make a hit's main
     /// match uncertain (scoring disabled).
     pub main_membership: Option<Arc<dyn Weight>>,
-    /// Per phrase alternative: its slots and the terms each matched.
-    pub phrases: Vec<(&'a [GroupSpec], Vec<SlotTerms>)>,
+    pub phrases: Vec<PhrasePlan<'a>>,
     /// The main query is several words anywhere in the line (Otzaria's
     /// paragraph scope): Otzaria builds each alternative in that scope too,
     /// so it scores 1 per word (all required), not a phrase BM25.
@@ -850,39 +855,61 @@ struct PartSpec {
     kind: PartKind,
     /// The terms of each of its words (one word, but for a phrase, `AllOf` and `Span`).
     words: Vec<Names>,
+    /// What it reads of these terms.
+    option: IndexRecordOption,
+    /// Their lists, one per word, shared by all who read them.
+    lists: Arc<SharedTermLists>,
 }
 
 impl PartSpec {
     fn new(kind: PartKind, words: impl IntoIterator<Item = impl Into<Names>>) -> PartSpec {
-        PartSpec { kind, words: words.into_iter().map(Into::into).collect() }
+        let option = match kind {
+            PartKind::Every { .. } | PartKind::Const { .. } | PartKind::Bm25 { .. } | PartKind::AllOf => IndexRecordOption::Basic,
+            PartKind::Exact { .. } => IndexRecordOption::WithFreqs,
+            PartKind::Phrase { .. } | PartKind::Span => IndexRecordOption::WithFreqsAndPositions,
+        };
+        PartSpec { kind, words: words.into_iter().map(Into::into).collect(), option, lists: Arc::default() }
+    }
+
+    /// The part of a span query's own words, slot by slot: it reads the `lists` that query does.
+    fn of_span(mut self, lists: Option<&Arc<SharedTermLists>>) -> PartSpec {
+        if let Some(lists) = lists {
+            self.lists = lists.clone();
+            // (whoever comes first opens them for the other)
+            self.option = IndexRecordOption::WithFreqsAndPositions;
+        }
+        self
     }
 
     fn every(tier: Score) -> PartSpec {
-        PartSpec { kind: PartKind::Every { tier }, words: Vec::new() }
+        PartSpec::new(PartKind::Every { tier }, Vec::<Names>::new())
     }
 
     /// Its words' posting lists in `segment`; None when a word has no term there.
     fn open(&self, segment: &SegmentReader, field: Field) -> Result<Option<PartLists>> {
-        let option = match self.kind {
-            PartKind::Every { .. } => return Ok(Some(PartLists { kind: self.kind.clone(), words: Vec::new(), fieldnorms: None })),
-            PartKind::Const { .. } | PartKind::Bm25 { .. } | PartKind::AllOf => IndexRecordOption::Basic,
-            PartKind::Exact { .. } => IndexRecordOption::WithFreqs,
-            PartKind::Phrase { .. } | PartKind::Span => IndexRecordOption::WithFreqsAndPositions,
-        };
-        let mut words = Vec::with_capacity(self.words.len());
-        for names in &self.words {
-            let lists = match names {
-                Names::Matched(terms) => TermLists::of_terms(segment, field, terms, option)?,
-                Names::Spelled(terms) => TermLists::of_terms(segment, field, terms, option)?,
-            };
-            match lists {
-                Some(lists) => words.push(Arc::new(lists)),
-                None => return Ok(None),
-            }
+        if matches!(self.kind, PartKind::Every { .. }) {
+            return Ok(Some(PartLists { kind: self.kind.clone(), words: Vec::new(), fieldnorms: None }));
         }
-        if words.is_empty() {
+        if self.words.is_empty() {
             return Ok(None);
         }
+        let opened = self.lists.get_or_open(segment.segment_id(), || -> Result<Option<Vec<TermLists>>> {
+            let mut words = Vec::with_capacity(self.words.len());
+            for names in &self.words {
+                let lists = match names {
+                    Names::Matched(terms) => TermLists::of_terms(segment, field, terms, self.option)?,
+                    Names::Spelled(terms) => TermLists::of_terms(segment, field, terms, self.option)?,
+                };
+                match lists {
+                    Some(lists) => words.push(lists),
+                    None => return Ok(None),
+                }
+            }
+            Ok(Some(words))
+        })?;
+        let Some(words) = opened else {
+            return Ok(None);
+        };
         let fieldnorms = match self.kind {
             PartKind::Exact { .. } | PartKind::Bm25 { .. } | PartKind::Phrase { .. } => Some(segment.get_fieldnorms_reader(field)?),
             PartKind::Every { .. } | PartKind::Const { .. } | PartKind::AllOf | PartKind::Span => None,
@@ -1374,7 +1401,7 @@ impl ScoreSpecs {
         let phrases = plan
             .phrases
             .iter()
-            .map(|(groups, terms)| Ok(PartSpec::new(phrase(groups)?, terms)))
+            .map(|(groups, terms, lists)| Ok(PartSpec::new(phrase(groups)?, terms).of_span(lists.as_ref())))
             .collect::<Result<Vec<_>>>()?;
         Ok((ScoreSpecs { field: plan.field, main, membership: plan.main_membership.clone(), phrases }, text_phrase))
     }
@@ -1780,9 +1807,9 @@ impl MainWeights {
             }
             Shape::Phrase { slop } => {
                 let kind = PartKind::Phrase { bm25: self.phrase.clone(), slop, constant: None };
-                parts.push(PartSpec::new(kind, &m.terms));
+                parts.push(PartSpec::new(kind, &m.terms).of_span(m.lists.as_ref()));
             }
-            Shape::AnyOrder => parts.push(PartSpec::new(PartKind::Span, &m.terms)),
+            Shape::AnyOrder => parts.push(PartSpec::new(PartKind::Span, &m.terms).of_span(m.lists.as_ref())),
         }
         if let (Some(words), Some(boost)) = (&self.typed_phrase, boosts.typed_phrase) {
             parts.push(phrase(words, None, 0, Some(boost)));

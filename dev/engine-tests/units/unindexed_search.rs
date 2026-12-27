@@ -216,3 +216,22 @@ fn same_section_does_not_apply() {
     let sections = SearchOptions { terms: negative, exclude: Some(ExcludeOptions { same_section: true, ..Default::default() }), ..Default::default() };
     assert_eq!(find_in_texts(&sections, TEXTS, None).unwrap(), find_in_texts(&plain, TEXTS, None).unwrap());
 }
+
+/// A regex word finds on given texts what the regex does: no cap, its own or the request's; another
+/// kind of word keeps it.
+#[test]
+fn a_regex_word_is_never_capped() {
+    let regex = |own: Option<usize>| WordOptions { regex: Some("[א-ת]{3,}".into()), max_expanded_terms: own, ..Default::default() };
+    let find = |options: WordOptions| {
+        let options = SearchOptions { terms: vec![word("", options)], max_expanded_terms: 1, decline_over_cap: true, ..Default::default() };
+        find_in_texts(&options, TEXTS, None).unwrap()
+    };
+    for own in [None, Some(1)] {
+        let found = find(regex(own));
+        assert!(!found.truncated && !found.declined);
+        assert_eq!(found.matches.len(), TEXTS.len());
+        assert!(found.terms.len() > 10, "{:?}", found.terms);
+    }
+    let wildcard = SearchOptions { terms: vec![word("", WordOptions { wildcard: Some("ת*".into()), ..Default::default() })], max_expanded_terms: 1, ..Default::default() };
+    assert!(find_in_texts(&wildcard, TEXTS, None).unwrap().truncated);
+}

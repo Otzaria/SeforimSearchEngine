@@ -19,6 +19,7 @@ mod issue55;
 mod search {
     mod order;
     mod snippets;
+    mod _book_regex;
     mod _doc_union;
     mod _cross_line {
         mod edges;

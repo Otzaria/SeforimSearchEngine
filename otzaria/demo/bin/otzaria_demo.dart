@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show Int64List;
 
 import 'package:otzaria_demo/update_command.dart';
 import 'package:otzaria_search/otzaria_query.dart' hide splitQueryWords;
 import 'package:otzaria_search/otzaria_query.dart' as oq show splitQueryWords;
 import 'package:otzaria_search/acronym_lexicon.dart';
 import 'package:otzaria_search/facets.dart';
+import 'package:otzaria_search/line_readers.dart' show LineCheck, readLines;
 import 'package:otzaria_search/otzaria_search.dart';
 
 const _usage = '''
@@ -381,6 +383,7 @@ Future<void> _search(SeforimDb db, String dir, Map<String, String?> o, String qu
     return;
   }
   final sw = Stopwatch()..start();
+  await _findRegexWords(db, index, request, _textParts);
   final session = index.search(request);
   final searchMs = sw.elapsedMilliseconds;
   final searchInfo = session.info();
@@ -451,6 +454,23 @@ Future<void> _search(SeforimDb db, String dir, Map<String, String?> o, String qu
   index.close();
 }
 
+/// The step before a search with regex words in one book ([BookRegex]), as [SeforimLibrary] takes
+/// it: part of the search's time.
+Future<void> _findRegexWords(SeforimDb db, SeforimIndex index, SearchOptions request, bool textParts) async {
+  final regex = BookRegex.open(index, request);
+  if (regex == null) return;
+  try {
+    for (var ids = regex.wanted(1000); ids.isNotEmpty; ids = regex.wanted(1000)) {
+      regex.addLines(ids, await readLines(db, _check(Int64List.fromList(ids), textParts)));
+    }
+    regex.fillTerms(request);
+  } finally {
+    regex.close();
+  }
+}
+
+LineCheck _check(Int64List ids, bool textParts) => (lines: ids, next: null, given: const {}, textParts: textParts);
+
 /// The result page through [SearchWorker] (issue #16): the same hits,
 /// snippets and output as the sync path, with the engine on a worker isolate.
 /// `typespeed`: the time to the first page of ready results through the simple API the app calls
@@ -505,6 +525,7 @@ Future<void> _parity(SeforimDb db, String dir, Map<String, String?> o, String qu
   try {
     final request = _buildRequest(db, index.info(), o, query);
     if (o['dump-request'] != null) File(o['dump-request']!).writeAsStringSync(jsonEncode(request.toJson()));
+    await _findRegexWords(db, index, request, index.info().textParts);
     final session = index.search(request);
     try {
       final info = session.info();
@@ -670,6 +691,18 @@ Future<void> _pageAsync(SeforimDb db, String dir, String? nativePath, SearchOpti
   final sw = Stopwatch()..start(); // as the sync path: the search, not the isolate start
   final cancel = SearchCancelToken();
   try {
+    if (await AsyncBookRegex.open(worker, request, cancel: cancel) case final regex?) {
+      try {
+        for (var more = true; more;) {
+          final lines = await regex.wanted(1000);
+          more = lines.more;
+          if (lines.ids.isNotEmpty) await regex.addLines(lines.ids, await readLines(db, _check(lines.ids, _textParts)));
+        }
+        request = await regex.filled();
+      } finally {
+        await regex.close();
+      }
+    }
     final session = await worker.search(request, cancel: cancel);
     final searchMs = sw.elapsedMilliseconds;
     try {

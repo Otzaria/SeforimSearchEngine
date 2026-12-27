@@ -163,7 +163,18 @@ pub struct SearchOptions {
     /// wildcard, fuzzy, `%`, regex word) may expand to, one cap across all
     /// segments, shortest first (the exact word typed always kept). Default
     /// 2000 (FtsLib's); 0 = uncapped. Hitting it sets the truncated flag.
+    /// Each word of a line regex (`line_regex`) takes it too: there 0 finds every
+    /// match, and may leave more lines whose texts the host has to read.
+    /// A regex (a word's or the line's) in one book is never capped, whatever
+    /// this says. A word's is then looked up in the whole dictionary, unless its
+    /// terms are given: see [`BookRegex`](crate::BookRegex), whose cost follows the book.
     pub max_expanded_terms: usize,
+    /// What the regex words' given terms are of: the state of the index, the scope and the plain
+    /// words they were found for ([`BookRegex`](crate::BookRegex) sets it, a host only passes it on).
+    /// When one of these is another now, the terms are not used: the search looks the regexes up
+    /// itself, so no word is missed. None: they are used as given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex_terms_stamp: Option<String>,
     /// Otzaria's fuzzy mode with its magic dictionary loaded (see
     /// `SearchRequest::lexical_fuzzy`): the relevance score of its lexical
     /// fuzzy query. A quoted phrase then keeps each word's own slot (fuzzy,
@@ -192,6 +203,13 @@ pub struct SearchOptions {
     pub skip_positions: Option<crate::search::searcher::PositionSet>,
     /// Decline instead of truncating (see `SearchRequest::decline_over_cap`).
     pub decline_over_cap: bool,
+    /// The scope (what `books`, `line_ranges` and `position_ranges` leave together) is ONE
+    /// book for the rules of a user regex: a book given with its notes book. A regex, a word's or
+    /// the line's, is then never capped, and its cost follows the scope's lines. The host's word
+    /// is taken for it: over many books such a regex can be slow. A scope of one book needs no
+    /// word. Ignored without a scope. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_book: bool,
     /// The expansion cap counts only terms found in the book filter /
     /// position ranges (see `SearchRequest::cap_in_scope`, NE-013).
     pub cap_in_scope: bool,
@@ -234,7 +252,8 @@ pub struct SearchOptions {
     /// hit that would be one more ends the search there, with
     /// [`SearchResult::truncated`](crate::SearchResult::truncated) (hits
     /// decided by the texts count as the host's count reaches them). Never a
-    /// selection of the best ones. None (default) = every hit.
+    /// selection of the best ones. A line regex in one book (`one_book` too) is
+    /// not cut by it. None (default) = every hit.
     pub max_hits: Option<u64>,
 }
 
@@ -284,11 +303,13 @@ impl Default for SearchOptions {
             after_position: None,
             resume_stamp: None,
             max_expanded_terms: crate::DEFAULT_MAX_EXPANDED_TERMS,
+            regex_terms_stamp: None,
             lexical_fuzzy: false,
             position_ranges: None,
             line_ranges: None,
             skip_positions: None,
             decline_over_cap: false,
+            one_book: false,
             cap_in_scope: false,
             bm25_relevance: false,
             max_hits: None,
@@ -346,7 +367,7 @@ pub struct WordOptions {
     /// Dictionary forms of a blacklisted lemma: as `lexical_forms`, but not
     /// marked (see `unmarked_alternatives`).
     pub unmarked_lexical_forms: Vec<WordForm>,
-    /// This word's own expansion cap (its walk / wildcard / fuzzy terms),
+    /// This word's own expansion cap (its walk / wildcard / fuzzy / regex terms),
     /// instead of the request's `max_expanded_terms` (0 = uncapped). Its
     /// alternatives take it too, unless a word alternative sets its own.
     pub max_expanded_terms: Option<usize>,
@@ -369,6 +390,10 @@ pub struct WordOptions {
     pub ftslib_grammar: Option<FtsLibGrammar>,
     /// One word's regex (Otzaria's user regex, word kind), without slashes.
     pub regex: Option<String>,
+    /// The index terms `regex` matches ([`BookRegex`](crate::BookRegex) gives them): searched
+    /// exactly as given, the dictionary is not walked and nothing is capped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regex_terms: Option<RegexTerms>,
     /// The word is a negative word: lines holding it are dropped. It keeps
     /// its own flags; the search's `exclude` distance / phrase / same-section
     /// fields still apply to the negative words.
@@ -536,6 +561,7 @@ impl SearchOptions {
         request.sources = self.sources;
         request.with_scores = self.with_scores;
         request.max_hits = self.max_hits;
+        request.regex_terms_stamp = self.regex_terms_stamp.clone();
         Ok(request)
     }
 
@@ -634,6 +660,9 @@ impl SearchOptions {
                 after_position: self.after_position,
                 resume_stamp: self.resume_stamp.clone(),
                 max_expanded_terms: self.max_expanded_terms,
+                decline_over_cap: self.decline_over_cap,
+                one_book: self.one_book,
+                cap_in_scope: self.cap_in_scope,
                 ..Default::default()
             });
         }
@@ -665,6 +694,7 @@ impl SearchOptions {
                 position_ranges: self.position_ranges.clone(),
                 skip_positions: self.skip_positions.clone(),
                 decline_over_cap: self.decline_over_cap,
+                one_book: self.one_book,
                 cap_in_scope: self.cap_in_scope,
                 bm25_relevance: self.bm25_relevance,
                 word_windows: self.word_windows,
@@ -950,6 +980,7 @@ impl SearchOptions {
             book_ranges: None,
             skip_positions: self.skip_positions.clone(),
             decline_over_cap: self.decline_over_cap,
+            one_book: self.one_book,
             cap_in_scope: self.cap_in_scope,
             bm25_relevance: self.bm25_relevance,
             order: self.order,
@@ -964,6 +995,7 @@ impl SearchOptions {
             after_position: self.after_position,
             resume_stamp: self.resume_stamp.clone(),
             max_expanded_terms: self.max_expanded_terms,
+            regex_terms_stamp: None,
             lexical_fuzzy: self.lexical_fuzzy,
             fuzzy_phrase_from_texts: false,
             sources: self.sources,
@@ -1419,8 +1451,8 @@ impl Slots {
 #[derive(Debug, Clone)]
 enum Term {
     Query(QueryTerm),
-    /// A regex word: its pattern, compiled when it is valid.
-    Regex(String, Option<crate::RegexWord>),
+    /// A regex word: its pattern, compiled when it is valid, and its terms when they are given.
+    Regex(String, Option<crate::RegexWord>, Option<RegexTerms>),
 }
 
 /// A request's word regexes by their typed pattern, each compiled once
@@ -1474,7 +1506,7 @@ fn spec_terms(spec: &WordSpec, keep_marks: bool, regexes: &RegexWords) -> Vec<Te
         // checked and compiled by `terms_options`: one word's pattern
         let word = regexes.get(re).cloned().map_or_else(|| word_regex(re).ok(), Some);
         let pattern = word.as_ref().map_or_else(|| re.clone(), |w| w.pattern().to_string());
-        return vec![Term::Regex(pattern, word)];
+        return vec![Term::Regex(pattern, word, o.regex_terms.clone())];
     }
     let (text, kind) = match (&o.wildcard, o.ftslib_grammar) {
         (Some(p), _) => (p.as_str(), WordKind::Wildcard),
@@ -1611,7 +1643,9 @@ fn lower_words(words: Vec<Typed>, keep_marks: bool, literal: &[usize]) -> Slots 
         };
         let member = |t: &Term, o: WalkOptionsSpec, fuzzy: Option<u8>| match t {
             Term::Query(q) => group(as_fuzzy(fuzzy, q.clone()), o),
-            Term::Regex(pattern, compiled) => GroupSpec::Regex { pattern: pattern.clone(), compiled: compiled.clone() },
+            Term::Regex(pattern, compiled, terms) => {
+                GroupSpec::Regex { pattern: pattern.clone(), compiled: compiled.clone(), terms: terms.clone() }
+            }
         };
         for term in &word.terms {
             let mut members: Vec<GroupSpec> = term
@@ -1669,6 +1703,23 @@ fn push_slot(
         None => (slot, slot),
     });
     pending.append(members);
+}
+
+/// The index terms of a regex word, when they are known (a list of strings on the wire).
+/// (Shared: a request is copied on its way to the search, its terms are not.)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegexTerms(pub std::sync::Arc<Vec<String>>);
+
+impl Serialize for RegexTerms {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for RegexTerms {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Vec::deserialize(d).map(|terms| RegexTerms(std::sync::Arc::new(terms)))
+    }
 }
 
 /// One AND slot of a query.
@@ -1730,10 +1781,14 @@ pub enum GroupSpec {
     /// first. `pattern` is a word of [`crate::UserRegex`]; `compiled` its
     /// compiled form when the request was lowered from words (compiled once
     /// per request; never on the wire: absent, the search compiles `pattern`).
+    /// `terms`: the index terms it matches ([`BookRegex`](crate::BookRegex) gives them), searched
+    /// exactly as given: no walk, no cap, and `pattern` is not read.
     Regex {
         pattern: String,
         #[serde(skip)]
         compiled: Option<crate::RegexWord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terms: Option<RegexTerms>,
     },
     /// FtsLib's substring fragment (`FindSubstringCandidates`, issue G-K1):
     /// EVERY dictionary term containing `fragment` at any place, with no
@@ -1762,7 +1817,109 @@ pub enum GroupSpec {
     Capped { group: Box<GroupSpec>, cap: usize },
 }
 
+impl SearchRequest {
+    /// The words of the request: the query's, its phrases', the excluded ones.
+    fn every_slot_list(&mut self) -> impl Iterator<Item = &mut Vec<GroupSpec>> {
+        let phrases = self.phrase_alternatives.iter_mut().chain(&mut self.required_phrases);
+        let excluded = self.exclude.iter_mut().flat_map(|e| {
+            let phrases = e.phrase_alternatives.iter_mut().chain(&mut e.section_phrases);
+            std::iter::once(&mut e.groups).chain(phrases)
+        });
+        std::iter::once(&mut self.groups).chain(phrases).chain(excluded)
+    }
+
+    /// The user regexes among its words.
+    pub(crate) fn regexes(&self) -> Vec<&GroupSpec> {
+        let phrases = self.phrase_alternatives.iter().chain(&self.required_phrases);
+        let excluded = self.exclude.iter().flat_map(|e| {
+            e.groups.iter().chain(e.phrase_alternatives.iter().flatten()).chain(e.section_phrases.iter().flatten())
+        });
+        self.groups.iter().chain(phrases.flatten()).chain(excluded).flat_map(GroupSpec::regexes).collect()
+    }
+
+    /// Hands each user regex among its words to `change`.
+    pub(crate) fn change_regexes(&mut self, change: &mut dyn FnMut(&mut GroupSpec)) {
+        self.every_slot_list().flatten().for_each(|group| group.change_regexes(change));
+    }
+
+    /// The terms its user regexes were given are dropped.
+    pub(crate) fn drop_regex_terms(&mut self) {
+        self.regex_terms_stamp = None;
+        self.change_regexes(&mut |regex| {
+            if let GroupSpec::Regex { terms, .. } = regex {
+                *terms = None;
+            }
+        });
+    }
+
+    /// Each user regex with no terms given finds all it matches: no expansion cap, the request's or
+    /// its own.
+    pub(crate) fn uncap_regexes(&mut self) {
+        self.change_regexes(&mut |regex| {
+            if matches!(regex, GroupSpec::Regex { terms: None, .. }) {
+                let own = std::mem::replace(regex, GroupSpec::Any { alternatives: Vec::new() });
+                *regex = GroupSpec::Capped { group: Box::new(own), cap: 0 };
+            }
+        });
+    }
+
+    /// Gives each user regex the terms `terms_of` has for its pattern, those of the index's state
+    /// `stamp`.
+    pub(crate) fn give_regex_terms(&mut self, stamp: &str, terms_of: &dyn Fn(&str) -> Option<RegexTerms>) {
+        self.regex_terms_stamp = Some(stamp.to_string());
+        self.change_regexes(&mut |regex| {
+            if let GroupSpec::Regex { pattern, terms, .. } = regex {
+                *terms = terms_of(pattern).or(terms.take());
+            }
+        });
+    }
+}
+
+impl SearchOptions {
+    /// [`SearchRequest::give_regex_terms`] on the form the hosts send. (`terms_of` takes the
+    /// pattern as the request has it.)
+    pub(crate) fn give_regex_terms(&mut self, stamp: &str, terms_of: &dyn Fn(&str) -> Option<RegexTerms>) {
+        fn give(word: &mut WordSpec, terms_of: &dyn Fn(&str) -> Option<RegexTerms>) {
+            let options = &mut word.options;
+            if let Some(word) = options.regex.as_ref().and_then(|regex| word_regex(regex).ok()) {
+                options.regex_terms = terms_of(word.pattern()).or(options.regex_terms.take());
+            }
+            for form in options.alternatives.iter_mut().chain(&mut options.unmarked_alternatives) {
+                if let WordForm::Word(word) = form {
+                    give(word, terms_of);
+                }
+            }
+        }
+        self.regex_terms_stamp = Some(stamp.to_string());
+        let excluded = self.exclude.iter_mut().flat_map(|e| &mut e.phrase_alternatives);
+        let phrases = self.phrase_alternatives.iter_mut().chain(excluded).flat_map(|phrase| &mut phrase.terms);
+        self.terms.iter_mut().chain(phrases).for_each(|word| give(word, terms_of));
+    }
+}
+
 impl GroupSpec {
+    /// The user regexes among its members.
+    pub(crate) fn regexes(&self) -> Vec<&GroupSpec> {
+        match self {
+            GroupSpec::Regex { .. } => vec![self],
+            GroupSpec::Any { alternatives } => alternatives.iter().flat_map(GroupSpec::regexes).collect(),
+            GroupSpec::Unmarked { group } | GroupSpec::Lexical { group } | GroupSpec::Capped { group, .. } => group.regexes(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// See [`SearchRequest::change_regexes`].
+    fn change_regexes(&mut self, change: &mut dyn FnMut(&mut GroupSpec)) {
+        match self {
+            GroupSpec::Regex { .. } => change(self),
+            GroupSpec::Any { alternatives } => alternatives.iter_mut().for_each(|group| group.change_regexes(change)),
+            GroupSpec::Unmarked { group } | GroupSpec::Lexical { group } | GroupSpec::Capped { group, .. } => {
+                group.change_regexes(change)
+            }
+            _ => {}
+        }
+    }
+
     /// The slot's words as typed, without their signs: a term equal to one is
     /// a typed word, any other came from an expansion
     /// ([`PreparedQueryGroups::with_typed`](crate::PreparedQueryGroups::with_typed)).
@@ -2076,6 +2233,13 @@ pub struct SearchRequest {
     /// whatever this flag. Off (default): capped hits + the truncated flag.
     #[serde(default)]
     pub decline_over_cap: bool,
+    /// The scope (what `books`, `book_ranges` and `position_ranges` leave together) is ONE
+    /// book for the rules of a user regex: a book given with its notes book. A regex, a word's or
+    /// the line's, is then never capped, and its cost follows the scope's lines. The host's word
+    /// is taken for it: over many books such a regex can be slow. A scope of one book needs no
+    /// word. Ignored without a scope. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_book: bool,
     /// With `books` / `position_ranges` (NE-013): each word's expansion cap
     /// counts only the index terms that occur in a line of that scope, so the
     /// cap and the truncated flag are the filtered search's own (a term only
@@ -2177,7 +2341,18 @@ pub struct SearchRequest {
     /// wildcard, fuzzy, `%`, regex word) may expand to, one cap across all
     /// segments, shortest first (the exact word typed always kept). Default
     /// 2000 (FtsLib's); 0 = uncapped. Hitting it sets the truncated flag.
+    /// Each word of a line regex (`line_regex`) takes it too: there 0 finds every
+    /// match, and may leave more lines whose texts the host has to read.
+    /// A regex (a word's or the line's) in one book is never capped, whatever
+    /// this says. A word's is then looked up in the whole dictionary, unless its
+    /// terms are given: see [`BookRegex`](crate::BookRegex), whose cost follows the book.
     pub max_expanded_terms: usize,
+    /// What the regex words' given terms are of: the state of the index, the scope and the plain
+    /// words they were found for ([`BookRegex`](crate::BookRegex) sets it, a host only passes it on).
+    /// When one of these is another now, the terms are not used: the search looks the regexes up
+    /// itself, so no word is missed. None: they are used as given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex_terms_stamp: Option<String>,
     /// Otzaria's fuzzy mode with its magic dictionary loaded
     /// (`build_lexical_fuzzy_query`): relevance scores the fuzzy slots as
     /// its lexical query does (see `crate::search::order`). Recall is the
@@ -2281,6 +2456,7 @@ impl Default for SearchRequest {
             book_ranges: None,
             skip_positions: None,
             decline_over_cap: false,
+            one_book: false,
             cap_in_scope: false,
             bm25_relevance: false,
             order: ResultsOrder::Catalog,
@@ -2295,6 +2471,7 @@ impl Default for SearchRequest {
             after_position: None,
             resume_stamp: None,
             max_expanded_terms: crate::DEFAULT_MAX_EXPANDED_TERMS,
+            regex_terms_stamp: None,
             lexical_fuzzy: false,
             fuzzy_phrase_from_texts: false,
             sources: Default::default(),

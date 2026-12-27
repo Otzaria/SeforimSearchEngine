@@ -130,9 +130,11 @@ snippets and checks (marks are UTF-16 offsets into it). The cross-line edges
 (`first_word`, `last_word`, the edge-marker flags) are the first part's; the
 long-word flag is any part's. A line regex runs on the joined text (the break a
 separator char in its line view, no tag across it): its word-position shape holds
-with the bounds a break can widen dropped (`Shape::across_parts`: a gap, or the text
-before `^`'s first word, that can hold U+001F, such as `.` or `[^ ]`, has no upper
-bound; chains inside one part keep theirs) and a one-sided `$` (`line_last` is the
+across a break too: a gap, or the text before `^`'s first word, that can hold U+001F, such
+as `.` or `[^ ]` (`Shape::gap_breaks`, `start_break`), allows the next word within its bounds, or
+at least 1024 positions past its lower one, and nothing between (`_line_shape.rs`
+`next_places`, `first_places`; so words far apart in one part are no candidate; test
+`line_regex_gaps_that_can_cross_parts_stay_bounded`), and a one-sided `$` (`line_last` is the
 first part's last word, so a match ending in a later part always passes: a superset);
 test `search::_regex::line_fuzz` (lines of parts). Nothing
 changes on an index whose schema does not opt in: there U+001F stays a plain
@@ -1101,8 +1103,8 @@ way: every query, collector and statistic sees one index with more segments.
     Candidates: each clause's fragments give the index terms that can hold them (a fragment
     not anchored at a word start through the FM sidecar's substring rows when every part has
     one, else a dictionary walk over the fragment's automaton; marks read as zero width on a
-    keep-marks index); a clause with too many terms (`CLAUSE_MAX_TERMS`) or postings
-    (`CLAUSE_POSTINGS_CAP`) is not selective and dropped; the kept clauses are AND-ed rarest
+    keep-marks index), at most the search's expansion cap of them ("Walk cap" below: a cut
+    sets `truncated`); the clauses are AND-ed rarest
     first, plus the lines flagged as holding a word too long to index (`LINE_FLAG_LONG_WORD`).
     On an index with positions the candidates are also narrowed by WHERE the words sit
     (`engine/src/search/_line_shape.rs`, Russ Cox's regex-to-index-query method taken to
@@ -1114,8 +1116,9 @@ way: every query, collector and statistic sees one index with more segments.
     there, unbounded after `.*` / `\S+`); `^` puts the first atom within 2 positions (an edge
     enumerator) plus the words that can start before it of the line's start, `$` the last
     within as many of the line's last content word (`line_last`, already in the index);
-    alternation is an OR, a repetition's further copies and optional parts widen gaps, an
-    atom naming too much is dropped and the gaps around it add up. `ShapeQuery` checks a
+    alternation is an OR, a repetition's further copies and optional parts widen gaps. Every
+    atom, gap, `^` and `$` of a chain is asked for, however common its words (only a search with
+    no expansion cap may leave an atom out, the gaps around it added up). `ShapeQuery` checks a
     chain on the atoms' positional postings (an atom's terms as one `DocUnion`; `$` read first on the last
     atom, then each atom's positions only when the chain gets to it); a stretch that can hold no
     separator or quote (`[א-ת]+`) counts as one word at most; a lone atom with no edge bound
@@ -1128,15 +1131,15 @@ way: every query, collector and statistic sees one index with more segments.
     pattern with no fixed word no longer names every line. No index change; the host's texts only confirm
     the candidates. A property test (random patterns over a random library,
     `line_regex_candidates_hold_every_match`) checks the candidates hold every match a brute
-    force run finds.
-    No selective clause: every line is a candidate (Otzaria's full scan). The candidates
+    force run finds, with no cap and under a cap that cut nothing.
+    A pattern with no word: every line is a candidate (Otzaria's full scan). The candidates
     stream in catalog or generation order (resume, book filter and scope as any search;
     relevance order is not defined for a regex: catalog order with notice
     `line_regex_catalog_order`). The hits are CANDIDATES: `count_needs_text` is true and the
     host's texts decide them, the same feed as distance / order (`se_search_locate_batch`:
     null = not a match; `se_search_count_batch` for the exact counts). The snippet is the whole
     line, each regex match marked with term id 0 (the pattern). Every matching line is kept
-    unless the request sets `max_hits` (ABI 90; Otzaria's profile sends its `MAX_LINE_HITS`,
+    unless the request sets `max_hits` (not in one book, where nothing cuts it; ABI 90; Otzaria's profile sends its `MAX_LINE_HITS`,
     100,000, for a line regex): the count that meets one more passing line
     (`count_batch`) drops it and the hits after it, ends the stream and sets `truncated`
     (exactly `max_hits` matches: not truncated, as Otzaria) (C#
@@ -1828,8 +1831,9 @@ way: every query, collector and statistic sees one index with more segments.
     read positions come last, and a line is given up as soon as the rest can't reach a
     place. The segments (attached indexes too) are read one after the other, those with the
     most lines of base books first, in each the base books and then the others (in one scan
-    until the places are taken); they and the threads share the places. A segment's score lists are opened when its scan starts, not at
-    all when its best score could take no place, and freed when it ends, with the query's (the
+    until the places are taken); they and the threads share the places. A segment's score lists are opened when its scan starts (a
+    phrase's and an any-order distance's are the query's own, `SpanQuery::term_lists`: opened once for
+    both), not at all when its best score could take no place, and freed when it ends, with the query's (the
     walks opened these, in every segment), so no list is held while the host has only the
     first places; the next scan opens them again. The scorer the walks opened is the segment's first scan's
     (building one reads up to its first hit), and a finished scan holds the lists for the
@@ -2013,7 +2017,9 @@ way: every query, collector and statistic sees one index with more segments.
     negative words anywhere in the line, ABI 90),
     `max_hits` (ABI 90: the most hits kept, in the order they are delivered;
     the one more ends the search there with `truncated`, hits the texts
-    decide as the host's count reaches them; never a choice of the best; default none),
+    decide as the host's count reaches them; never a choice of the best; a line regex in one book
+    is not cut by it; default none), `one_book` (ABI 99, default false: the scope is one book for the
+    regex rules, a book with its notes book; ignored without a scope),
     `books`, `phrase_alternatives` (`[{terms, ignore_quotes}]`), `order`
     (`"catalog"` default, `"relevance"`, `"generation"`) and
     `book_generations` (`[[book_id, generation_order], ...]`) and
@@ -2769,7 +2775,7 @@ stay available):
   package and demo carry Core's FTS operations only (search, stream, snippet texts,
   status, progress, reset, lines / in-book search, index build / update, and the user index
   set: user's request for KitveiHakodesh's folder indexes, issue #44; `NativeAbi.Expected`
-  equals `SE_ABI_VERSION`). Not on the C# side: user regex `/.../` (the word kind; the line kind is `SearchOptions.LineRegex`, ABI 71), the engine's
+  equals `SE_ABI_VERSION`). Not on the C# side: user regex `/.../` (the word kind, `se_book_regex_*` with it; the line kind is `SearchOptions.LineRegex`, ABI 71), the engine's
   relevance / generation ORDER and the all-matches snippet mode / find in an open text: no
   KitveiHakodesh caller uses them (its 'relevance' sort runs in its frontend on each hit's
   word distance, which the C# hits keep). The opt-in per-hit BM25 score (`WithScores`, user
@@ -4012,11 +4018,77 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   (no in-memory length list, no index change) because we know of no real-life use for searching by
   word length. If it is ever needed it must be fixed with a by-length term list, which is an index
   format change.
-- **The clause caps never leave every line a candidate.** On the line, a fixed word or position
-  atom naming more than 50,000 terms / 3,000,000 postings is skipped only while another condition
-  narrows; when none is left, the dropped condition with the fewest postings (else one atom per
-  chain) is read after all, walked up to the library's line count in postings (issue #55 item 6,
-  `LineIndex::capped_fallback`).
+- **On the line every word takes the wildcard walk's cap** (`_regex.rs` `WordReader::best`): the
+  best `max_expanded_terms` terms (default 2000), one cap for the whole index, the same order
+  (shortest first, then the most lines; a word spelled out always kept), through the FM sidecar or
+  the walk, and `truncated` when it cut one (with `decline_over_cap` the search declines; with
+  `cap_in_scope` the cap counts the terms of the searched books). No word, distance, `^` or `$` is
+  dropped. Tests `line_regex_words_take_the_expansion_cap`,
+  `line_regex_of_letter_classes_keeps_its_positions` (issue #72 item 3).
+- **To find every match of a line regex** a host sends `max_expanded_terms: 0` (C#
+  `MaxExpandedTerms`, Dart `maxExpandedTerms`): no word is cut, nothing is `truncated`. Cost:
+  a word with more than 50,000 terms and more postings than the library has lines, or with over
+  1024 postings for each line the pattern's rarest word names (a word of up to 8 terms is always
+  read), is left out and the gaps around it add up (`Bounds`). More lines are then candidates, each
+  read and checked by the host; where no word is left that is every line. A word list has no fixed
+  limit of size, only the postings one, so the search can also hold far more terms in memory.
+  Test `line_regex_candidates_hold_every_match_with_words_dropped`.
+
+- **In one book a regex has no cap** (user, 2026-12-27), of either kind: a request limited to one
+  book (its book filter, position ranges that hold one book's lines alone, or any scope with
+  `one_book: true`, a book with its notes book: `LineIndex::one_book`) finds exactly
+  what the regex finds in the book's lines, as if it ran on their text. `max_expanded_terms` (the word's own too) and `decline_over_cap` do not apply to it,
+  `truncated` is never set for it. A wider scope keeps the cap.
+  The cost follows the book: the walks of the library's dictionary may take 128 steps (letters of
+  terms looked at) for each line of the book, all together, and read 1024 postings a line
+  (`Steps`, `Bounds::most`; a word of up to 8 terms is always read). Within that every term is
+  taken; past it none is, never a part of them:
+  - On the line: the words that fit narrow the book's lines (with their distances and `$`); with
+    none left every line of the book is a candidate. `max_hits` does not cut them. Test
+    `line_regex_in_one_book_is_never_capped`.
+  - By word, two steps (`crate::search::_book_regex`, C ABI 99 `se_book_regex_*`, Dart `BookRegex`):
+    first the words the regexes mean, then the search with them. The host opens the step with its
+    request (null: nothing to do), gives the texts of the lines it asks for (`wanted` until it is
+    empty, `add_texts`; ids as in the hits, texts as the locate calls take them), and searches the
+    request it gets back. A regex whose walk fits has its terms from that walk, and no text is asked
+    for when they all have; the others run on the words of the texts, cut as the index cuts them.
+    The same pattern written twice is looked up once.
+    The terms stand in the request: `regex_terms` beside a word's `regex`, `terms` in a low-level
+    `regex` group. They are searched exactly as given, with no walk and no cap, so positions,
+    sections, scores, two lines and the combined search work as for any word.
+    Lines asked for: the scope's; with a section scope the rest of the sections it cuts, over two
+    lines the line after it; and only the ones that hold the request's plain words where a match
+    needs all its words in one line (no phrase alternative, partial matching, section or second line).
+    These plain words are then expanded twice, here and in the search: it needs their forms, match
+    tiers and cap report, which a request cannot carry.
+    `regex_terms_stamp` names what the terms are of (`terms_stamp`): the state of the index
+    (`order_stamp`), the scope, and the plain words that chose the lines. When one of them is another
+    at the search, it leaves the terms and looks the regexes up itself, so no word is missed: with no
+    cap in one book, under the cap in a wider scope. Without the stamp the terms are used as given.
+    A search of the same request with no terms given finds the same lines at the library's cost: the
+    uncapped walk.
+    One difference between the two sides: a BM25 score counts how rare a word is over the terms it
+    has, so with several words the scores (`with_scores`, relevance, combined search) can differ a
+    little between terms read from the book and all the dictionary's. The lines are the same.
+    Tests `search::_book_regex`.
+  In `find_in_texts` a regex word is never capped either (the dictionary is the given texts'; terms
+  given for an index are not used).
+- **Under the cap a line pattern's fixed text** keeps the whole word always (nothing that holds it
+  is as short), then the shortest: `[ו]אמר` (the term ואמר) is among the first for `/אמר לו$/`. A
+  text at a word's start (`/ אמר\S*/`) takes first the words where a quote follows it. For a text
+  open at its start that order would read the whole dictionary, so it stays shortest first, with the
+  FM sidecar too (both give the same terms).
+- **Known deficiency: relevance reads a segment twice when a reader goes past the first places.**
+  When the places are taken in the middle of a segment, what the first scan read there is dropped
+  (`SectionRead::known` None) and `CompleteOrder::every_hit` reads the segment from its start, its
+  lists opened again: they are let go before page one is given, since a host may stay there. Plan:
+  the second scan reads only what the first left.
+- **Known deficiency: a phrase's positions are read twice by relevance.** `SpanScorer` reads them to
+  find a hit, `PhraseScorer` / `Part::Span` again to score it (the lists are shared since #72). Plan:
+  (1) tantivy: `ScoreClause::score` also gets the query's current positions per slot, through a
+  boolean query too; (2) `Part::Span` takes `tightest_span` of them, a phrase runs `PhraseScorer`'s
+  own count on them (with a slop its word order counts); (3) same scores to the bit, positions read
+  counted in a test, speed measured on common and on expanded words.
 
 #### Wildcard limits (FtsLib)
 
@@ -4025,7 +4097,8 @@ cap is the only limit; only a pattern with no required letter is rejected.
 
 #### Walk cap
 
-- FST and FM walks stop at 2000 words; the app can change it (0 = no cap).
+- FST and FM walks stop at 2000 words, those of each word of a line regex too; the app can change
+  it (0 = no cap).
 - Capped inside the walk, by relevance: the words closest to the typed word are kept, per
   walk kind (appendix G, done).
 - The typed word itself is always kept.
@@ -4284,6 +4357,7 @@ covers one-letter cores at the cap's cut); README "Differences from FtsLib" name
 `SE_ABI_VERSION` (`engine/src/ffi.rs`): what each version changed, newest first (moved here from the
 constant's comment). Add the new version's line here with every bump.
 
+- 99: the regex words of a search in one book, found from the book: se_book_regex_open / _wanted / _add_texts / _request / _free (Dart `BookRegex`; no C# wrapper: the C# package has no regex word); request fields `regex_terms` (beside a word's `regex`; `terms` in a low-level `regex` group), `regex_terms_stamp` and `one_book` (the scope is one book for the regex rules: a book with its notes book); `max_hits` does not cut a line regex in one book
 - 98: combined search result field `semantic_skipped` (with `semantic_available` false: the semantic side was not asked, so nothing is wrong with it; C# `SemanticSkipped`, Dart `semanticSkipped`); the semantic lines carry the library index's section and `columns.line_hash`, as the full-text ones; SeforimSemanticSearch b4a4aea
 - 97: a saved matcher: se_search_save_matcher (a finished search's matcher as bytes, with a format version of their own) and se_highlighter_open / _highlight / _take_new_terms / _close (the texts located with no index; C# `SearchSession.SaveMatcher` + `Highlighter`, Dart `SearchSession.saveMatcher` + `Highlighter`); error kind 8 (saved matcher unreadable); se_search_window_words (each hit's window and its words from one read of its positions; C# `GetWindowWords`, Dart `windowWords`); a packed snippet's header has an eighth value, window_term_count, and those term ids after the marks (C# `Snippet.WindowTerms`, Dart `Snippet.windowTerms`); among equally tight windows (in words) the one with the typed words in query order, then of typed words only, then the earliest; se_writer_merge_and_close and se_index_build_fm_sidecar take a cancel token as their last argument (null = none); se_sss_window_passages (the passage of a semantic hit's window: the notes placed and the line cut by the set's own recipe, points kept; C# `WindowPassages`, Dart `windowPassages`)
 - 96: se_writer_refresh removed (search before the commit; a host commits early instead) and the rules' `refresh` key with it (an unknown key now); C# `SeforimIndexWriter.Refresh` / `IndexRules.Refresh` and Dart `IndexWriter.refresh` / `IndexRules.refresh` / the async writer's `refresh` removed

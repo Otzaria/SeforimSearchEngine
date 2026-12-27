@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'note_ids.dart' show isVirtualId, noteIdBase;
+
 /// How an index is built. Fixed at creation.
 class IndexOptions {
   const IndexOptions(
@@ -979,7 +981,17 @@ class SearchOptions {
   /// wildcard, fuzzy, `%`, regex word) may expand to, one cap across all
   /// segments, shortest first, the exact word typed always kept. Null: 2000
   /// (FtsLib's). 0: uncapped. Hitting it sets [SearchInfo.truncated].
+  /// Each word of a [lineRegex] takes it too: there 0 finds every match, and may
+  /// leave more lines whose texts the host has to read (slower on a pattern of
+  /// common words). A regex (a word's or the line's) in one book is never capped,
+  /// whatever this says; a word's is found at the cost of the book, not of the
+  /// library, by [BookRegex].
   int? maxExpandedTerms;
+
+  /// The state of the index the words' [WordSpec.regexTerms] are of, set by
+  /// [BookRegex.fillTerms]. When the index has changed since, the search does not
+  /// use them and looks the regexes up itself.
+  String? regexTermsStamp;
 
   /// Otzaria's fuzzy mode with its magic dictionary loaded: relevance scores
   /// the fuzzy words as its lexical fuzzy query does, and a quoted phrase
@@ -1014,6 +1026,7 @@ class SearchOptions {
   /// The most hits kept, in the order they are delivered: one more ends the
   /// search there with [SearchInfo.truncated] (hits the texts decide: as the
   /// count reaches them). Never a choice of the best. Null = every hit.
+  /// The engine ignores it for a [lineRegex] in one book, which is never capped.
   int? maxHits;
 
   /// FtsLib's word distance. Null = no limit.
@@ -1132,6 +1145,24 @@ class SearchOptions {
   /// fuzzy floors). Null, or any field left null, keeps the default ranking.
   RelevanceParams? relevanceParams;
 
+  /// The books [books] and [lineRanges] leave when they are one book: its id (none: no
+  /// book at all), and its notes book's when that is searched with it. Null when nothing
+  /// limits them, or to more books. ([positionRanges] of one book: only the index knows.)
+  /// The engine is told of the two (`one_book`): it would take them for two books.
+  List<int>? get oneBook {
+    final (only, ranges) = (books, lineRanges);
+    if (only == null && ranges == null) return null;
+    final ids = <int>{};
+    for (final id in ranges == null ? only! : ranges.map((r) => r.$1)) {
+      if (ranges != null && only != null && !only.contains(id)) continue;
+      ids.add(id);
+      if (ids.length > 2) return null;
+    }
+    final sorted = ids.toList()..sort();
+    if (sorted case [final book, final notes] when isVirtualId(book) || notes != noteIdBase + book) return null;
+    return sorted;
+  }
+
   Map<String, Object?> toJson() => {
         'terms': [for (final t in terms) t.toJson()],
         if (lineRegex != null) 'line_regex': lineRegex,
@@ -1141,6 +1172,7 @@ class SearchOptions {
         if (afterPosition != null) 'after_position': afterPosition,
         if (resumeStamp != null) 'resume_stamp': resumeStamp,
         if (maxExpandedTerms != null) 'max_expanded_terms': maxExpandedTerms,
+        if (regexTermsStamp != null) 'regex_terms_stamp': regexTermsStamp,
         if (lexicalFuzzy) 'lexical_fuzzy': true,
         ..._wordFields(grammarPrefixes, grammarSuffixes, aramaicPrefixes, aramaicSuffixes, ktivMaleHaser,
             partOfWord, advancedPrefixes, advancedSuffixes, ignoreQuotes, exactQuotes, spellingErrors,
@@ -1157,6 +1189,7 @@ class SearchOptions {
         if (exclude != null) 'exclude': exclude!.toJson(),
         if (books != null) 'books': books,
         if (sources != SearchSources.all) 'sources': sources.wire,
+        if (oneBook?.length == 2) 'one_book': true,
         if (positionRanges != null) 'position_ranges': [for (final r in positionRanges!) [r.$1, r.$2]],
         if (lineRanges != null) 'line_ranges': [for (final r in lineRanges!) [r.$1, r.$2, r.$3]],
         if (skipPositions != null) 'skip_positions': base64Encode(skipPositions!),
@@ -1432,6 +1465,10 @@ class WordSpec {
   /// One word's regex (Otzaria's user regex, word kind), without slashes.
   String? regex;
 
+  /// The index terms [regex] matches ([BookRegex] finds them): searched exactly as
+  /// given, nothing looked up or capped. Null: the search looks them up.
+  List<String>? regexTerms;
+
   /// A negative word: lines holding it are dropped.
   bool? exclude;
 
@@ -1465,6 +1502,7 @@ class WordSpec {
     if (wildcard != null) m['wildcard'] = wildcard;
     if (ftslibGrammar != null) m['ftslib_grammar'] = ftslibGrammar!.toJson();
     if (regex != null) m['regex'] = regex;
+    if (regexTerms != null) m['regex_terms'] = regexTerms;
     if (exclude != null) m['exclude'] = exclude;
     if (phrase != null) m['phrase'] = phrase! < 0 ? 0 : phrase;
     if (gapToNext != null) m['gap_to_next'] = gapToNext! < 0 ? 0 : gapToNext;

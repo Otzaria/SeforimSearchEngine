@@ -385,8 +385,28 @@ fn is_capped(group: &GroupSpec, cap: usize) -> bool {
         GroupSpec::Any { alternatives } => alternatives.iter().any(|g| is_capped(g, cap)),
         GroupSpec::Capped { group, cap } => is_capped(group, *cap),
         GroupSpec::Unmarked { group } | GroupSpec::Lexical { group } => is_capped(group, cap),
+        GroupSpec::Regex { terms: Some(_), .. } => false,
         _ => cap != 0,
     }
+}
+
+/// `request` with the words of a query of several marked as such, when it has one (None: it has
+/// not): Otzaria's word options know whether the word stands alone (its single-word vs phrase
+/// budgets). The negative query is built the same way (Otzaria builds it with the positive's
+/// builder): its words are phrase words when it has several.
+fn as_phrase_words(request: &SearchRequest) -> Option<SearchRequest> {
+    let has_negative = request.exclude.as_ref().is_some_and(|e| e.groups.len() > 1);
+    if request.groups.len() < 2 && !has_negative {
+        return None;
+    }
+    let mut request = request.clone();
+    if request.groups.len() > 1 {
+        request.groups.iter_mut().for_each(mark_phrase_word);
+    }
+    if let Some(e) = request.exclude.as_mut().filter(|_| has_negative) {
+        e.groups.iter_mut().for_each(mark_phrase_word);
+    }
+    Some(request)
 }
 
 /// A weight as a query and as its weight: the queries that hold it share its
@@ -490,6 +510,8 @@ pub struct SearchResult {
     counted: Option<HitCounts>,
     /// `SearchRequest::max_hits`: the most hits kept (None = every hit).
     max_hits: Option<u64>,
+    /// `max_hits` does not cut it: a line regex in one book.
+    keeps_every_hit: bool,
     /// The stream ended with this error (None: it did not fail): every
     /// later pull returns it again and the result never reads as complete.
     failed: Option<Error>,
@@ -576,6 +598,7 @@ impl SearchResult {
             out_of_key: 0,
             counted: None,
             max_hits: None,
+            keeps_every_hit: false,
             failed: None,
         }
     }
@@ -765,9 +788,9 @@ impl SearchResult {
     }
 
     /// `SearchRequest::max_hits`: keeps at most `max` hits from here on
-    /// (the hits already in included).
+    /// (the hits already in included), save for a result that keeps them all.
     pub(crate) fn set_max_hits(&mut self, max: Option<u64>) {
-        self.max_hits = max;
+        self.max_hits = max.filter(|_| !self.keeps_every_hit);
         self.cut_to_max_hits();
     }
 
@@ -807,7 +830,7 @@ impl SearchResult {
     }
 
     /// A declined search: no hit, [`declined`](Self::declined) set.
-    fn declined_with(session: SnippetSession, notices: Vec<String>) -> SearchResult {
+    pub(crate) fn declined_with(session: SnippetSession, notices: Vec<String>) -> SearchResult {
         let mut r = SearchResult::new(Vec::new(), session).with_notices(notices);
         r.declined = true;
         r.truncated = true;
@@ -823,7 +846,13 @@ impl SearchResult {
         self.declined
     }
 
-    fn with_truncated(mut self, truncated: bool) -> SearchResult {
+    /// `every`: `max_hits` is not to cut it.
+    pub(crate) fn keeping_every_hit(mut self, every: bool) -> SearchResult {
+        self.keeps_every_hit = every;
+        self
+    }
+
+    pub(crate) fn with_truncated(mut self, truncated: bool) -> SearchResult {
         self.truncated = truncated;
         self
     }
@@ -1219,6 +1248,22 @@ impl HitScope {
     /// The check reads the hit's position (position ranges).
     fn reads_position(&self) -> bool {
         !matches!(self.positions, Positions::Any) || self.skip.is_some()
+    }
+
+    /// It with the line after each of its ranges (where a match over two lines may end).
+    pub(crate) fn with_next_lines(&self) -> HitScope {
+        let longer = |ranges: &[(u64, u64)]| apart(ranges.iter().map(|&(first, last)| (first, last.saturating_add(1))));
+        let positions = match &self.positions {
+            Positions::Any => Positions::Any,
+            Positions::In(ranges) => Positions::In(longer(ranges)),
+            Positions::OfBooks(by) => Positions::OfBooks(Arc::new(by.iter().map(|(&book, own)| (book, longer(own))).collect())),
+        };
+        HitScope { books: self.books.clone(), skip: None, positions }
+    }
+
+    /// The books it is limited to (None: by positions alone).
+    pub(crate) fn books(&self) -> Option<&std::collections::HashSet<u64>> {
+        self.books.as_ref()
     }
 
     /// The position ranges, each with the book it is of (None: any book's lines).
@@ -1662,16 +1707,31 @@ struct Walk<'a> {
     decline: bool,
     /// `SearchRequest::cap_in_scope`: the scope the caps count terms in, and
     /// its doc ranges per segment (for the FM sidecar's candidates).
-    scope: Option<&'a (tantivy::query::TermScope, Arc<std::collections::HashMap<tantivy::index::SegmentId, Vec<(DocId, DocId)>>>)>,
+    scope: Option<&'a CapScope>,
+}
+
+/// A scope the expansion caps count terms in, and its doc ranges per segment.
+pub(crate) type CapScope =
+    (tantivy::query::TermScope, Arc<std::collections::HashMap<tantivy::index::SegmentId, Vec<(DocId, DocId)>>>);
+
+/// The plain words of `request` (no user regex among their forms) that every line it matches, or
+/// looks for its excluded words in, holds; none when a match may do without one in its line.
+pub(crate) fn plain_words(request: &SearchRequest) -> Vec<&GroupSpec> {
+    let is_one_line = !request.cross_line && !request.same_section && request.exclude.as_ref().is_none_or(|e| !e.same_section);
+    let needs_all = request.phrase_alternatives.is_empty() && request.min_groups.is_none_or(|min| min >= request.groups.len());
+    if !is_one_line || !needs_all {
+        return Vec::new();
+    }
+    request.groups.iter().filter(|group| group.regexes().is_empty()).collect()
 }
 
 /// What a search reads (see [`LineIndex::plan`]).
-struct Plan {
+pub(crate) struct Plan {
     /// The index that runs the search when it is not this one.
-    lead: Option<Arc<LineIndex>>,
+    pub(crate) lead: Option<Arc<LineIndex>>,
     /// The other indexes of the union.
-    peers: Vec<Arc<LineIndex>>,
-    request: SearchRequest,
+    pub(crate) peers: Vec<Arc<LineIndex>>,
+    pub(crate) request: SearchRequest,
 }
 
 /// The search's FM sidecar, looked up on first use (issue #30): a search
@@ -2358,7 +2418,13 @@ impl LineIndex {
                 q.set_marked_terms(self.options.keep_marks);
                 Some(Leaf::Fuzzy(walked!(q)))
             }
-            GroupSpec::Regex { pattern, compiled } => {
+            GroupSpec::Regex { terms: Some(terms), .. } => {
+                let terms = terms.0.iter().map(|term| term.clone().into_bytes()).collect();
+                let mut q = ExactTermsQuery::new(field, terms);
+                q.set_matched_terms_sink(sink.clone());
+                Some(Leaf::Exact(q))
+            }
+            GroupSpec::Regex { pattern, compiled, terms: None } => {
                 let mut q = HebrewRegexQuery::of(field, pattern, compiled.as_ref()).map_err(|e| Error::Unsupported(e.to_string()))?;
                 q.set_marked_terms(self.options.keep_marks);
                 Some(Leaf::Regex(walked!(q)))
@@ -2540,6 +2606,123 @@ impl LineIndex {
         found
     }
 
+    /// The lines (a deleted one counts) of the one book `request` is limited to: by its scope (what
+    /// `books`, line and position ranges leave together) naming one book, by catalog positions that
+    /// hold one book's lines alone, or by its word that the scope is one book
+    /// ([`SearchRequest::one_book`]). None: it is not. Only positions without that word cost a read:
+    /// of their lines' `book_id`s, up to the first of another book.
+    pub(crate) fn one_book(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<u64>> {
+        let Some(scope) = HitScope::of(request) else {
+            return Ok(None);
+        };
+        let has_no_place = matches!(scope.positions, Positions::Any);
+        if scope.books.is_none() && has_no_place {
+            return Ok(None);
+        }
+        let is_named = request.one_book || scope.books.as_ref().is_some_and(|books| books.len() <= 1);
+        if !is_named && has_no_place {
+            return Ok(None);
+        }
+        let mut lines = 0;
+        let mut only = None;
+        for segment in searcher.segment_readers() {
+            let ranges = self.scope_doc_ranges(searcher, segment, &scope)?;
+            lines += ranges.iter().map(|&(first, last)| u64::from(last - first) + 1).sum::<u64>();
+            if is_named {
+                continue;
+            }
+            let book_ids = crate::index::lines::fast_u64(segment, self.fields.book_id)?;
+            let alive = segment.alive_bitset();
+            let docs = ranges.into_iter().flat_map(|(first, last)| first..=last);
+            for doc in docs.filter(|&doc| alive.is_none_or(|alive| alive.is_alive(doc))) {
+                let book = book_ids.first(doc);
+                if scope.books.as_ref().is_some_and(|books| book.is_none_or(|book| !books.contains(&book))) {
+                    continue;
+                }
+                if *only.get_or_insert(book) != book {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(lines))
+    }
+
+    /// `request` as its user regexes are searched (None: as it is). `is_stale`: the terms it was
+    /// given are not used (`SearchRequest::regex_terms_stamp`). In one book a regex has no cap: with
+    /// no terms given ([`BookRegex`](crate::BookRegex)) it is looked up in the whole dictionary,
+    /// whatever that costs.
+    fn with_book_regexes(&self, request: &SearchRequest, searcher: &tantivy::Searcher, is_stale: bool) -> Result<Option<SearchRequest>> {
+        let regexes = request.regexes();
+        let is_walked = |regex: &&GroupSpec| is_stale || matches!(regex, GroupSpec::Regex { terms: None, .. });
+        if !regexes.iter().any(is_walked) {
+            return Ok(None);
+        }
+        let in_one_book = self.one_book(searcher, request)?.is_some();
+        if !is_stale && !in_one_book {
+            return Ok(None);
+        }
+        let mut own = request.clone();
+        if is_stale {
+            own.drop_regex_terms();
+        }
+        if in_one_book {
+            own.uncap_regexes();
+        }
+        Ok(Some(own))
+    }
+
+    /// The lines that hold every one of `request`'s [`plain_words`]; None when it has no such word.
+    /// (The search expands these words again: it needs each one's forms, their match tiers and its
+    /// own cap report, which the request it is given has no place for.)
+    pub(crate) fn plain_word_lines(
+        &self,
+        request: &SearchRequest,
+        peers: &[Arc<LineIndex>],
+        searcher: &tantivy::Searcher,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<Box<dyn Query>>> {
+        if plain_words(request).is_empty() {
+            return Ok(None);
+        }
+        let phrase = as_phrase_words(request);
+        let request = phrase.as_ref().unwrap_or(request);
+        let fm = FmSlot::new(self, peers, cancel);
+        let cap_scope = self.cap_scope(searcher, request)?;
+        let walk = Walk {
+            fm: &fm,
+            cap: request.max_expanded_terms,
+            cancel,
+            decline: request.decline_over_cap,
+            scope: cap_scope.as_ref(),
+        };
+        let mut words: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for group in plain_words(request) {
+            // (None: a word that cannot be searched limits nothing)
+            if let Some(query) = self.group_query(group, &MatchedTermsSink::new(), searcher, walk)? {
+                words.push((Occur::Must, query));
+            }
+        }
+        Ok((!words.is_empty()).then(|| Box::new(BooleanQuery::new(words)) as Box<dyn Query>))
+    }
+
+    /// Where the expansion caps of `request` count terms (`SearchRequest::cap_in_scope`; None:
+    /// everywhere), also as each segment's docs.
+    pub(crate) fn cap_scope(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<CapScope>> {
+        let Some(scope) = HitScope::of(request).filter(|_| request.cap_in_scope) else {
+            return Ok(None);
+        };
+        let mut ranges = std::collections::HashMap::new();
+        for segment in searcher.segment_readers() {
+            ranges.insert(segment.segment_id(), self.scope_doc_ranges(searcher, segment, &scope)?);
+        }
+        let ranges = Arc::new(ranges);
+        let of = ranges.clone();
+        let term_scope = tantivy::query::TermScope(Arc::new(move |segment: &SegmentReader| {
+            Ok(Some(of.get(&segment.segment_id()).cloned().unwrap_or_default()))
+        }));
+        Ok(Some((term_scope, ranges)))
+    }
+
     /// The exact terms for a group the sidecar can expand (a leading-`*`
     /// wildcard of FtsLib's FM shape, an open-letter word, a substring),
     /// verified and capped
@@ -2718,7 +2901,7 @@ impl LineIndex {
         let token = cancel.clone();
         // (a list of `max_hits` needs one hit more, to know that there is one)
         let whole = request.max_hits.is_none_or(|max| max >= streamed_hits::FIRST_CHUNK as u64);
-        let mut result = self.search_unstamped(request, peers, whole, cancel)?;
+        let mut result = self.search_unstamped(request, peers, whole, &stamp, cancel)?;
         result.order_stamp = stamp;
         result.set_max_hits(request.max_hits);
         // a streamed search (an index with positions) is complete on return
@@ -2754,7 +2937,7 @@ impl LineIndex {
             return Err(Error::StaleResume);
         }
         let token = cancel.clone();
-        let mut result = self.search_unstamped(request, peers, false, cancel)?;
+        let mut result = self.search_unstamped(request, peers, false, &stamp, cancel)?;
         result.order_stamp = stamp;
         result.set_max_hits(request.max_hits);
         result.pull(1, None)?;
@@ -2846,7 +3029,7 @@ impl LineIndex {
     /// `Own` reads this index alone, `Peers` the peers (this index too when
     /// its rules make it one): without that, the first peer leads and the
     /// rest are its peers.
-    fn plan(&self, request: &SearchRequest) -> Result<Plan> {
+    pub(crate) fn plan(&self, request: &SearchRequest) -> Result<Plan> {
         use crate::index::lines::Sources;
         let attached = self.peers();
         let (lead, peers) = match request.sources {
@@ -2880,7 +3063,7 @@ impl LineIndex {
     /// then each peer's), pinned on the calling thread until the returned
     /// pins drop, so the search reads exactly the snapshots the stamp names
     /// (not the last commit on disk, which another handle may have moved).
-    fn order_stamp_for(&self, peers: &[Arc<LineIndex>]) -> Result<(String, Vec<crate::index::lines::Pin>)> {
+    pub(crate) fn order_stamp_for(&self, peers: &[Arc<LineIndex>]) -> Result<(String, Vec<crate::index::lines::Pin>)> {
         let mut pins = Vec::with_capacity(peers.len() + 1);
         let mut stamp = String::new();
         for (k, ix) in std::iter::once(self).chain(peers.iter().map(|p| p.as_ref())).enumerate() {
@@ -2910,12 +3093,13 @@ impl LineIndex {
     }
 
     /// `whole`: more hits than a relevance order's first places are taken at once, so it does not
-    /// look for these alone.
+    /// look for these alone. `stamp`: the state of the index it reads ([`Self::order_stamp_for`]).
     fn search_unstamped(
         &self,
         request: &SearchRequest,
         peers: &[Arc<LineIndex>],
         whole: bool,
+        stamp: &str,
         cancel: Option<CancelToken>,
     ) -> Result<SearchResult> {
         CancelToken::check(cancel.as_ref())?;
@@ -2924,25 +3108,14 @@ impl LineIndex {
             return self.line_regex_search(pattern, request, peers, cancel);
         }
         self.check_vocalized(request)?;
-        // Otzaria's word options know whether the word stands alone (its
-        // single-word vs phrase budgets): mark the words of a multi-word query.
-        // The negative query is built the same way (Otzaria builds it with
-        // the positive's builder): its words are phrase words when it has several.
-        let phrase;
-        let negative_phrase = request.exclude.as_ref().is_some_and(|e| e.groups.len() > 1);
-        let request = if request.groups.len() > 1 || negative_phrase {
-            let mut r = request.clone();
-            if r.groups.len() > 1 {
-                r.groups.iter_mut().for_each(mark_phrase_word);
-            }
-            if let Some(e) = r.exclude.as_mut().filter(|e| e.groups.len() > 1) {
-                e.groups.iter_mut().for_each(mark_phrase_word);
-            }
-            phrase = r;
-            &phrase
-        } else {
-            request
-        };
+        let is_stale = |of: &String| *of != crate::search::_book_regex::terms_stamp(stamp, request);
+        let has_stale_terms = request.regex_terms_stamp.as_ref().is_some_and(is_stale);
+        let phrase = as_phrase_words(request);
+        let request = phrase.as_ref().unwrap_or(request);
+        let fm = FmSlot::new(self, peers, cancel.as_ref());
+        let searcher = fm.searcher()?;
+        let own_regexes = self.with_book_regexes(request, &searcher, has_stale_terms)?;
+        let request = own_regexes.as_ref().unwrap_or(request);
         let keep_marks = self.options.keep_marks;
         let locator = if keep_marks {
             SnippetWindowLocator::keeping_marks(request.context_words)
@@ -3003,24 +3176,8 @@ impl LineIndex {
             session.max_word_distance = usize::MAX;
         }
 
-        let fm = FmSlot::new(self, peers, cancel.as_ref());
-        let searcher = fm.searcher()?;
         // NE-013: the caps count only terms with a line in the book filter / position ranges
-        let cap_scope = match HitScope::of(request) {
-            Some(scope) if request.cap_in_scope => {
-                let mut ranges = std::collections::HashMap::new();
-                for segment in searcher.segment_readers() {
-                    ranges.insert(segment.segment_id(), self.scope_doc_ranges(&searcher, segment, &scope)?);
-                }
-                let ranges = Arc::new(ranges);
-                let of = ranges.clone();
-                let term_scope = tantivy::query::TermScope(Arc::new(move |segment: &SegmentReader| {
-                    Ok(Some(of.get(&segment.segment_id()).cloned().unwrap_or_default()))
-                }));
-                Some((term_scope, ranges))
-            }
-            _ => None,
-        };
+        let cap_scope = self.cap_scope(&searcher, request)?;
         let walk = Walk {
             fm: &fm,
             cap: request.max_expanded_terms,
@@ -3065,6 +3222,8 @@ impl LineIndex {
             cancel: cancel.as_ref(),
         };
 
+        // The main query's posting lists, when it is a span query: the score reads the same.
+        let mut main_lists = None;
         let main_query: Option<Box<dyn Query>> = if section {
             // Same-section scope: the hits are the lines holding a word in the
             // sections that hold all (or `min`) of the words.
@@ -3099,8 +3258,10 @@ impl LineIndex {
                     Proximity::Ordered { gaps } => (gaps.clone(), None),
                     Proximity::AnyOrder { max_span } => (Vec::new(), Some(*max_span)),
                 };
-                self.span_query(&request.groups, &gaps, true, window, &searcher, walk, &mut sinks)?
-                    .map(|q| Box::new(q) as Box<dyn Query>)
+                self.span_query(&request.groups, &gaps, true, window, &searcher, walk, &mut sinks)?.map(|q| {
+                    main_lists = Some(q.term_lists());
+                    Box::new(q) as Box<dyn Query>
+                })
             } else {
                 // Without positions: every group present; the locator
                 // validates the rule on the text. All groups must search.
@@ -3123,8 +3284,10 @@ impl LineIndex {
             }
         } else if let (Some(gaps), false) = (&request.gaps, partial) {
             // Per-pair spacing: a span query, one slot per group, each gap its own limit.
-            self.span_query(&request.groups, gaps, request.require_ordered, None, &searcher, walk, &mut sinks)?
-                .map(|q| Box::new(q) as Box<dyn Query>)
+            self.span_query(&request.groups, gaps, request.require_ordered, None, &searcher, walk, &mut sinks)?.map(|q| {
+                main_lists = Some(q.term_lists());
+                Box::new(q) as Box<dyn Query>
+            })
         } else {
             // One query + one sink per searchable slot. Rejected wildcards skip
             // their slot (it still counts in original_group_count).
@@ -3168,6 +3331,8 @@ impl LineIndex {
         let mut alternative_groups: Vec<&[GroupSpec]> = Vec::new();
         // each phrase's gaps (`SearchRequest::phrase_alternative_gaps`; None: adjacent)
         let mut alternative_gaps: Vec<Option<Vec<u32>>> = Vec::new();
+        // each phrase's posting lists, when it is a span query
+        let mut alternative_lists = Vec::new();
         for (n, phrase) in request.phrase_alternatives.iter().enumerate() {
             if phrase.is_empty() {
                 continue;
@@ -3186,10 +3351,13 @@ impl LineIndex {
                 _ => None,
             };
             let mut alt_sinks = Vec::new();
+            let mut alt_lists = None;
             let q: Option<Box<dyn Query>> = if self.options.positions && phrase.len() > 1 {
                 let gaps = own_gaps.clone().unwrap_or_else(|| vec![0; phrase.len() - 1]);
-                self.span_query(phrase, &gaps, true, None, &searcher, walk, &mut alt_sinks)?
-                    .map(|q| Box::new(q) as Box<dyn Query>)
+                self.span_query(phrase, &gaps, true, None, &searcher, walk, &mut alt_sinks)?.map(|q| {
+                    alt_lists = Some(q.term_lists());
+                    Box::new(q) as Box<dyn Query>
+                })
             } else {
                 let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
                 let mut complete = true;
@@ -3210,6 +3378,7 @@ impl LineIndex {
                 alternatives.push((alt_sinks, q));
                 alternative_groups.push(phrase.as_slice());
                 alternative_gaps.push(own_gaps);
+                alternative_lists.push(alt_lists);
             }
         }
         // Only a way of two slots or more can cross a line, a word on each side (`_cross_line`
@@ -3813,16 +3982,17 @@ impl LineIndex {
                 },
             });
         }
-        let mut phrase_plans: Vec<(&[GroupSpec], Vec<SlotTerms>)> = Vec::new();
+        let mut phrase_plans: Vec<order::PhrasePlan<'_>> = Vec::new();
         // each phrase matcher's slot terms (cross-line pass)
         let mut phrase_terms: Vec<Vec<SlotTerms>> = Vec::new();
         // each phrase matcher's gaps (cross-line pass)
         let mut phrase_gaps: Vec<Vec<u32>> = Vec::new();
-        for (((alt_sinks, _), groups), own_gaps) in alternatives.iter().zip(&alternative_groups).zip(&alternative_gaps) {
+        let of_alternatives = alternative_groups.iter().zip(&alternative_gaps).zip(alternative_lists);
+        for ((alt_sinks, _), ((groups, own_gaps), lists)) in alternatives.iter().zip(of_alternatives) {
             let terms: Vec<SlotTerms> = alt_sinks.iter().map(slot_terms).collect();
             if terms.iter().all(|g| !g.is_empty()) {
                 if relevance {
-                    phrase_plans.push((groups, terms.clone()));
+                    phrase_plans.push((groups, terms.clone(), lists));
                 }
                 let gaps = own_gaps.clone().unwrap_or_else(|| vec![0; terms.len().saturating_sub(1)]);
                 session.matchers.push(Matcher {
@@ -4109,6 +4279,7 @@ impl LineIndex {
                     shape,
                     slots: main_slots,
                     terms: main_terms,
+                    lists: main_lists,
                 }),
                 main_membership: match &main_membership {
                     Some(q) => Some(Arc::from(q.weight(tantivy::query::EnableScoring::disabled_from_searcher(&searcher))?)),
