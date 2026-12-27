@@ -13,7 +13,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use seforim_engine::{GroupSpec, LineIndex, ResultsOrder, SearchRequest, WalkOptionsSpec};
+use seforim_engine::{
+    GroupSpec, LineIndex, ProximitySpec, ResultsOrder, SearchRequest, WalkOptionsSpec,
+};
 
 struct Counted;
 
@@ -139,6 +141,27 @@ fn queries() -> Vec<(String, SearchRequest)> {
     all.push((
         "wildcard, 3 words".into(),
         of(vec![wildcard("מש*"), wildcard("קב*"), wildcard("תור*")]),
+    ));
+    let ranked = |groups: Vec<GroupSpec>, proximity: Option<ProximitySpec>| SearchRequest {
+        order: ResultsOrder::Relevance,
+        proximity,
+        ..of(groups)
+    };
+    // few of the common word's lines hold a hit
+    all.push((
+        "a misspelt word and a common one, fuzzy distance 1, by relevance".into(),
+        ranked(vec![near("מתוניים", 1), near("אמר", 1)], None),
+    ));
+    all.push((
+        "a word many lines hold, by relevance".into(),
+        ranked(vec![exact("אמר")], None),
+    ));
+    all.push((
+        "two common words side by side, by relevance".into(),
+        ranked(
+            vec![exact("אמר"), exact("רבי")],
+            Some(ProximitySpec::Ordered { gaps: vec![0] }),
+        ),
     ));
     all
 }

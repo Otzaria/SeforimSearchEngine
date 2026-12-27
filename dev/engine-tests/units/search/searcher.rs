@@ -4098,8 +4098,7 @@ fn a_search_in_one_book_reads_that_book_alone() {
     }
     assert_eq!(visits[0], visits[1]);
 
-    // Relevance order past its first places: a scan for them ends when they are taken (every hit
-    // scores alike here), and one of the searched book alone reads every hit.
+    // Relevance order: a search of one book reads that book's hits, once.
     const LONG: u64 = 1500;
     let dir = tempfile::tempdir().unwrap();
     let docs: Vec<LineDoc> =
@@ -4112,8 +4111,19 @@ fn a_search_in_one_book_reads_that_book_alone() {
         let r = index.search_options(&limited).unwrap();
         let ids: Vec<u64> = r.hits.iter().map(|h| h.line_id).collect();
         assert_eq!(ids, (book * LONG..(book + 1) * LONG).collect::<Vec<_>>());
-        assert_eq!(index.docs_visited() - visited, 1024 + LONG, "read in book {book} alone");
-        assert_eq!(index.hits_read() - taken, 1024 + LONG);
+        // (every hit is asked for at once: no scan for the first places before)
+        assert_eq!(index.docs_visited() - visited, LONG, "read in book {book} alone");
+        assert_eq!(index.hits_read() - taken, LONG);
+
+        // a page alone: the scan ends when the first places are taken (every hit scores alike
+        // here); past them every hit is read, once
+        let visited = index.docs_visited();
+        let mut paged = index.search_options_streaming(&limited, None).unwrap();
+        paged.pull(50, None).unwrap();
+        assert_eq!(index.docs_visited() - visited, 1024);
+        paged.pull(usize::MAX, None).unwrap();
+        assert_eq!(index.docs_visited() - visited, 1024 + LONG);
+        assert_eq!(paged.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), ids);
     }
 }
 
@@ -4205,7 +4215,7 @@ fn a_words_scorer_reads_nothing_up_to_its_first_hit() {
     };
     let docs: Vec<LineDoc> = (0..1000).map(|i| xline(i, 1, &text(i), false)).collect();
     let dir = tempfile::tempdir().unwrap();
-    let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &docs);
+    let index = build_one_segment(dir.path(), IndexOptions { positions: true, keep_marks: false }, &docs);
     let searcher = index.reader().unwrap().searcher();
     let word = |word: &str| -> Box<dyn Query> {
         let term = tantivy::Term::from_field_text(index.fields().text, word);
