@@ -15,10 +15,11 @@ use std::hash::{Hash, Hasher};
 
 use rustc_hash::{FxHashSet, FxHasher};
 use tantivy::columnar::Column;
-use tantivy::query::{EnableScoring, Scorer, Weight};
-use tantivy::{DocId, DocSet, Searcher, TERMINATED};
+use tantivy::query::{EnableScoring, Query};
+use tantivy::{DocId, Searcher};
 
 use crate::index::lines::fast_u64;
+use crate::search::_regex::line::library::FEW_LINES;
 use crate::search::_same_section::{self as same_section, DocRanges};
 use crate::search::options::RegexTerms;
 use crate::search::searcher::pool::{parallel, search_pool, PARALLEL_MIN_BYTES};
@@ -123,7 +124,27 @@ impl LineIndex {
         let Some(book_lines) = index.one_book(&searcher, request)? else {
             return Ok(None);
         };
-        let found = index.walk_for_book(&words, &searcher, book_lines, cancel.as_ref())?;
+        let ranges = index.regex_ranges(&searcher, request)?;
+        let walk = |words: &[RegexWord], lines: u64| {
+            index.walk_for_book(words, &searcher, lines, &ranges, cancel.as_ref())
+        };
+        // the lines whose texts tell the words: the book's, or those of its plain words, which are
+        // looked for only when a short walk is not enough
+        let mut plain = None;
+        let has_plain = !plain_words(request).is_empty();
+        let mut found = walk(&words, if has_plain { FEW_LINES } else { book_lines })?;
+        if has_plain && found.len() < words.len() {
+            let query = index.plain_word_lines(request, &plan.peers, &searcher, cancel.as_ref())?;
+            plain = query
+                .map(|query| docs_of(query.as_ref(), &searcher, &ranges, cancel.as_ref()))
+                .transpose()?;
+            let lines = plain.as_ref().map_or(book_lines, |docs| {
+                docs.iter().map(|docs| docs.len() as u64).sum()
+            });
+            if lines > FEW_LINES {
+                found.extend(walk(&words[found.len()..], lines)?);
+            }
+        }
         let walked = found.len();
         let mut terms: Vec<BTreeSet<String>> = Vec::with_capacity(words.len());
         for found in found {
@@ -133,12 +154,8 @@ impl LineIndex {
         }
         terms.resize(words.len(), BTreeSet::new());
         let lines = if walked < words.len() {
-            let plain = index.plain_word_lines(request, &plan.peers, &searcher, cancel.as_ref())?;
-            let plain = plain
-                .map(|query| query.weight(EnableScoring::disabled_from_searcher(&searcher)))
-                .transpose()?;
             Some(BookLines {
-                ranges: index.regex_ranges(&searcher, request)?,
+                ranges,
                 index: (index.fields.book_id, index.fields.line_id),
                 searcher,
                 books: HitScope::of(request).and_then(|scope| scope.books().cloned()),
@@ -196,6 +213,40 @@ impl LineIndex {
     }
 }
 
+/// The docs of `query` in `ranges`, per segment.
+fn docs_of(
+    query: &dyn Query,
+    searcher: &Searcher,
+    ranges: &[DocRanges],
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<Vec<DocId>>> {
+    let weight = query.weight(EnableScoring::disabled_from_searcher(searcher))?;
+    let mut found = Vec::with_capacity(ranges.len());
+    for (segment, ranges) in searcher.segment_readers().iter().zip(ranges) {
+        CancelToken::check(cancel)?;
+        let mut docs = Vec::new();
+        if !ranges.is_empty() {
+            let mut scorer = search_pool().install(|| weight.scorer(segment, 1.0))?;
+            for &(first, last) in ranges {
+                if scorer.doc() < first {
+                    scorer.seek(first);
+                }
+                while scorer.doc() <= last {
+                    docs.push(scorer.doc());
+                    if docs.len() % 4096 == 0 {
+                        CancelToken::check(cancel)?;
+                    }
+                    scorer.advance();
+                }
+            }
+        }
+        found.push(docs);
+    }
+    // (a cancelled scorer ends early)
+    CancelToken::check(cancel)?;
+    Ok(found)
+}
+
 /// The live lines of the scope, read as they are asked for.
 struct BookLines {
     searcher: Searcher,
@@ -205,8 +256,8 @@ struct BookLines {
     books: Option<HashSet<u64>>,
     /// Per segment, ascending and apart.
     ranges: Vec<DocRanges>,
-    /// Only the lines of this (`LineIndex::plain_word_lines`).
-    plain: Option<Box<dyn Weight>>,
+    /// Only these docs, per segment: the lines that hold the plain words.
+    plain: Option<Vec<Vec<DocId>>>,
     /// The segment read now.
     segment: usize,
     open: Option<OpenSegment>,
@@ -215,7 +266,6 @@ struct BookLines {
 struct OpenSegment {
     book_ids: Column<u64>,
     line_ids: Column<u64>,
-    plain: Option<Box<dyn Scorer>>,
     /// The first doc not looked at.
     next: DocId,
 }
@@ -231,16 +281,15 @@ impl BookLines {
                 Some(segment) => segment,
                 closed => {
                     CancelToken::check(cancel)?;
-                    let plain = self.plain.as_ref().map(|plain| plain.scorer(reader, 1.0));
                     closed.insert(OpenSegment {
                         book_ids: fast_u64(reader, self.index.0)?,
                         line_ids: fast_u64(reader, self.index.1)?,
-                        plain: plain.transpose()?,
                         next: 0,
                     })
                 }
             };
-            while let Some(doc) = segment.next_in(&self.ranges[self.segment]) {
+            let plain = self.plain.as_ref().map(|plain| &plain[self.segment][..]);
+            while let Some(doc) = segment.next_in(&self.ranges[self.segment], plain) {
                 if ids.len() == max {
                     return Ok(ids);
                 }
@@ -265,26 +314,14 @@ impl BookLines {
 }
 
 impl OpenSegment {
-    /// The next doc in `ranges` that holds the plain words.
-    fn next_in(&mut self, ranges: &[(DocId, DocId)]) -> Option<DocId> {
-        loop {
-            let range = ranges.partition_point(|&(_, last)| last < self.next);
-            self.next = self.next.max(ranges.get(range)?.0);
-            let Some(plain) = &mut self.plain else {
-                return Some(self.next);
-            };
-            let found = match plain.doc() {
-                doc if doc < self.next => plain.seek(self.next),
-                doc => doc,
-            };
-            if found == TERMINATED {
-                return None;
-            }
-            if found == self.next {
-                return Some(found);
-            }
-            self.next = found;
+    /// The next doc in `ranges`, of those of `plain`, which are in them.
+    fn next_in(&self, ranges: &[(DocId, DocId)], plain: Option<&[DocId]>) -> Option<DocId> {
+        if let Some(plain) = plain {
+            let next = plain.partition_point(|&doc| doc < self.next);
+            return plain.get(next).copied();
         }
+        let range = ranges.partition_point(|&(_, last)| last < self.next);
+        Some(self.next.max(ranges.get(range)?.0))
     }
 }
 
@@ -299,7 +336,6 @@ impl BookRegex {
             return Ok(Vec::new());
         };
         let ids = lines.next(max, self.cancel.as_ref())?;
-        // (the plain words' scorers end early when cancelled: not the end of the lines)
         CancelToken::check(self.cancel.as_ref())?;
         if ids.len() < max {
             self.lines = None;

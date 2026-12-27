@@ -1640,11 +1640,14 @@ impl SpanTermSource for AnySource {
 
 /// The lines holding a word of a slot of several alternatives (a ktiv word has up to 40 spellings,
 /// each walked on its own): one union of all their terms, each term's postings opened once. (A
-/// boolean query of the alternatives opens a union for each, on every thread.)
+/// boolean query of the alternatives opens a union for each, on every thread.) Also any word of a
+/// search limited to some docs (`scope`): its postings are read there alone.
 #[derive(Clone)]
-struct AnyQuery {
-    field: tantivy::schema::Field,
-    source: Arc<dyn SpanTermSource>,
+pub(crate) struct AnyQuery {
+    pub(crate) field: tantivy::schema::Field,
+    pub(crate) source: Arc<dyn SpanTermSource>,
+    /// Only these docs are asked for (None: every doc).
+    pub(crate) scope: Option<tantivy::query::TermScope>,
 }
 
 impl std::fmt::Debug for AnyQuery {
@@ -1672,7 +1675,7 @@ impl tantivy::query::Weight for AnyWeight {
     }
 
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
-        let AnyQuery { field, source } = &self.query;
+        let AnyQuery { field, source, scope } = &self.query;
         // every scorer reports the terms (a sink may have been drained since)
         if !source.report_terms(reader)? {
             return Ok(Box::new(tantivy::query::EmptyScorer));
@@ -1681,7 +1684,8 @@ impl tantivy::query::Weight for AnyWeight {
             let infos = source.match_term_infos(reader)?;
             let option = tantivy::schema::IndexRecordOption::Basic;
             let inverted = reader.inverted_index(*field)?;
-            Ok(Some(vec![tantivy::query::TermLists::open(&inverted, &infos, option, reader.max_doc())?]))
+            let docs = tantivy::query::TermScope::docs_of(scope.as_ref(), reader)?;
+            Ok(Some(vec![tantivy::query::TermLists::open_within(&inverted, &infos, option, reader.max_doc(), docs)?]))
         })?;
         let lists = lists.into_iter().flatten().next().expect("one word's lists");
         Ok(Box::new(tantivy::query::ConstScorer::new(tantivy::query::DocUnion::scanning(lists), boost)))
@@ -1708,6 +1712,15 @@ struct Walk<'a> {
     /// `SearchRequest::cap_in_scope`: the scope the caps count terms in, and
     /// its doc ranges per segment (for the FM sidecar's candidates).
     scope: Option<&'a CapScope>,
+    /// The docs the search asks its words for ([`reads_scope_alone`]): their postings are read there
+    /// alone. None: everywhere.
+    docs: Option<&'a tantivy::query::TermScope>,
+}
+
+/// Whether a search of `request` asks its words only for docs of its scope: not where the line after
+/// a hit, or the rest of its section, decides too.
+fn reads_scope_alone(request: &SearchRequest) -> bool {
+    !request.cross_line && !request.same_section && request.exclude.as_ref().is_none_or(|e| !e.same_section)
 }
 
 /// A scope the expansion caps count terms in, and its doc ranges per segment.
@@ -1717,7 +1730,7 @@ pub(crate) type CapScope =
 /// The plain words of `request` (no user regex among their forms) that every line it matches, or
 /// looks for its excluded words in, holds; none when a match may do without one in its line.
 pub(crate) fn plain_words(request: &SearchRequest) -> Vec<&GroupSpec> {
-    let is_one_line = !request.cross_line && !request.same_section && request.exclude.as_ref().is_none_or(|e| !e.same_section);
+    let is_one_line = reads_scope_alone(request);
     let needs_all = request.phrase_alternatives.is_empty() && request.min_groups.is_none_or(|min| min >= request.groups.len());
     if !is_one_line || !needs_all {
         return Vec::new();
@@ -2479,6 +2492,7 @@ impl LineIndex {
         let mut span = span.expect("at least one group");
         span.set_ordered(ordered);
         span.set_window(window);
+        span.set_doc_scope(walk.docs.cloned());
         Ok(Some(span))
     }
 
@@ -2497,9 +2511,10 @@ impl LineIndex {
             }
             GroupSpec::Capped { group, cap } => self.group_query(group, sink, searcher, Walk { cap: *cap, ..walk })?,
             // one list of docs for the word, not one per alternative (issue #75)
-            GroupSpec::Any { .. } => self
-                .group_slot(group, sink, searcher, walk)?
-                .map(|source| Box::new(AnyQuery { field: self.fields.text, source }) as Box<dyn Query>),
+            _ if walk.docs.is_some() || matches!(group, GroupSpec::Any { .. }) => {
+                let (field, scope) = (self.fields.text, walk.docs.cloned());
+                self.group_slot(group, sink, searcher, walk)?.map(|source| Box::new(AnyQuery { field, source, scope }) as Box<dyn Query>)
+            }
             _ => self.leaf(group, sink, searcher, walk)?.map(Leaf::query),
         })
     }
@@ -2687,13 +2702,15 @@ impl LineIndex {
         let phrase = as_phrase_words(request);
         let request = phrase.as_ref().unwrap_or(request);
         let fm = FmSlot::new(self, peers, cancel);
-        let cap_scope = self.cap_scope(searcher, request)?;
+        let scope = self.docs_in_scope(searcher, request)?;
         let walk = Walk {
             fm: &fm,
             cap: request.max_expanded_terms,
             cancel,
             decline: request.decline_over_cap,
-            scope: cap_scope.as_ref(),
+            scope: scope.as_ref().filter(|_| request.cap_in_scope),
+            // (every plain word is in the hit's own line, `plain_words`)
+            docs: scope.as_ref().map(|(docs, _)| docs),
         };
         let mut words: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for group in plain_words(request) {
@@ -2705,10 +2722,10 @@ impl LineIndex {
         Ok((!words.is_empty()).then(|| Box::new(BooleanQuery::new(words)) as Box<dyn Query>))
     }
 
-    /// Where the expansion caps of `request` count terms (`SearchRequest::cap_in_scope`; None:
-    /// everywhere), also as each segment's docs.
-    pub(crate) fn cap_scope(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<CapScope>> {
-        let Some(scope) = HitScope::of(request).filter(|_| request.cap_in_scope) else {
+    /// The docs of `request`'s books and positions (None: every doc), also by segment: there its
+    /// words' postings are read, and its expansion caps count terms (`SearchRequest::cap_in_scope`).
+    pub(crate) fn docs_in_scope(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<CapScope>> {
+        let Some(scope) = HitScope::of(request) else {
             return Ok(None);
         };
         let mut ranges = std::collections::HashMap::new();
@@ -3177,13 +3194,14 @@ impl LineIndex {
         }
 
         // NE-013: the caps count only terms with a line in the book filter / position ranges
-        let cap_scope = self.cap_scope(&searcher, request)?;
+        let scope = self.docs_in_scope(&searcher, request)?;
         let walk = Walk {
             fm: &fm,
             cap: request.max_expanded_terms,
             cancel: cancel.as_ref(),
             decline: request.decline_over_cap,
-            scope: cap_scope.as_ref(),
+            scope: scope.as_ref().filter(|_| request.cap_in_scope),
+            docs: scope.as_ref().filter(|_| reads_scope_alone(request)).map(|(docs, _)| docs),
         };
         if self.substring_declined(request, &fm)? {
             let notices = if fm.unusable() {
@@ -4271,6 +4289,7 @@ impl LineIndex {
             let main_slots_len = main_slots.len();
             let plan = order::ScorePlan {
                 field: self.fields.text,
+                scope: walk.docs.cloned(),
                 vocalized: request.vocalized,
                 marked_terms: keep_marks,
                 lexical_fuzzy: request.lexical_fuzzy,

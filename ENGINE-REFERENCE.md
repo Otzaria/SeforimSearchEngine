@@ -1825,7 +1825,8 @@ way: every query, collector and statistic sees one index with more segments.
   - Relevance scan (`engine/src/search/_ranked_scan.rs`; issue #72): the hits are
     scored as the query's scorers find them, clause by clause, by the tantivy fork's
     `PrunedScan` (`query/pruned_scan.rs`). Each clause (`order.rs`, `PartKind`) knows
-    the most it can add. Once 1,024 places are taken and 2,048 hits found, only the lines of
+    the most it can add. Once 1,024 places are taken and 2,048 hits found (or the last place scores
+    the most a hit can: no later hit can take one, and the scan ends there), only the lines of
     the clauses that can still beat the last place are looked at (or the query's own, where it
     holds fewer), the filters and the clauses that
     read positions come last, and a line is given up as soon as the rest can't reach a
@@ -1849,8 +1850,8 @@ way: every query, collector and statistic sees one index with more segments.
     and its score, 12 bytes, sorted in place per segment, its base books' hits apart from the
     others'; the segments are merged, and a hit's line, book and position read, as the reader
     takes them. The scan for the first places keeps the hits it scores in
-    the same 12 bytes as long as it passed none over, per segment and group (`Candidates::known`):
-    the complete order reads the others alone. So a search with at most 2,048 in-line hits, and
+    the same 12 bytes up to the first it passed over, or up to where it ended, per segment and group
+    (`Candidates::known`, `ReadUpTo`): the complete order goes on from there. So a search with at most 2,048 in-line hits, and
     one whose scores never let a hit be passed over (an ordered phrase: BM25 does not reach its
     bound), scores each hit once; its 12 bytes a hit are then held from the first page on. A clause every hit of the main query holds (a word's all matched
     terms, when all the words are needed) is a constant and opens no posting list. Every hit is read before the first
@@ -4075,14 +4076,29 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   given for an index are not used).
 - **Under the cap a line pattern's fixed text** keeps the whole word always (nothing that holds it
   is as short), then the shortest: `[ו]אמר` (the term ואמר) is among the first for `/אמר לו$/`. A
-  text at a word's start (`/ אמר\S*/`) takes first the words where a quote follows it. For a text
-  open at its start that order would read the whole dictionary, so it stays shortest first, with the
-  FM sidecar too (both give the same terms).
-- **Known deficiency: relevance reads a segment twice when a reader goes past the first places.**
-  When the places are taken in the middle of a segment, what the first scan read there is dropped
-  (`SectionRead::known` None) and `CompleteOrder::every_hit` reads the segment from its start, its
-  lists opened again: they are let go before page one is given, since a host may stay there. Plan:
-  the second scan reads only what the first left.
+  text at a word's start (`/ אמר\S*/`) takes first the words where a quote follows it. These are
+  walks of their own (`TextEdge`: the text alone, a quote after it, a letter after it) that share the
+  cap, each shortest first and over when the cap is full, so none goes over every word the text
+  begins. For a text open at its start that order would read the whole dictionary, so it stays
+  shortest first, with the FM sidecar too (both give the same terms). A word whose matches are all
+  of one length (`[א-ת]{9}`) has no shortest: the dictionary is walked once, in parallel, and the
+  terms in the most lines are kept.
+- **A line pattern's open word is asked last** (`_line_shape.rs`, `BroadScorer`): of an atom in over
+  64 lists with 16 times the postings of the rarest atom, only the positions in the lines the
+  other atoms leave (their distances checked) are read, in batches of 128 lines and more. Atoms of
+  the same terms share one reader. The candidates are the same. Tests
+  `line_regex_candidates_hold_every_match_with_broad_words`, `dev/engine-tests/regex_work.rs` (what
+  is walked and read, on a library and on one four times its size).
+- **In one book the posting lists are read there alone**: the scope's docs in each segment go to
+  `TermLists::open_within` (words, phrases, line shapes, scores), which decodes the blocks in that
+  range and leaves out lists with nothing there. (A term's dictionary entry and the skip data of a
+  list of 128 lines or more are still read for each.) `_book_regex.rs` first tries a walk worth 64
+  lines; when that is not enough, the lines that hold the request's plain words, read once, are the
+  budget; and it gives only the terms that occur in the book.
+- **Known deficiency: relevance reads part of a segment twice when a reader goes past the first
+  places** and hits were passed over: `CompleteOrder::every_hit` goes on from the first of these,
+  so it reads again those the first scan scored after it, its lists opened again: they are let go
+  before page one is given, since a host may stay there.
 - **Known deficiency: a phrase's positions are read twice by relevance.** `SpanScorer` reads them to
   find a hit, `PhraseScorer` / `Part::Span` again to score it (the lists are shared since #72). Plan:
   (1) tantivy: `ScoreClause::score` also gets the query's current positions per slot, through a

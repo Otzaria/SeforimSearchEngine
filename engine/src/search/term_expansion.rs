@@ -441,7 +441,7 @@ use crate::tokenizer::character_classifier::is_term_quote_byte;
 
 /// Wraps `A`: accepts a term `A` accepts as written or without its quotes.
 /// With `enabled == false` it is `A` itself.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct QuoteFree<A> {
     inner: A,
     enabled: bool,

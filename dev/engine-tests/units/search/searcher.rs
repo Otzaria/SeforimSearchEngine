@@ -4115,8 +4115,9 @@ fn a_search_in_one_book_reads_that_book_alone() {
         assert_eq!(index.docs_visited() - visited, LONG, "read in book {book} alone");
         assert_eq!(index.hits_read() - taken, LONG);
 
-        // a list cut within the first places reads no more than twice as many hits as these
-        for (max_hits, read) in [(10, 2048), (1023, 2048), (1024, LONG)] {
+        // a list cut within the first places reads no more than these (every hit scores alike here,
+        // the most there is: no later one can take a place)
+        for (max_hits, read) in [(10, 1024), (1023, 1024), (1024, LONG)] {
             let visited = index.docs_visited();
             let cut = index.search_options(&SearchOptions { max_hits: Some(max_hits), ..limited.clone() }).unwrap();
             let got: Vec<u64> = cut.hits.iter().map(|h| h.line_id).collect();
@@ -4127,14 +4128,14 @@ fn a_search_in_one_book_reads_that_book_alone() {
             assert_eq!(index.docs_visited() - visited, read, "at most {max_hits} hits");
         }
 
-        // a page alone: the scan ends when the first places are taken and as many more hits found
-        // (every hit scores alike here); past them every hit is read, once
+        // a page alone: the scan ends when the first places are taken, and goes on from there for a
+        // reader past them: every hit is read once
         let visited = index.docs_visited();
         let mut paged = index.search_options_streaming(&limited, None).unwrap();
         paged.pull(50, None).unwrap();
-        assert_eq!(index.docs_visited() - visited, 2048);
+        assert_eq!(index.docs_visited() - visited, 1024);
         paged.pull(usize::MAX, None).unwrap();
-        assert_eq!(index.docs_visited() - visited, 2048 + LONG);
+        assert_eq!(index.docs_visited() - visited, LONG);
         assert_eq!(paged.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), ids);
     }
 }

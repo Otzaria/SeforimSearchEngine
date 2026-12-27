@@ -8,7 +8,8 @@
 //!
 //! Every hit scored on the way to the first places is kept as long as none was passed over. Where
 //! the scores never let one be passed over (a phrase: its BM25 bound is not reached) or the hits are
-//! few, the complete order is these, and nothing is read twice.
+//! few, the complete order is these; where the scan ended because the last place scores the most a
+//! hit can, the complete order goes on from there. Then nothing is read twice.
 //!
 //! Both read the segments one after the other. A segment's score lists are opened when its scan
 //! starts and freed when it ends. The search's lists are opened in every segment by the walks,
@@ -56,7 +57,9 @@ type DocRanges = Vec<(DocId, DocId)>;
 const LOOKS_ON_ONE_THREAD: u32 = 16;
 
 /// No hit is passed over before so many times the places were found: a search with few more hits
-/// than places is read once ([`Candidates::known`]).
+/// than places is read once ([`Candidates::known`]). (Unless the last place scores the most a hit
+/// can: then no later hit takes one, and the scan ends there. What it read is kept, and the complete
+/// order goes on from that doc.)
 const FOUND_PER_PLACE: usize = 2;
 
 /// A segment with a hit.
@@ -93,6 +96,27 @@ enum Books<'a> {
 
 /// Scored hits in doc order: those of the other books, and those of the base books.
 type Known = [Vec<RankedDoc>; 2];
+
+/// What is known of the hits of a segment's base books, or of its others.
+struct ReadUpTo {
+    /// Every hit before `until`, in doc order.
+    hits: Vec<RankedDoc>,
+    /// [`TERMINATED`]: the whole segment is read.
+    until: DocId,
+}
+
+impl ReadUpTo {
+    /// Adds every hit from `self.until` to `until`.
+    fn add(&mut self, hits: Vec<RankedDoc>, until: DocId) {
+        if self.hits.is_empty() {
+            self.hits = hits;
+        } else {
+            self.hits.reserve_exact(hits.len());
+            self.hits.extend_from_slice(&hits);
+        }
+        self.until = until;
+    }
+}
 
 impl Segment {
     fn walked(&self) -> Option<Box<dyn Scorer>> {
@@ -283,8 +307,9 @@ struct SegmentReading<'a> {
 
 /// How far a section was read.
 struct SectionRead {
-    /// Every hit up to there; None when some were passed over.
-    known: Option<Known>,
+    /// Every hit before `until`: where the first was passed over, or the scan ended.
+    known: Known,
+    until: DocId,
     /// The first doc not read, or [`TERMINATED`].
     left: DocId,
 }
@@ -318,15 +343,18 @@ impl<'a> SegmentReading<'a> {
         CancelToken::check(cancel)?;
         let Some(first) = section.docs.iter().find(|&&(_, last)| last >= from) else {
             return Ok(SectionRead {
-                known: Some(Known::default()),
+                known: Known::default(),
+                until: TERMINATED,
                 left: TERMINATED,
             });
         };
-        let from = first.0.max(from);
         let passed_over = SectionRead {
-            known: None,
+            known: Known::default(),
+            until: from,
             left: TERMINATED,
         };
+        let start = from;
+        let from = first.0.max(from);
         // the best its hits could score: the columns are not opened for less than the last place
         let bound = scan.specs.bound();
         if let (Some(board), Books::Alike { base_books }) = (self.board, section.books) {
@@ -346,6 +374,7 @@ impl<'a> SegmentReading<'a> {
                 max_doc: segment.reader.max_doc(),
                 gate: scan.gate(segment, section.scope, cancel)?,
                 known: Some(Known::default()),
+                ended: None,
                 skipped: &skipped,
                 looks: Cell::new(None),
             };
@@ -377,15 +406,20 @@ impl<'a> SegmentReading<'a> {
             CancelToken::check(cancel)?;
             places.looks.set(None);
         }
+        let is_known = places.known.is_some();
+        let (before, until) = places.take_known(start, left);
         if left == TERMINATED || (places.is_mixed() && self.has_bar()) {
             self.last = Some((hits, left));
             return Ok(SectionRead {
-                known: places.known.take(),
+                known: before,
+                until,
                 left,
             });
         }
+        // (what follows is known up to where it was passed over only if this is)
+        places.known = is_known.then(Known::default);
         let ranges = segment.in_parts(docs, left, hits.cost(left, &places));
-        let mut read_parts = Vec::new();
+        let mut read_parts: Vec<(Known, DocId)> = Vec::new();
         if let Some((first, others)) = ranges.split_first() {
             // the scan so far goes on with the first part
             let mut first_part = || {
@@ -394,11 +428,12 @@ impl<'a> SegmentReading<'a> {
             if others.is_empty() {
                 first_part();
             } else {
-                let part = |docs: &DocRanges| -> Result<Option<Known>> {
+                let part = |docs: &DocRanges| -> Result<(Known, DocId)> {
                     let mut places = candidates()?;
                     let mut hits = scan.scan(segment, parts)?;
                     read(&mut hits, docs, 0, TERMINATED, &mut places);
-                    Ok(places.known.take())
+                    let start = docs.first().map_or(TERMINATED, |&(first, _)| first);
+                    Ok(places.take_known(start, TERMINATED))
                 };
                 let others = || others.par_iter().map(part).collect::<Result<Vec<_>>>();
                 read_parts = search_pool()
@@ -408,10 +443,21 @@ impl<'a> SegmentReading<'a> {
         }
         CancelToken::check(cancel)?;
         self.last = Some((hits, TERMINATED));
-        read_parts.insert(0, places.known.take());
-        let known: Option<Vec<Known>> = read_parts.into_iter().collect();
+        read_parts.insert(0, places.take_known(left, TERMINATED));
+        // the parts one after the other, as far as nothing is missing between them
+        let (mut known, mut until) = (vec![before], until);
+        if is_known {
+            for (part, end) in read_parts {
+                known.push(part);
+                until = end;
+                if end != TERMINATED {
+                    break;
+                }
+            }
+        }
         Ok(SectionRead {
-            known: known.map(joined),
+            known: joined(known),
+            until,
             left: TERMINATED,
         })
     }
@@ -518,6 +564,8 @@ impl Place {
 /// The first places of a search, filled by all its scans.
 struct Board {
     size: usize,
+    /// The most a hit can score.
+    best: ScoreKey,
     taken: Mutex<Taken>,
 }
 
@@ -534,11 +582,16 @@ impl Board {
         self.taken.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The last place, once all are taken and enough hits found ([`FOUND_PER_PLACE`]): a further
-    /// hit has to come before it.
+    /// The last place, once all are taken and enough hits found, or it scores the most there is
+    /// ([`FOUND_PER_PLACE`]): a further hit has to come before it.
     fn bar(&self, taken: &Taken) -> Option<Place> {
-        let enough = taken.found >= self.size * FOUND_PER_PLACE;
-        taken.places.peek().filter(|_| enough).copied()
+        if taken.places.len() < self.size {
+            return None;
+        }
+        let last = taken.places.peek()?;
+        let is_enough =
+            taken.found >= self.size * FOUND_PER_PLACE || last.rank.score() == self.best;
+        is_enough.then_some(*last)
     }
 
     /// Takes `place` if it is one of the first. Returns the bar.
@@ -568,6 +621,8 @@ struct Candidates<'a> {
     gate: HitGate<'a>,
     /// Every hit so far, until a scan of the section passes one over.
     known: Option<Known>,
+    /// The doc from which on none can take a place: the scan ended there.
+    ended: Option<DocId>,
     /// Whether one did.
     skipped: &'a AtomicBool,
     /// The scan stops after so many looks, or when the bar is there ([`LOOKS_ON_ONE_THREAD`]).
@@ -587,6 +642,15 @@ impl Candidates<'_> {
             position: self.gate.filter.position(doc),
             ord: self.ord,
             doc,
+        }
+    }
+
+    /// Every hit known and the doc they go up to: those of the docs from `start` to `end`, less when
+    /// the scan ended before, none when it passed some over.
+    fn take_known(&mut self, start: DocId, end: DocId) -> (Known, DocId) {
+        match self.known.take() {
+            Some(known) => (known, self.ended.unwrap_or(end)),
+            None => (Known::default(), start),
         }
     }
 
@@ -648,6 +712,10 @@ impl FirstPlaces for Candidates<'_> {
         self.skipped.store(true, Ordering::Relaxed);
     }
 
+    fn ends(&mut self, doc: DocId) {
+        self.ended.get_or_insert(doc);
+    }
+
     fn is_stopped(&self) -> bool {
         self.look();
         if let Some(looks) = self.looks.get() {
@@ -666,6 +734,14 @@ impl FirstPlaces for Candidates<'_> {
     }
 }
 
+/// Nothing of `segment` is read.
+fn unread(segment: &Segment) -> [ReadUpTo; 2] {
+    [(); 2].map(|()| ReadUpTo {
+        hits: Vec::new(),
+        until: segment.start.max(segment.first_hit),
+    })
+}
+
 /// Opens the search's cross-line pass.
 pub(crate) type OpenCross = Box<dyn FnOnce() -> Result<CrossRun> + Send>;
 
@@ -681,8 +757,8 @@ pub(crate) struct CompleteOrder {
     /// Only hits after this position.
     after: Option<u64>,
     /// Per segment with a hit: the hits of the other books and those of the base books that
-    /// [`first_places`](Self::first_places) read. None: to be read.
-    known: Vec<[Option<Vec<RankedDoc>>; 2]>,
+    /// [`first_places`](Self::first_places) read.
+    known: Vec<[ReadUpTo; 2]>,
 }
 
 impl CompleteOrder {
@@ -695,7 +771,7 @@ impl CompleteOrder {
         after: Option<u64>,
     ) -> CompleteOrder {
         CompleteOrder {
-            known: scan.segments.iter().map(|_| [None, None]).collect(),
+            known: scan.segments.iter().map(unread).collect(),
             scan,
             groups,
             ranges,
@@ -739,6 +815,7 @@ impl CompleteOrder {
     ) -> Result<Vec<Place>> {
         let board = Board {
             size,
+            best: ScoreKey::of(self.scan.specs.bound()),
             taken: Mutex::default(),
         };
         // the segments with the most docs of base books first: once these take the places, the rest
@@ -762,42 +839,35 @@ impl CompleteOrder {
     }
 
     /// Offers `board` the hits of `segment`. Returns those of the other books and those of the base
-    /// books where none was passed over.
+    /// books up to where one was passed over.
     fn first_of_segment(
         &self,
         board: &Board,
         segment: &Segment,
         cancel: Option<&CancelToken>,
-    ) -> Result<[Option<Vec<RankedDoc>>; 2]> {
+    ) -> Result<[ReadUpTo; 2]> {
         let mut reading = SegmentReading::new(&self.scan, segment, Some(board), cancel);
-        let from = segment.start.max(segment.first_hit);
         let has_groups = self.groups.len() > 1;
-        let mut read = SectionRead {
-            known: Some(Known::default()),
-            left: from,
-        };
+        let mut known = unread(segment);
+        let mut left = known[0].until;
         // the base books and the others in one scan until the places are taken
         if !has_groups || !reading.has_bar() {
-            read = reading.read(&self.whole(segment), from)?;
+            let read = reading.read(&self.whole(segment), left)?;
+            left = read.left;
+            for (known, hits) in known.iter_mut().zip(read.known) {
+                known.add(hits, read.until);
+            }
         }
-        let left = read.left;
-        let mut known = match read.known {
-            Some(known) => known.map(Some),
-            None => [None, None],
-        };
         if has_groups && left != TERMINATED {
             for base_books in [true, false] {
                 // (that scan goes on with the first of them)
-                let read = reading.read(&self.group(segment, base_books), left)?;
+                let mut read = reading.read(&self.group(segment, base_books), left)?;
                 let known = &mut known[usize::from(base_books)];
-                *known = match (known.take(), read.known) {
-                    (Some(before), Some(mut own)) => {
-                        let own = std::mem::take(&mut own[usize::from(base_books)]);
-                        let [own, _] = joined(vec![[before, Vec::new()], [own, Vec::new()]]);
-                        Some(own)
-                    }
-                    _ => None,
-                };
+                // (else some before were passed over)
+                if known.until == left {
+                    let own = std::mem::take(&mut read.known[usize::from(base_books)]);
+                    known.add(own, read.until);
+                }
             }
         }
         // (never read: no hit of it takes a place)
@@ -810,29 +880,28 @@ impl CompleteOrder {
         let mut runs = Vec::new();
         let mut all_known = std::mem::take(&mut self.known);
         for (at, segment) in self.scan.segments.iter().enumerate() {
-            let known = std::mem::take(&mut all_known[at]);
-            let from = segment.start.max(segment.first_hit);
+            let mut known = std::mem::replace(&mut all_known[at], unread(segment));
             let mut reading = SegmentReading::new(&self.scan, segment, None, cancel);
-            let mut every = |section| -> Result<Known> {
-                // (nothing is passed over without a board)
-                Ok(reading.read(&section, from)?.known.unwrap_or_default())
-            };
-            let known = match known {
-                [Some(others), Some(based)] => [others, based],
-                [None, None] => every(self.whole(segment))?,
-                [Some(others), None] => {
-                    let [_, based] = every(self.group(segment, true))?;
-                    [others, based]
+            // (nothing is passed over without a board)
+            if known[0].until == known[1].until {
+                if known[0].until != TERMINATED {
+                    let read = reading.read(&self.whole(segment), known[0].until)?;
+                    for (known, hits) in known.iter_mut().zip(read.known) {
+                        known.add(hits, TERMINATED);
+                    }
                 }
-                [None, Some(based)] => {
-                    let [others, _] = every(self.group(segment, false))?;
-                    [others, based]
+            } else {
+                for (base_books, known) in [false, true].into_iter().zip(&mut known) {
+                    let section = self.group(segment, base_books);
+                    let mut read = reading.read(&section, known.until)?;
+                    let own = std::mem::take(&mut read.known[usize::from(base_books)]);
+                    known.add(own, TERMINATED);
                 }
-            };
+            }
             drop(segment.walked());
             let [others, based] = known;
-            runs.push(Run::new(at, segment.ord, false, others));
-            runs.push(Run::new(at, segment.ord, true, based));
+            runs.push(Run::new(at, segment.ord, false, others.hits));
+            runs.push(Run::new(at, segment.ord, true, based.hits));
         }
         Ok(RankedDocs::of(runs))
     }
