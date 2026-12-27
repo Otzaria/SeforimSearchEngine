@@ -1803,7 +1803,8 @@ way: every query, collector and statistic sees one index with more segments.
     for more than it holds (a pull waiting for more hits than are in, or the
     second `pull(0, 0)` in a row that finds nothing new; a host polling `pull(0, 0)` until
     complete gets every hit), and, past the first 1024 candidates and a met
-    request of the host's, that ask lets it run to its end; it sleeps
+    request of the host's, that ask lets it run to its end (a relevance order's does not:
+    its hits wait in 12 bytes each, and become lines a chunk ahead of the host's asks); it sleeps
     on a condition variable that the host's ask, a cancel or dropping the
     search wakes (no polling). The blocking `search` drains the stream,
     so its results are complete as before. A cross-line search streams too:
@@ -1834,9 +1835,10 @@ way: every query, collector and statistic sees one index with more segments.
     (the only one for the blocking `search`, which takes every hit, unless `max_hits` is
     below 1,024)
     gives all of them, scored by the same clauses, and then the cross-line pairs, which
-    come after every in-line hit. An in-line hit is held as its doc and its score, 12 bytes,
-    sorted in place per segment, its base books' hits apart from the others'; the segments are
-    merged, and a hit's line, book and position read, as the reader takes them. Fewer than 1,024 in-line hits: the first scan had them
+    come after every in-line hit, the base books' first. An in-line hit is held as its doc
+    and its score, 12 bytes, sorted in place per segment, its base books' hits apart from the
+    others'; the segments are merged, and a hit's line, book and position read, as the reader
+    takes them. Fewer than 1,024 in-line hits: the first scan had them
     all, no second one. A clause every hit of the main query holds (a word's all matched
     terms, when all the words are needed) is a constant and opens no posting list. Every hit is read before the first
     page only on an index without positions, and for a cross-line search with FtsLib's

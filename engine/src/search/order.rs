@@ -240,7 +240,7 @@ pub(crate) struct ScoreKey {
 
 /// A hit's place in the relevance order by its score, the best least: higher tier, base book (first
 /// within its tier, never across tiers), higher rest (BM25 / span bonus). Then the catalog position
-/// and the doc order decide. The cross-line hits, which have no score, come after all of them.
+/// and the doc order decide. The cross-line hits, which have no score, come after all of them, the base books' first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Rank {
     tier: u32,

@@ -4139,6 +4139,47 @@ fn a_search_in_one_book_reads_that_book_alone() {
     }
 }
 
+/// A relevance order past its first places waits as docs and scores: its lines are read as the
+/// host asks for them, a chunk ahead at most.
+///
+/// Catches: every hit of a large result made into a line, and queued, for one more page.
+#[test]
+fn a_relevance_page_reads_the_lines_of_a_chunk_alone() {
+    const LINES: u64 = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let docs: Vec<LineDoc> = (0..LINES).map(|i| xline(i, 1, &format!("{XA} {XF} {XC}"), false)).collect();
+    let index = build_one_segment(dir.path(), IndexOptions { positions: true, keep_marks: false }, &docs);
+    let o = SearchOptions { order: ResultsOrder::Relevance, ..ftslib_query_syntax::opts_plain(&format!("{XA} {XF}")) };
+    // (the search's thread, were it to read on, has the time to)
+    let settled = || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        index.hits_read()
+    };
+    let before = settled();
+    let mut r = index.search_options_streaming(&o, None).unwrap();
+    // the first places, then chunks of 2,048, 4,096, ...
+    for (upto, read) in [(50, 1024), (1030, 1024 + 2048), (1100, 1024 + 2048), (3073, 1024 + 2048 + 4096)] {
+        r.pull(upto, None).unwrap();
+        assert!(r.hits.len() >= upto && !r.is_complete());
+        assert_eq!(settled() - before, read, "a page up to {upto}");
+    }
+    // a host that polls, or that asks for all, gets all
+    while !r.pull(0, Some(std::time::Duration::ZERO)).unwrap() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(r.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), (0..LINES).collect::<Vec<_>>());
+    assert_eq!(index.hits_read() - before, LINES);
+
+    // polling asks for no more than `max_hits` leaves
+    let (before, max_hits) = (settled(), 2000);
+    let mut cut = index.search_options_streaming(&SearchOptions { max_hits: Some(max_hits), ..o }, None).unwrap();
+    while !cut.pull(0, Some(std::time::Duration::ZERO)).unwrap() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!((cut.hits.len() as u64, cut.truncated()), (max_hits, true));
+    assert_eq!(settled() - before, 1024 + 2048);
+}
+
 /// The parts a scan is split into hold each doc to read once, in order.
 ///
 /// Catches: a doc lost, doubled or out of the searched ranges where two parts meet, or before

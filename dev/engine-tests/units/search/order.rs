@@ -275,6 +275,35 @@ fn a_cap_is_not_reported_for_scores_of_no_hit() {
     }
 }
 
+/// The hits found with the next line come after the others, and among themselves a base book's
+/// first, then by position.
+#[test]
+fn base_books_come_first_among_cross_line_hits() {
+    let (start, end) = (format!("{C} {A}"), format!("{B} {C}"));
+    let both = format!("{A} {C} {B}");
+    let texts = [(1, &start), (1, &end), (2, &start), (2, &end), (3, &start), (3, &end), (4, &start), (4, &end), (5, &both)];
+    for positions in [true, false] {
+        let (_d, index) = build(IndexOptions { positions, keep_marks: false }, &texts.map(|(book, text)| (book, text.as_str())));
+        let request = |base_books: Vec<u64>, bm25_relevance: bool| SearchRequest {
+            cross_line: true,
+            base_books,
+            bm25_relevance,
+            ..relevance(vec![word(A), word(B)])
+        };
+        for (request, want) in [
+            (request(vec![], false), [8, 0, 2, 4, 6]),
+            (request(vec![4, 2], false), [8, 2, 6, 0, 4]),
+            // (no base books first in the plain BM25 order)
+            (request(vec![4, 2], true), [8, 0, 2, 4, 6]),
+        ] {
+            assert_eq!(ids(&index.search(&request).unwrap()), want, "positions={positions}");
+            let mut paged = index.search_streaming(&request, None).unwrap();
+            paged.pull(usize::MAX, None).unwrap();
+            assert_eq!(ids(&paged), want, "positions={positions}, streamed");
+        }
+    }
+}
+
 #[test]
 fn fuzzy_params_change_the_floors() {
     let shalom = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";

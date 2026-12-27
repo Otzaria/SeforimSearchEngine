@@ -18,7 +18,8 @@
 //! scores is in [`crate::search::order`]. Every segment sorts its docs by position
 //! (`crate::index::schema`): of docs that score the same, a segment's first comes first.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -220,7 +221,7 @@ impl RankedScan {
                 .front()
                 .map(|group| segment.docs(&group.ranges[segment.ord as usize]));
             let docs = docs.iter().flatten().map(|&(first, last)| last - first);
-            std::cmp::Reverse(docs.map(u64::from).sum::<u64>())
+            Reverse(docs.map(u64::from).sum::<u64>())
         });
         for segment in segments {
             let mut opened = None;
@@ -653,12 +654,10 @@ impl CompleteOrder {
         first: usize,
         cancel: Option<&CancelToken>,
     ) -> Result<(OrderedHits, bool)> {
+        let base_books: FxHashSet<u64> = self.base_books.iter().copied().collect();
         let mut docs = match in_line {
             Some(places) => self.scan.as_docs(&places),
-            None => {
-                let base_books = self.base_books.iter().copied().collect();
-                self.scan.every_hit(&self.ranges, &base_books, cancel)?
-            }
+            None => self.scan.every_hit(&self.ranges, &base_books, cancel)?,
         };
         let mut lines = Lines {
             columns: self.scan.columns()?,
@@ -676,6 +675,8 @@ impl CompleteOrder {
             lines.next = next.map(|hit| (hit.doc, hit.next_line_id)).collect();
             cross = pairs.hits;
             cross.retain(|(hit, _)| self.after.is_none_or(|after| hit.position > after));
+            // (they come by position: so they stay within the base books, and within the others)
+            cross.sort_by_key(|(hit, _)| !base_books.contains(&hit.book_id));
         }
         CancelToken::check(cancel)?;
         docs.sort(first);
@@ -782,35 +783,31 @@ impl RankedDocs {
     /// The next `most` hits in order, each with its segment (among those with a hit).
     fn take(&mut self, most: usize, lines: &Lines) -> Vec<(u32, RankedDoc)> {
         let mut taken = Vec::with_capacity(most.min(self.left()));
+        let runs = self.runs.iter_mut().enumerate();
+        let heads = runs.filter_map(|(at, run)| Head::of(at, run, lines).map(Reverse));
+        let mut heads: BinaryHeap<Reverse<Head<'_>>> = heads.collect();
         while taken.len() < most {
             // the run with the best hit gives its hits up to the next one's
-            let mut best: Option<(usize, Head)> = None;
-            let mut next: Option<Head> = None;
-            for (at, run) in self.runs.iter_mut().enumerate() {
-                let Some(ranked) = run.head() else { continue };
-                let head = Head::of(run, ranked);
-                match &best {
-                    Some((_, first)) if !head.is_before(first, lines) => {
-                        if next.as_ref().is_none_or(|next| head.is_before(next, lines)) {
-                            next = Some(head);
-                        }
-                    }
-                    _ => next = best.replace((at, head)).map(|(_, head)| head),
-                }
-            }
-            let Some((at, _)) = best else { break };
-            let run = &mut self.runs[at];
-            while taken.len() < most {
-                let Some(ranked) = run.head() else { break };
-                let head = Head::of(run, ranked);
-                if next
-                    .as_ref()
-                    .is_some_and(|next| !head.is_before(next, lines))
-                {
+            let Some(Reverse(mut head)) = heads.pop() else {
+                break;
+            };
+            let next = heads.peek();
+            let run = &mut self.runs[head.run];
+            loop {
+                taken.push((run.segment as u32, head.ranked));
+                run.at += 1;
+                // (before the next head: it may be the first of those not sorted yet)
+                if taken.len() == most {
                     break;
                 }
-                taken.push((run.segment as u32, ranked));
-                run.at += 1;
+                match Head::of(head.run, run, lines) {
+                    Some(following) => head = following,
+                    None => break,
+                }
+                if next.is_some_and(|Reverse(next)| head > *next) {
+                    heads.push(Reverse(head));
+                    break;
+                }
             }
         }
         self.runs.iter_mut().for_each(Run::release);
@@ -822,31 +819,61 @@ impl RankedDocs {
     }
 }
 
-/// The best hit left of a run.
-struct Head {
+/// The best hit left of a run. The better, the less.
+struct Head<'a> {
     rank: Rank,
+    /// Read when the scores leave it to the positions, once.
+    position: OnceCell<u64>,
     segment: usize,
-    doc: DocId,
+    run: usize,
+    ranked: RankedDoc,
+    lines: &'a Lines,
 }
 
-impl Head {
-    fn of(run: &Run, ranked: RankedDoc) -> Head {
-        Head {
+impl<'a> Head<'a> {
+    fn of(at: usize, run: &mut Run, lines: &'a Lines) -> Option<Head<'a>> {
+        let ranked = run.head()?;
+        Some(Head {
             rank: ranked.score.rank(run.base_book),
+            position: OnceCell::new(),
             segment: run.segment,
-            doc: ranked.doc,
-        }
+            run: at,
+            ranked,
+            lines,
+        })
     }
 
-    /// Their positions are read only where the scores leave it to them.
-    fn is_before(&self, other: &Head, lines: &Lines) -> bool {
-        let position = |head: &Head| (lines.columns[head.segment].position(head.doc), head.segment);
-        let ranks = self.rank.cmp(&other.rank);
-        ranks
-            .then_with(|| position(self).cmp(&position(other)))
-            .is_lt()
+    fn position(&self) -> u64 {
+        let columns = &self.lines.columns[self.segment];
+        *self
+            .position
+            .get_or_init(|| columns.position(self.ranked.doc))
     }
 }
+
+impl Ord for Head<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // (two runs of one segment never have the same rank)
+        self.rank
+            .cmp(&other.rank)
+            .then_with(|| self.position().cmp(&other.position()))
+            .then(self.segment.cmp(&other.segment))
+    }
+}
+
+impl PartialOrd for Head<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Head<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Head<'_> {}
 
 /// Fewer hits than this are read on one thread.
 const PARALLEL_LINES_MIN: usize = 16 * 1024;
@@ -893,8 +920,8 @@ impl Lines {
     }
 }
 
-/// Every hit in order: the in-line ones, then the cross-line ones, which are held as lines (each
-/// has its next line, and there is no score to order them by).
+/// Every hit in order: the in-line ones, then the cross-line ones, the base books' first, each by
+/// position. These are held as lines: each has its next line, and there is no score.
 pub(crate) struct OrderedHits {
     docs: RankedDocs,
     lines: Lines,

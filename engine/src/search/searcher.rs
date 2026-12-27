@@ -695,7 +695,8 @@ impl SearchResult {
             Some(max) if !self.session.count_needs_text && self.counted.is_none() => max.saturating_add(1),
             _ => u64::MAX,
         };
-        let asked = min_hits.min(usize::try_from(last).unwrap_or(usize::MAX));
+        let last = usize::try_from(last).unwrap_or(usize::MAX);
+        let asked = min_hits.min(last);
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let mut took = false;
         while let Some(stream) = &mut self.stream {
@@ -706,7 +707,7 @@ impl SearchResult {
                     Ok(Err(e)) => Err(Some(e)),
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         if !took && min_hits == 0 {
-                            stream.found_nothing();
+                            stream.found_nothing(last);
                         }
                         return Ok(false);
                     }
@@ -4821,6 +4822,12 @@ impl Source {
         }
     }
 
+    /// Whether what is not handed out yet is held in much less memory than the hits: they are then
+    /// made only as the host asks for them.
+    fn is_compact(&self) -> bool {
+        matches!(self, Source::Ranked(_) | Source::Deferred { .. })
+    }
+
     /// Up to `chunk` candidates (whole), and whether the source is spent.
     pub(crate) fn next(&mut self, chunk: usize, cancel: Option<&CancelToken>) -> Result<(Batch, bool)> {
         match self {
@@ -5224,7 +5231,8 @@ pub(crate) fn produce(
                 // search pool) does not share the cores with the next chunks
                 // (a relevance order's full sort). Past the first chunk's
                 // candidates, an ask after one that was met reads the rest
-                // without a pause (the ask for one hit is the search's own,
+                // without a pause, but for a relevance order, whose hits take
+                // much less as they wait (the ask for one hit is the search's own,
                 // `LineIndex::search_streaming`, not the host's page)
                 asked += chunk;
                 let wanted = demand.state().wanted;
@@ -5232,7 +5240,7 @@ pub(crate) fn produce(
                     if !wait_for_demand(demand, kept, cancel.as_ref()) {
                         break;
                     }
-                    pausing = asked < FIRST_CHUNK || wanted <= 1;
+                    pausing = asked < FIRST_CHUNK || wanted <= 1 || source.is_compact();
                 }
             }
             Err(e) => {
@@ -5318,12 +5326,12 @@ impl HitStream {
 
     /// A pull that asked for no hits (`pull(0, 0)`) found nothing new. The second
     /// in a row is a host polling until the search completes: it asks for every
-    /// hit (one is a binding's own call, right after the search or after a
-    /// count). A pull for hits already in is a page being read: not counted.
-    pub(crate) fn found_nothing(&mut self) {
+    /// hit (`last`: how many it can take). One is a binding's own call, right after
+    /// the search or after a count. A pull for hits already in is a page being read: not counted.
+    pub(crate) fn found_nothing(&mut self, last: usize) {
         self.idle += 1;
         if self.idle == 2 {
-            self.demand.ask(usize::MAX);
+            self.demand.ask(last);
         }
     }
 
