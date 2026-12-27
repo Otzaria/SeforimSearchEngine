@@ -180,11 +180,11 @@ void main() {
       final query = where[(2, 0)]!;
       HybridSearchRequest request({int k = 20, int offset = 0, HybridMode mode = HybridMode.hybrid,
               List<HybridVote> votes = const [], HybridOrder order = HybridOrder.relevance, List<int>? bookOrder,
-              String? profile}) =>
+              String? profile, Map<String, Object?>? ranking}) =>
           HybridSearchRequest(
               fullText: SearchOptions(terms: [WordSpec(query.split(' ')[1])], books: [2, 3]),
               query: query, k: k, offset: offset, mode: mode, votes: votes, order: order, bookOrder: bookOrder,
-              profile: profile);
+              profile: profile, ranking: ranking);
 
       final r = index.hybridSearch(request(), vectors: engine);
       expect(r.semanticAvailable, isTrue);
@@ -303,7 +303,13 @@ void main() {
       }
       // the Best preset reads them (phrase / rare-word bonuses, the identical-text key): the
       // full-text lines', then those of the lines the semantic side found, each once
-      final texted = HybridSession(request(profile: 'Best').withHostTexts());
+      final texted = HybridSession(request(ranking: {
+        // (Best, with one semantic candidate a line)
+        'profile': 'Best', 'fusion_strategy': 'Adaptive', 'alpha_override': null, 'semantic_threshold': 0.55,
+        'agreement_bonus': 0.12, 'phrase_match_bonus': 0.1, 'rare_term_bonus': 0.05, 'section_coverage_bonus': 0.03,
+        'duplicate_penalty': 0.08, 'metadata_ranking_enabled': true, 'candidate_window_multiplier': 1.0,
+        'query_cache_enabled': true, 'embedding_cache_enabled': true, 'telemetry_enabled': true,
+      }).withHostTexts());
       try {
         final bare = texted.page(index, 0, 7, vectors: engine);
         expect(bare.hits, isEmpty);
@@ -313,6 +319,9 @@ void main() {
         expect(p.hits, isNotEmpty);
         expect(asked.toSet().containsAll(bare.needTexts), isTrue);
         expect(asked.length, greaterThan(bare.needTexts.length));
+        // (a first window of 100 lines: its full-text ones and 100 semantic candidates at most)
+        expect(bare.needTexts.length, p.fullTextTotal);
+        expect(asked.length, lessThanOrEqualTo(p.fullTextTotal + 100));
         expect(asked.toSet().length, asked.length);
       } finally {
         texted.close();

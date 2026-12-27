@@ -76,8 +76,9 @@ namespace KitveiHakodesh.Search
         public string? SectionColumn { get; set; }
         /// <summary>Optional number column, read for both sides' lines: a hash of the line's text (duplicates,
         /// identical-text grouping; 0 is never grouped). Null: the letters of its text with
-        /// <see cref="HostTexts"/> or <see cref="TextColumn"/>, else the vector set's key of the line, under
-        /// which lines of 5 to 19 letters do not group.</summary>
+        /// <see cref="HostTexts"/> or <see cref="TextColumn"/>, without its notes, else the vector set's key of
+        /// the line, under which lines of 5 to 19 letters do not group; in <see cref="HybridOrder.Books"/> with a
+        /// vector set always that key, as the whole list is ranked before its first page.</summary>
         public string? LineHashColumn { get; set; }
         /// <summary>Optional stored text column: the line's text (phrase and rare-word bonuses,
         /// identical-text key).</summary>
@@ -386,8 +387,8 @@ namespace KitveiHakodesh.Search
                     continue;
                 }
                 if (result.NeedTexts.Count == 0) return result;
-                // the window's full-text lines first need their texts: given, the page goes on from the
-                // open search (nothing runs again)
+                // the window's lines first need their texts (the full-text side's, then the semantic side's):
+                // given, the page goes on from the open search and the kept scan (nothing runs again)
                 ct.ThrowIfCancellationRequested();
                 var texts = _texts!(result.NeedTexts);
                 if (texts == null || texts.Count != result.NeedTexts.Count)

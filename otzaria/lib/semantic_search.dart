@@ -965,8 +965,9 @@ class HybridSearchRequest {
   /// Optional number columns, read for both sides' lines: the line's section (section bonus,
   /// same-section grouping; none named: the index's own section, [LineDocument.scopeKey]) and a
   /// hash of its text (duplicates, identical-text grouping; none named: the letters of its text
-  /// with [hostTexts] or [textColumn], else the vector set's key, under which lines of 5 to 19
-  /// letters do not group). 0 is never grouped.
+  /// with [hostTexts] or [textColumn], without its notes, else the vector set's key, under which
+  /// lines of 5 to 19 letters do not group; in [HybridOrder.books] with a vector set always that
+  /// key, as the whole list is ranked before its first page). 0 is never grouped.
   final String? sectionColumn, lineHashColumn;
 
   /// Optional stored text column: the line's text (phrase and rare-word bonuses, identical-text
@@ -1340,8 +1341,8 @@ final class HybridSession implements Finalizable {
         continue;
       }
       if (result.needTexts.isEmpty || texts == null) return result;
-      // the window's full-text lines first need their texts: given, the page goes on from the
-      // open search (nothing runs again)
+      // the window's lines first need their texts (the full-text side's, then the semantic side's):
+      // given, the page goes on from the open search and the kept scan (nothing runs again)
       final given = texts(result.needTexts);
       if (given.length != result.needTexts.length) {
         throw ArgumentError('the text source must give one text per line id', 'texts');

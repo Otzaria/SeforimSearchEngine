@@ -1375,6 +1375,8 @@ final class SeforimLibrary {
     return own.withFullText(await _bookRegexes(fullText, token));
   }
 
+  /// The texts a combined search ranks by, their notes after each line's own text: the word
+  /// bonuses read them, the identical-text key leaves them out (as [_textKeys]).
   Future<List<String?>> _lineTexts(List<int> ids) async {
     final texts = await withNotes(Map<int, String>.of(await source.lineTexts(ids)));
     return [for (final id in ids) texts[id]];

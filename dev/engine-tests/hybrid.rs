@@ -8,6 +8,12 @@
 use seforim_engine::index::schema::sample_line_spec;
 use seforim_engine::search::_hybrid::{HitSource, HybridMode};
 use seforim_engine::{CancelToken, Error, HybridSearchRequest, LineDoc, LineIndex};
+use seforim_semantic::resolver::{
+    BookSet, CandidateResolver, ResolveError, ResolvedLine, SearchFilters, SelectedSlot, SlotRef, VectorHit,
+};
+use seforim_semantic::CancellationToken;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use serde_json::json;
 
 struct Library {
@@ -509,63 +515,63 @@ fn the_section_bonus_goes_to_shared_sections() {
     assert!(gained[0] > 0 && gained[1] > 1, "{gained:?}");
 }
 
-/// A session's windows share the semantic side's scans (issue #55 items 21 and 119): the first
-/// window has its own, so the first page and its `total` are a one-window search's, and the
-/// windows after it share one; new votes scan again.
-#[test]
-fn a_session_scans_once_for_the_windows_after_its_first() {
-    use seforim_semantic::resolver::{
-        BookSet, CandidateResolver, ResolveError, ResolvedLine, SearchFilters, SelectedSlot, SlotRef, VectorHit,
-    };
-    use seforim_semantic::CancellationToken;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    struct Counting(Arc<dyn CandidateResolver>, Arc<AtomicUsize>);
-    impl CandidateResolver for Counting {
-        fn generation(&self) -> u64 {
-            self.0.generation()
-        }
-        fn selected_slots(
-            &self,
-            filters: Option<&SearchFilters>,
-            generation: u64,
-            cancel: &CancellationToken,
-        ) -> Result<Option<Vec<SelectedSlot>>, ResolveError> {
-            self.0.selected_slots(filters, generation, cancel)
-        }
-        fn admissible_books(&self, filters: Option<&SearchFilters>) -> Result<Option<BookSet>, ResolveError> {
-            self.0.admissible_books(filters)
-        }
-        fn resolve(
-            &self,
-            hits: &[VectorHit],
-            filters: Option<&SearchFilters>,
-            cancel: &CancellationToken,
-        ) -> Result<Vec<ResolvedLine>, ResolveError> {
-            self.1.fetch_add(1, Ordering::SeqCst);
-            self.0.resolve(hits, filters, cancel)
-        }
-        fn unreached(
-            &self,
-            filters: Option<&SearchFilters>,
-            generation: u64,
-            cancel: &CancellationToken,
-        ) -> Result<Vec<SlotRef>, ResolveError> {
-            self.0.unreached(filters, generation, cancel)
-        }
+/// The set's own resolver, counting the hit lists it resolves: one a scan.
+struct Counting(Arc<dyn CandidateResolver>, Arc<AtomicUsize>);
+impl CandidateResolver for Counting {
+    fn generation(&self) -> u64 {
+        self.0.generation()
     }
+    fn selected_slots(
+        &self,
+        filters: Option<&SearchFilters>,
+        generation: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<SelectedSlot>>, ResolveError> {
+        self.0.selected_slots(filters, generation, cancel)
+    }
+    fn admissible_books(&self, filters: Option<&SearchFilters>) -> Result<Option<BookSet>, ResolveError> {
+        self.0.admissible_books(filters)
+    }
+    fn resolve(
+        &self,
+        hits: &[VectorHit],
+        filters: Option<&SearchFilters>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ResolvedLine>, ResolveError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.resolve(hits, filters, cancel)
+    }
+    fn unreached(
+        &self,
+        filters: Option<&SearchFilters>,
+        generation: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<SlotRef>, ResolveError> {
+        self.0.unreached(filters, generation, cancel)
+    }
+}
 
-    let lib = library();
-    let dir = tempfile::tempdir().unwrap();
-    let index = index(dir.path(), &lib.lines);
-    let engine =
-        seforim_semantic::Engine::open(seforim_semantic::OpenRequest::new(&lib.vectors)).unwrap();
+/// `engine`'s resolver counted: the count since the last call.
+fn count_scans(engine: &seforim_semantic::Engine) -> impl Fn() -> usize {
     let count = Arc::new(AtomicUsize::new(0));
     let counted = count.clone();
     engine.set_resolver(Some(Arc::new(move |inner: Arc<dyn CandidateResolver>| {
         Arc::new(Counting(inner, counted.clone())) as Arc<dyn CandidateResolver>
     })));
-    let scans = || count.swap(0, Ordering::SeqCst);
+    move || count.swap(0, Ordering::SeqCst)
+}
+
+/// A session's windows share the semantic side's scans (issue #55 items 21 and 119): the first
+/// window has its own, so the first page and its `total` are a one-window search's, and the
+/// windows after it share one; new votes scan again.
+#[test]
+fn a_session_scans_once_for_the_windows_after_its_first() {
+    let lib = library();
+    let dir = tempfile::tempdir().unwrap();
+    let index = index(dir.path(), &lib.lines);
+    let engine =
+        seforim_semantic::Engine::open(seforim_semantic::OpenRequest::new(&lib.vectors)).unwrap();
+    let scans = count_scans(&engine);
     let query = &lib.lines.iter().find(|(b, l, _)| (*b, *l) == (3, 150)).unwrap().2;
     let request = |k: usize| -> HybridSearchRequest {
         serde_json::from_value(json!({
@@ -614,6 +620,82 @@ fn a_session_scans_once_for_the_windows_after_its_first() {
     assert!(page.hits.iter().all(|h| (40..50).contains(&h.line_index)), "{:?}", page.hits);
     assert_eq!(page.hits.len(), 1);
     assert!(scans() <= 4 * one);
+    engine.set_resolver(None);
+}
+
+/// Lines keyed by the host's texts cost no scan more than others: the pages of a session share the
+/// deep scan, of which each window ranks, and asks the texts of, what its own scan would find.
+/// Only the full-text pool's texts are held, and its lines read once a window.
+#[test]
+fn a_session_keyed_by_texts_scans_no_more() {
+    use seforim_engine::search::_hybrid::{pool_reads, RankingProfile, SearchProfile};
+    let lib = library();
+    let dir = tempfile::tempdir().unwrap();
+    let index = index(dir.path(), &lib.lines);
+    let engine =
+        seforim_semantic::Engine::open(seforim_semantic::OpenRequest::new(&lib.vectors)).unwrap();
+    let scans = count_scans(&engine);
+    let query = &lib.lines.iter().find(|(b, l, _)| (*b, *l) == (3, 150)).unwrap().2;
+    let request = |mode: &str, extra: serde_json::Value| -> HybridSearchRequest {
+        let mut r = json!({
+            "full_text": {"terms": [{"text": "\u{05E7}\u{05D5}\u{05E8}\u{05D9}\u{05DF}"}], "books": [2, 3]},
+            "semantic": {"query": query, "mode": mode, "k": 10, "books": [2, 3], "grouping": "identical_text"},
+            "host_texts": true,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        let mut r: HybridSearchRequest = serde_json::from_value(r).unwrap();
+        r.semantic.ranking = Some(RankingProfile {
+            candidate_window_multiplier: 1.0,
+            ..RankingProfile::from_profile(SearchProfile::Balanced)
+        });
+        r
+    };
+    let text = |id: u64| lib.lines[(id - 1000) as usize].2.clone();
+    for mode in ["semantic", "hybrid"] {
+        let mut session = seforim_engine::HybridSession::new(request(mode, json!({})));
+        // A page, the host asked as often as it takes: its hits, and the lines asked for.
+        let mut page = |offset: usize| {
+            let (reads, mut asked) = (pool_reads(), Vec::new());
+            let page = loop {
+                let page = index.hybrid_page(&mut session, offset, 10, Some(&engine), None).unwrap();
+                if page.need_texts.is_empty() {
+                    break page;
+                }
+                session.add_texts(page.need_texts.iter().map(|&id| (id, text(id))));
+                asked.extend(page.need_texts);
+            };
+            (page, asked, pool_reads() - reads, session.texts_held())
+        };
+        scans();
+        let (first, asked, reads, held) = page(0);
+        let one = scans();
+        assert!(one > 0);
+        // (a first window of 100 lines, one candidate a line)
+        assert!(asked.len() > 10 && asked.len() <= 100 + first.fulltext_total as usize, "{}", asked.len());
+        assert_eq!(reads, usize::from(mode == "hybrid"), "the pool read once, however often asked again");
+        assert_eq!(held, if mode == "hybrid" { first.fulltext_total as usize } else { 0 });
+        let mut every: std::collections::HashSet<u64> = asked.iter().copied().collect();
+        assert_eq!(every.len(), asked.len());
+        let (mut shown, mut more) = (first.hits.len(), first.has_more);
+        while more {
+            let (next, asked, _, _) = page(shown);
+            for id in asked {
+                assert!(every.insert(id), "{mode}: line {id} asked for twice");
+            }
+            shown += next.hits.len();
+            more = next.has_more;
+        }
+        assert!(shown > 200, "past the second window: {shown}");
+        assert_eq!(scans(), one, "{mode}: every wider window from one scan");
+    }
+
+    // In the books order the whole list is ranked first: no text is asked for.
+    let mut books = seforim_engine::HybridSession::new(request("hybrid", json!({"order": "books", "book_order": [3, 2]})));
+    let page = index.hybrid_page(&mut books, 0, 10, Some(&engine), None).unwrap();
+    assert!(page.need_texts.is_empty() && page.hits.len() == 10);
+    assert_eq!(page.hits[0].book_id, 3);
     engine.set_resolver(None);
 }
 
