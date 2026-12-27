@@ -442,6 +442,7 @@ impl HebrewWildcardQuery {
             // a vocalized pattern reads the marks itself
             mark_free: self.marked_terms && !self.pattern.free_marks,
             rank: None,
+            class: None,
         }
     }
 

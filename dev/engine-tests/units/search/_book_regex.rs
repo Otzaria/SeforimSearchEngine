@@ -441,6 +441,37 @@ fn a_regex_word_in_one_book_costs_what_the_book_does() {
     }
 }
 
+/// A regex word that is one text is a plain word: only its lines' texts are asked for, whichever
+/// word comes first; and a walk that ends without its words took few steps, however large the
+/// library is.
+#[test]
+fn a_regex_word_of_one_text_names_the_lines() {
+    for lines in [6000, 12000] {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, texts) = library(dir.path(), POSITIONS, lines, 1);
+        for groups in [
+            vec![regex("[א-ת]{5}"), regex("שלום")],
+            vec![regex("שלום"), regex("[א-ת]{5}")],
+        ] {
+            let request = in_one_book(&SearchRequest {
+                groups,
+                ..Default::default()
+            });
+            let mut book = index.book_regex(&request, None).unwrap().unwrap();
+            assert!(!book.is_walked(), "{lines} lines");
+            assert!(book.steps() <= 8192, "{lines} lines: {}", book.steps());
+            let asked = read_book(&mut book, &texts, 30);
+            let greetings: Vec<u64> = (100..200).filter(|i| i % 6 == 2).collect();
+            assert_eq!(asked, greetings, "{lines} lines");
+            // the words are taken for those of the request, and find what the regexes find
+            let given = book.request(&request).unwrap();
+            assert!(index.book_regex(&given, None).unwrap().is_none());
+            assert_eq!(ids(&index, &given), greetings, "{lines} lines");
+            assert_eq!(ids(&index, &request), greetings, "{lines} lines");
+        }
+    }
+}
+
 /// The relevance order of the hits is the uncapped search's, and so are the combined search's
 /// lines: the words are known before the search.
 #[test]

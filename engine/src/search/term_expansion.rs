@@ -193,12 +193,18 @@ pub(crate) struct WeightPlan<'a> {
     /// Which terms are best under the cap (lowest first, e.g. a fuzzy
     /// term's edit distance); None = shortest first.
     pub rank: Option<tantivy::query::ExpansionRank>,
+    /// Without a rank: classes of terms, by how they begin, that come before the length; None = one.
+    pub class: Option<tantivy::query::ExpansionClass>,
     /// The search's cancel flag: once set the walk visits no further
-    /// dictionary branch ([`Cancellable`]); None = not cancellable.
+    /// dictionary branch ([`Cancellable`]) and the cap's cut reads no more
+    /// postings; None = not cancellable.
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Under the cap, only terms with a document in this scope count (NE-013).
     pub scope: Option<tantivy::query::TermScope>,
 }
+
+/// Terms of one segment, each with its info.
+pub(crate) type TermsAndInfos = Vec<(Vec<u8>, tantivy::postings::TermInfo)>;
 
 /// The exact typed form of `word` and its quote-free twin, as pinned terms
 /// (public for the FM sidecar's expansion, which pins the same terms).
@@ -215,7 +221,7 @@ impl WeightPlan<'_> {
     fn weight<A>(&self, automaton: A) -> tantivy::query::AutomatonWeight<A>
     where
         A: Automaton + Send + Sync + 'static,
-        A::State: Clone,
+        A::State: Clone + Send,
     {
         let mut weight = tantivy::query::AutomatonWeight::new(self.field, automaton);
         if let Some(sink) = self.sink {
@@ -235,6 +241,12 @@ impl WeightPlan<'_> {
         if let Some(rank) = &self.rank {
             weight.set_expansion_rank(rank.clone());
         }
+        if let Some(class) = &self.class {
+            weight.set_expansion_class(class.clone());
+        }
+        if let Some(cancel) = &self.cancel {
+            weight.set_cancel_flag(cancel.clone());
+        }
         weight
     }
 
@@ -243,7 +255,7 @@ impl WeightPlan<'_> {
     pub fn boxed<A>(&self, automaton: A) -> Box<dyn tantivy::query::Weight>
     where
         A: Automaton + Send + Sync + 'static,
-        A::State: Clone,
+        A::State: Clone + Send,
     {
         match (self.mark_free, self.cancel.clone()) {
             (true, Some(c)) => Box::new(self.weight(Cancellable::new(MarkFree::new(automaton), c))),
@@ -253,11 +265,39 @@ impl WeightPlan<'_> {
         }
     }
 
+    /// The terms of `automaton` (wrapped as in [`Self::boxed`]) in each of `segments`, with their
+    /// infos, in byte order, and whether the cap left one out. The sink gets nothing.
+    pub fn terms<A>(&self, automaton: A, segments: &[tantivy::SegmentReader]) -> tantivy::Result<(Vec<TermsAndInfos>, bool)>
+    where
+        A: Automaton + Send + Sync + 'static,
+        A::State: Clone + Send,
+    {
+        macro_rules! of {
+            ($automaton:expr) => {{
+                let weight = self.weight($automaton);
+                let mut truncated = false;
+                let mut found = Vec::with_capacity(segments.len());
+                for segment in segments {
+                    let (terms, is_cut) = weight.get_match_terms(segment)?;
+                    truncated |= is_cut;
+                    found.push(terms);
+                }
+                Ok((found, truncated))
+            }};
+        }
+        match (self.mark_free, self.cancel.clone()) {
+            (true, Some(c)) => of!(Cancellable::new(MarkFree::new(automaton), c)),
+            (true, None) => of!(MarkFree::new(automaton)),
+            (false, Some(c)) => of!(Cancellable::new(automaton, c)),
+            (false, None) => of!(automaton),
+        }
+    }
+
     /// The span slot of `automaton` (wrapped as in [`Self::boxed`]).
     pub fn span<A>(&self, automaton: A) -> std::sync::Arc<dyn tantivy::query::SpanTermSource>
     where
         A: Automaton + Send + Sync + 'static,
-        A::State: Clone,
+        A::State: Clone + Send,
     {
         match (self.mark_free, self.cancel.clone()) {
             (true, Some(c)) => std::sync::Arc::new(self.weight(Cancellable::new(MarkFree::new(automaton), c))),
@@ -441,7 +481,7 @@ use crate::tokenizer::character_classifier::is_term_quote_byte;
 
 /// Wraps `A`: accepts a term `A` accepts as written or without its quotes.
 /// With `enabled == false` it is `A` itself.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct QuoteFree<A> {
     inner: A,
     enabled: bool,
@@ -2759,6 +2799,7 @@ impl HebrewWalkQuery {
             marked_terms: self.options.marked_terms,
             mark_free,
             rank: self.overflow_rank(mark_free),
+            class: None,
         }
     }
 

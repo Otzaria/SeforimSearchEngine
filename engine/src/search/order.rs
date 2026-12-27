@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tantivy::postings::Postings;
-use tantivy::query::{Bm25StatisticsProvider, Bm25Weight, PhraseScorer, PrunedScan, ScoreClause, Scorer, SharedTermLists, TieredScore, Weight};
+use tantivy::query::{Bm25StatisticsProvider, Bm25Weight, PhraseScorer, PrunedScan, ScoreClause, Scorer, SharedTermLists, TermScope, TieredScore, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term, TERMINATED};
 
@@ -445,6 +445,8 @@ pub(crate) type PhrasePlan<'a> = (&'a [GroupSpec], Vec<SlotTerms>, Option<Arc<Sh
 /// Everything a relevance score is made of.
 pub(crate) struct ScorePlan<'a> {
     pub field: Field,
+    /// The docs the search reads its words' postings in, and so the score (None: all).
+    pub scope: Option<TermScope>,
     /// Otzaria's vocalized mode (match_nikud / match_teamim): its vocalized
     /// field, which it never ranks in tiers.
     pub vocalized: bool,
@@ -885,8 +887,9 @@ impl PartSpec {
         PartSpec::new(PartKind::Every { tier }, Vec::<Names>::new())
     }
 
-    /// Its words' posting lists in `segment`; None when a word has no term there.
-    fn open(&self, segment: &SegmentReader, field: Field) -> Result<Option<PartLists>> {
+    /// Its words' posting lists in `segment`, read in the docs of `scope` alone (the hits are
+    /// there); None when a word has no term there.
+    fn open(&self, segment: &SegmentReader, field: Field, scope: Option<&TermScope>) -> Result<Option<PartLists>> {
         if matches!(self.kind, PartKind::Every { .. }) {
             return Ok(Some(PartLists { kind: self.kind.clone(), words: Vec::new(), fieldnorms: None }));
         }
@@ -895,10 +898,11 @@ impl PartSpec {
         }
         let opened = self.lists.get_or_open(segment.segment_id(), || -> Result<Option<Vec<TermLists>>> {
             let mut words = Vec::with_capacity(self.words.len());
+            let docs = TermScope::docs_of(scope, segment)?;
             for names in &self.words {
                 let lists = match names {
-                    Names::Matched(terms) => TermLists::of_terms(segment, field, terms, self.option)?,
-                    Names::Spelled(terms) => TermLists::of_terms(segment, field, terms, self.option)?,
+                    Names::Matched(terms) => TermLists::of_terms_within(segment, field, terms, self.option, docs.clone())?,
+                    Names::Spelled(terms) => TermLists::of_terms_within(segment, field, terms, self.option, docs.clone())?,
                 };
                 match lists {
                     Some(lists) => words.push(lists),
@@ -1012,9 +1016,9 @@ fn on_pool<T: Send>(open: impl FnOnce() -> T + Send) -> T {
 
 /// `specs`' posting lists in `segment` (a part that scores nothing there is left out), opened in
 /// parallel on the search pool.
-fn open_parts(segment: &SegmentReader, field: Field, specs: &[PartSpec]) -> Result<Vec<PartLists>> {
+fn open_parts(segment: &SegmentReader, field: Field, specs: &[PartSpec], scope: Option<&TermScope>) -> Result<Vec<PartLists>> {
     use rayon::prelude::*;
-    let parts = on_pool(|| specs.par_iter().map(|spec| spec.open(segment, field)).collect::<Result<Vec<_>>>())?;
+    let parts = on_pool(|| specs.par_iter().map(|spec| spec.open(segment, field, scope)).collect::<Result<Vec<_>>>())?;
     Ok(parts.into_iter().flatten().collect())
 }
 
@@ -1377,6 +1381,8 @@ pub(crate) struct ScoreSpecs {
     /// Which hits those score (None: all).
     membership: Option<Arc<dyn Weight>>,
     phrases: Vec<PartSpec>,
+    /// See [`ScorePlan::scope`].
+    scope: Option<TermScope>,
 }
 
 impl ScoreSpecs {
@@ -1403,7 +1409,8 @@ impl ScoreSpecs {
             .iter()
             .map(|(groups, terms, lists)| Ok(PartSpec::new(phrase(groups)?, terms).of_span(lists.as_ref())))
             .collect::<Result<Vec<_>>>()?;
-        Ok((ScoreSpecs { field: plan.field, main, membership: plan.main_membership.clone(), phrases }, text_phrase))
+        let membership = plan.main_membership.clone();
+        Ok((ScoreSpecs { field: plan.field, main, membership, phrases, scope: plan.scope.clone() }, text_phrase))
     }
 
     /// The most a hit scores, in any segment.
@@ -1425,9 +1432,9 @@ impl ScoreSpecs {
         let found = membership.as_ref().is_none_or(|(_, scorer)| scorer.doc() != TERMINATED);
         let main: &[PartSpec] = if found { &self.main } else { &[] };
         Ok(ScoreParts {
-            main: open_parts(segment, self.field, main)?,
+            main: open_parts(segment, self.field, main, self.scope.as_ref())?,
             membership: membership.map(|(weight, scorer)| (weight, Mutex::new(Some(scorer)))),
-            phrases: open_parts(segment, self.field, &self.phrases)?,
+            phrases: open_parts(segment, self.field, &self.phrases, self.scope.as_ref())?,
         })
     }
 }
@@ -1876,7 +1883,7 @@ fn summed_scores(
 ) -> Result<Vec<Score>> {
     let open = |ord| {
         CancelToken::check(cancel)?;
-        open_parts(searcher.segment_reader(ord), field, specs)
+        open_parts(searcher.segment_reader(ord), field, specs, None)
     };
     scored_by_segments(keys, open, |segments, keys| {
         let mut out = Vec::with_capacity(keys.len());
@@ -2360,7 +2367,7 @@ fn bm25_window(
             let mut sums: HashMap<DocId, Score> = HashMap::new();
             for (slots, bm25) in &phrases {
                 let kind = PartKind::Phrase { bm25: Some(bm25.clone()), slop: 0, constant: None };
-                let lists = on_pool(|| PartSpec::new(kind, slots).open(segment, field))?;
+                let lists = on_pool(|| PartSpec::new(kind, slots).open(segment, field, None))?;
                 let Some((mut scorer, _)) = lists.and_then(|lists| lists.phrase()) else {
                     continue;
                 };

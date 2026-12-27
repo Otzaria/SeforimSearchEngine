@@ -257,6 +257,12 @@ pub(crate) fn literal_text(hir: &Hir) -> Option<&str> {
     }
 }
 
+/// Whether `pattern`, one word of [`UserRegex::words`], is one text with no choice in it: it matches one word.
+pub(crate) fn is_literal(pattern: &str) -> bool {
+    let parsed = regex_syntax::Parser::new().parse(pattern);
+    parsed.is_ok_and(|hir| literal_text(&strip_captures(hir)).is_some())
+}
+
 /// Otzaria's `is_separator`: whitespace and nothing else, at least once.
 pub(crate) fn is_separator(hir: &Hir) -> bool {
     match hir.kind() {
@@ -878,6 +884,7 @@ impl HebrewRegexQuery {
             marked_terms: self.marked_terms,
             mark_free: self.marked_terms,
             rank: None,
+            class: None,
         }
     }
 
@@ -1511,24 +1518,27 @@ impl LineView {
 /// A line pattern over the whole library (Otzaria's `run_line_search`, as
 /// candidates the host's texts decide): see [`LineIndex::line_regex_search`].
 pub mod library {
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use tantivy::postings::TermInfo;
 use tantivy::query::{AllQuery, BooleanQuery, EnableScoring, MatchedTermsSink, Occur, Query, TermScope};
 use tantivy::{DocId, Searcher};
 
+use regex_syntax::hir::{Hir, HirKind};
+
 use super::{Fragment, LinePlan};
-use crate::index::fm_index::expansion::{expand_cores, FM_CORE_MIN_CHARS};
+use crate::index::fm_index::expansion::{expand_cores_numbered, FM_CORE_MIN_CHARS};
 use crate::index::fm_index::FmIndex;
 use crate::index::lines::{LineIndex, LINE_FLAG_LONG_WORD};
-use crate::search::_line_shape::{Atom, Terms};
-use crate::search::_same_section::DocSetQuery;
+use crate::search::_line_shape::{infos_in, Atom, SegmentInfos, Terms};
+use crate::search::_same_section::{DocRanges, DocSetQuery};
 use crate::search::searcher::pool::search_pool;
-use crate::search::searcher::{CancelToken, HitScope, PlacedCollector, SearchResult};
+use crate::search::searcher::{AnyQuery, CancelToken, HitScope, PlacedCollector, SearchResult};
 use crate::search::snippets::session::{LineSearch, SnippetSession};
 use crate::search::term_expansion::ignore_nikud;
-use crate::tokenizer::character_classifier::is_term_quote;
+use crate::tokenizer::character_classifier::{is_term_mark, is_term_quote};
 use crate::{Error, Result, ResultsOrder, SearchRequest};
 
 /// Otzaria's `FEW_CANDIDATES` rule: once a clause names this few lines, the
@@ -1548,11 +1558,21 @@ const POSTINGS_PER_LINE: u64 = 1024;
 /// Terms so few are read beside any word: only the blocks at its lines are decoded.
 const FEW_TERMS: usize = 8;
 
-/// In one book the dictionary walks of a pattern take at most so many steps (letters of terms
-/// looked at) for each line of the book, together: a step takes tens of ns, a line spared about
-/// 30 us as above. So a small book's search never walks the library's dictionary, and a large
-/// book's may.
+/// In one book the dictionary walks of a line pattern take at most so many steps (bytes of terms
+/// looked at) for each line of the book, together: a step takes about 80 ns, so all of them about
+/// 10 us a line, a third of what a line spared costs the host (the 30 us above). So a small book's
+/// search never walks the library's dictionary, and a large book's may.
 const STEPS_PER_LINE: u64 = 128;
+
+/// The same for the regex words of a book (`crate::search::_book_regex`), where the lines' texts
+/// give the words when the walks do not: such a line is only cut into words, 2.6 us of the engine
+/// and about 2 us of the host's read (190,453 lines, measured on Windows). A walk that ends without
+/// its words is lost work: this one costs at most 0.3 us a line.
+const STEPS_PER_TEXT: u64 = 4;
+
+/// The words of a regex in a book are looked up as for a book of at least so many lines: the 8,192
+/// steps take under 1 ms.
+pub(crate) const FEW_LINES: u64 = 2048;
 
 /// A term read through the FM sidecar counts as so many steps: its letters, and finding it.
 const STEPS_PER_TERM: u64 = 16;
@@ -1594,18 +1614,22 @@ impl Bounds {
 struct Steps(AtomicU64);
 
 impl Steps {
-    /// `book_lines`: the lines of the one book searched; None: no limit.
-    fn new(book_lines: Option<u64>) -> Steps {
-        Steps(AtomicU64::new(book_lines.map_or(u64::MAX, |lines| lines.saturating_mul(STEPS_PER_LINE))))
+    /// `book_lines`: the lines of the one book searched, each worth `per_line` steps; None: no limit.
+    fn new(book_lines: Option<u64>, per_line: u64) -> Steps {
+        Steps(AtomicU64::new(book_lines.map_or(u64::MAX, |lines| lines.saturating_mul(per_line))))
+    }
+
+    fn left(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 
     fn is_spent(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == 0
+        self.left() == 0
     }
 
     /// (One search's walks run one after the other.)
     fn take(&self, steps: u64) {
-        self.0.store(self.0.load(Ordering::Relaxed).saturating_sub(steps), Ordering::Relaxed);
+        self.0.store(self.left().saturating_sub(steps), Ordering::Relaxed);
     }
 }
 
@@ -1654,7 +1678,7 @@ struct Words {
 
 /// A walk of the dictionary with no expansion cap.
 enum Walked {
-    All(BTreeSet<Vec<u8>>, u64),
+    All(BTreeMap<Vec<u8>, SegmentInfos>, u64),
     /// Stopped at so many terms and postings: past the [`Bounds`] (the most there are: out of
     /// [`Steps`]).
     Past(usize, u64),
@@ -1689,12 +1713,21 @@ struct WordReader<'a> {
 }
 
 impl WordReader<'_> {
+    /// The terms of the words read so far.
+    fn terms_kept(&self) -> usize {
+        let of = |known: &Known| match known {
+            Known::Read(words) => words.terms.len(),
+            Known::Past(..) => 0,
+        };
+        self.known.values().map(of).sum()
+    }
+
     /// `fragment`'s terms. With a cap the best of them, as a wildcard's; without one all, or None
     /// where they are not worth reading beside a word of `least` postings ([`Bounds`]).
     fn fragment(&mut self, fragment: &Fragment, least: Option<u64>) -> Result<Option<Words>> {
         let key = (format!("text {}", fragment.text), fragment.start, fragment.end);
         let automaton = || super::super::fragment_automaton(&fragment.text, fragment.start, fragment.end);
-        self.words(key, automaton, Some(fragment), least)
+        self.words(key, automaton, WordShape::Text(fragment), least)
     }
 
     /// The terms of a chain's word, as [`fragment`](Self::fragment).
@@ -1705,14 +1738,15 @@ impl WordReader<'_> {
         }
         let key = (format!("pattern {:?}", atom.pattern), atom.start, atom.end);
         let automaton = || super::super::pattern_automaton(&atom.pattern, atom.start, atom.end);
-        self.words(key, automaton, None, least)
+        let shape = if atom.start && atom.end && length_of(&atom.pattern).is_some() { WordShape::OneLength } else { WordShape::Open };
+        self.words(key, automaton, shape, least)
     }
 
     fn words(
         &mut self,
         key: (String, bool, bool),
         automaton: impl Fn() -> std::result::Result<WordAutomaton, String>,
-        text: Option<&Fragment>,
+        shape: WordShape<'_>,
         least: Option<u64>,
     ) -> Result<Option<Words>> {
         let bounds = Bounds {
@@ -1732,10 +1766,10 @@ impl WordReader<'_> {
         }
         let automaton = automaton().map_err(Error::Unsupported)?;
         let found = if is_capped {
-            Known::Read(self.best(automaton, text)?)
+            Known::Read(self.best(automaton, shape)?)
         } else {
-            let walked = match (text, self.sidecars) {
-                (Some(fragment), Some(fms)) if !fragment.start => {
+            let walked = match (shape, self.sidecars) {
+                (WordShape::Text(fragment), Some(fms)) if !fragment.start => {
                     self.index.sidecar_terms(&automaton, fragment, self.searcher, fms, self.cancel, &bounds, &self.steps)?
                 }
                 _ => self.index.walk_terms(&automaton, self.searcher, self.cancel, &bounds, &self.steps)?,
@@ -1754,89 +1788,188 @@ impl WordReader<'_> {
     }
 
     /// The best terms of `automaton` within the cap, one cap over all segments: the wildcard
-    /// walk's order (shortest first, then the most lines; the word typed, `text`, always kept: no
-    /// other term that holds it is as short), or the same through the sidecars for a `text` open at
-    /// its start. A `text` at a term's start takes first the terms where it stands beside a quote
-    /// ([`stands_alone`]): that order needs every term, and here they are one branch of the
-    /// dictionary. For a `text` open at its start it would be the whole dictionary, where shortest
-    /// first stops early.
-    fn best(&self, automaton: WordAutomaton, text: Option<&Fragment>) -> Result<Words> {
-        let field = self.index.fields.text;
-        let marked_terms = self.index.options.keep_marks;
-        let segments = self.searcher.segment_readers();
-        let mut inverted = Vec::with_capacity(segments.len());
-        for segment in segments {
-            inverted.push(segment.inverted_index(field)?);
-        }
+    /// walk's order (shortest first, then the most lines; the word typed always kept: no
+    /// other term that holds it is as short), or the same through the sidecars for a text open at
+    /// its start. For a text at a term's start the text alone comes first, then the terms where a
+    /// quote follows it, a word edge of the text too, then those where a letter does
+    /// ([`after_text`]), in the same walk.
+    fn best(&self, automaton: WordAutomaton, shape: WordShape<'_>) -> Result<Words> {
+        let text = match shape {
+            WordShape::Text(text) => Some(text),
+            WordShape::OneLength | WordShape::Open => None,
+        };
         let pinned = text.map_or_else(Vec::new, |text| ignore_nikud::exact_forms(&text.text));
-        let by_quote = text.filter(|text| text.start && !text.end && text.text.chars().count() >= FM_CORE_MIN_CHARS);
-        let rank = by_quote.map(|text| {
-            let letters: Vec<char> = text.text.chars().filter(|&c| !is_term_quote(c)).collect();
-            Arc::new(move |term: &[u8]| u32::from(!stands_alone(term, &letters))) as tantivy::query::ExpansionRank
-        });
         let mut found = None;
         // (the sidecar path does not look at the scope)
         if let (Some(fragment), Some(fms), None) = (text.filter(|text| !text.start), self.sidecars, &self.scope) {
-            let parts: Vec<(&FmIndex, &tantivy::InvertedIndexReader)> =
-                fms.iter().zip(&inverted).map(|(fm, inverted)| (&**fm, &**inverted)).collect();
-            let accepts = |term: &[u8]| self.index.accepts(&automaton, term);
-            let cores = [fragment.text.clone()];
-            found = expand_cores(&parts, &accepts, &cores, self.cap, marked_terms, &pinned, None, self.cancel, None)?;
+            found = self.best_of_sidecars(&automaton, fragment, fms, &pinned)?;
         }
         let (terms, truncated) = match found {
             Some(found) => found,
             None => {
-                let sink = MatchedTermsSink::new();
-                let plan = ignore_nikud::WeightPlan {
-                    field,
-                    sink: Some(&sink),
-                    cap: Some(self.cap),
-                    segments: Some(segments),
-                    pinned,
-                    marked_terms,
-                    mark_free: marked_terms,
-                    rank,
-                    cancel: self.cancel.map(|cancel| cancel.flag()),
-                    scope: self.scope.clone(),
-                };
-                let weight = plan.boxed(automaton);
-                for segment in segments {
-                    search_pool().install(|| weight.collect_matched_terms(segment))?;
-                    CancelToken::check(self.cancel)?;
-                }
-                (sink.take_bytes(), sink.is_truncated())
+                let by_quote = text.filter(|text| text.start && !text.end && text.text.chars().count() >= FM_CORE_MIN_CHARS);
+                let class = by_quote.map(|text| after_text(&text.text));
+                // (the text alone comes first in any case)
+                let pinned = if class.is_some() { Vec::new() } else { pinned };
+                // every match is as long as the others, so shortest first cannot stop before it has
+                // seen them all, and has every beginning of them in memory: read in dictionary order,
+                // in parts, the order of the best is the same
+                let in_order = matches!(shape, WordShape::OneLength);
+                self.walk_best(automaton, pinned, class, in_order)?
             }
         };
-        let mut postings = 0;
-        for inverted in &inverted {
-            for term in &terms {
-                postings += inverted.terms().get(term)?.map_or(0, |info| u64::from(info.doc_freq));
+        let postings = terms.values().flatten().map(|(_, info)| u64::from(info.doc_freq)).sum();
+        Ok(Words { terms: Arc::new(terms), postings, truncated })
+    }
+
+    /// The best terms of `fragment`, open at its start, through the FM sidecars (None: they do not
+    /// answer it), and whether there are more.
+    fn best_of_sidecars(
+        &self,
+        automaton: &WordAutomaton,
+        fragment: &Fragment,
+        fms: &[Arc<FmIndex>],
+        pinned: &[Vec<u8>],
+    ) -> Result<Option<(BTreeMap<Vec<u8>, SegmentInfos>, bool)>> {
+        let field = self.index.fields.text;
+        let segments = self.searcher.segment_readers();
+        let mut inverted = Vec::with_capacity(fms.len());
+        for segment in segments {
+            inverted.push(segment.inverted_index(field)?);
+        }
+        let parts: Vec<(&FmIndex, &tantivy::InvertedIndexReader)> =
+            fms.iter().zip(&inverted).map(|(fm, inverted)| (&**fm, &**inverted)).collect();
+        let accepts = |term: &[u8]| self.index.accepts(automaton, term);
+        let cores = [fragment.text.clone()];
+        let marked_terms = self.index.options.keep_marks;
+        let found = expand_cores_numbered(&parts, &accepts, &cores, fragment.end, self.cap, marked_terms, pinned, None, self.cancel, None)?;
+        let Some((terms, truncated)) = found else {
+            return Ok(None);
+        };
+        let mut read = BTreeMap::new();
+        for (term, numbers) in terms {
+            let mut infos = SegmentInfos::with_capacity(numbers.len());
+            for (part, ord) in numbers {
+                let info = inverted[part].terms().term_info_from_ord(ord)?;
+                infos.extend(info.map(|info| (segments[part].segment_id(), info)));
+            }
+            read.insert(term, infos);
+        }
+        Ok(Some((read, truncated)))
+    }
+
+    /// The best terms of `automaton` within the cap in the wildcard walk's order (`class` before
+    /// it), `pinned` among them, and whether there are more. `in_order`: the dictionary read in its
+    /// order, not shortest first.
+    fn walk_best(
+        &self,
+        automaton: WordAutomaton,
+        pinned: Vec<Vec<u8>>,
+        class: Option<tantivy::query::ExpansionClass>,
+        in_order: bool,
+    ) -> Result<(BTreeMap<Vec<u8>, SegmentInfos>, bool)> {
+        let marked_terms = self.index.options.keep_marks;
+        let segments = self.searcher.segment_readers();
+        let plan = ignore_nikud::WeightPlan {
+            field: self.index.fields.text,
+            sink: None,
+            cap: Some(self.cap),
+            segments: Some(segments),
+            pinned,
+            marked_terms,
+            mark_free: marked_terms,
+            // (a walk with a rank is in dictionary order; one rank for all leaves the order alone)
+            rank: in_order.then(|| Arc::new(|_: &[u8]| 0u32) as tantivy::query::ExpansionRank),
+            class,
+            cancel: self.cancel.map(|cancel| cancel.flag()),
+            scope: self.scope.clone(),
+        };
+        let (found, truncated) = search_pool().install(|| plan.terms(automaton, segments))?;
+        CancelToken::check(self.cancel)?;
+        let mut terms: BTreeMap<Vec<u8>, SegmentInfos> = BTreeMap::new();
+        for (segment, found) in segments.iter().zip(found) {
+            for (term, info) in found {
+                terms.entry(term).or_default().push((segment.segment_id(), info));
             }
         }
-        Ok(Words { terms: Arc::new(terms.into_iter().collect()), postings, truncated })
+        Ok((terms, truncated))
     }
 }
 
-/// Whether `term` starts with `letters` (quotes aside) as a word: nothing after them, or a quote,
-/// where the text has a word edge too.
-fn stands_alone(term: &[u8], letters: &[char]) -> bool {
-    let term = ignore_nikud::strip_mark_bytes(term);
-    let Ok(term) = std::str::from_utf8(&term) else { return false };
-    let mut left = letters.iter();
-    for c in term.chars() {
-        if is_term_quote(c) {
-            if left.as_slice().is_empty() {
-                return true;
-            }
-            continue;
+/// What is known of a word's terms before they are read.
+#[derive(Clone, Copy)]
+enum WordShape<'a> {
+    /// They hold this text.
+    Text(&'a Fragment),
+    /// All have as many letters.
+    OneLength,
+    Open,
+}
+
+/// The letters of every match of `pattern`, when that is one number.
+fn length_of(pattern: &Hir) -> Option<usize> {
+    match pattern.kind() {
+        HirKind::Empty | HirKind::Look(_) => Some(0),
+        HirKind::Literal(text) => std::str::from_utf8(&text.0).ok().map(|text| text.chars().count()),
+        HirKind::Class(_) => Some(1),
+        HirKind::Repetition(repeated) if repeated.max == Some(repeated.min) => {
+            Some(length_of(&repeated.sub)?.saturating_mul(repeated.min as usize))
         }
-        match left.next() {
-            Some(&letter) if letter == c => {}
-            // another letter, or one that follows them directly
-            _ => return false,
+        HirKind::Repetition(_) => None,
+        HirKind::Capture(capture) => length_of(&capture.sub),
+        HirKind::Concat(parts) => parts.iter().map(length_of).sum(),
+        HirKind::Alternation(parts) => {
+            let mut lengths = parts.iter().map(length_of);
+            let first = lengths.next()??;
+            lengths.all(|length| length == Some(first)).then_some(first)
         }
     }
-    left.as_slice().is_empty()
+}
+
+/// The class of a term by what stands right after `text` in it: 0 for the text alone, 1 for a quote
+/// and then a letter, 2 for a letter, and for what is not the text. Marks, and quotes inside the text
+/// or at the term's end, count as nothing.
+fn after_text(text: &str) -> tantivy::query::ExpansionClass {
+    let letters: Vec<char> = text.chars().filter(|&c| !is_term_quote(c)).collect();
+    Arc::new(move |term: &[u8]| {
+        let Ok(term) = std::str::from_utf8(term) else {
+            return (2, true);
+        };
+        let mut left = letters.iter();
+        let mut is_after_quote = false;
+        for c in term.chars().filter(|&c| !is_term_mark(c)) {
+            if is_term_quote(c) {
+                is_after_quote = left.as_slice().is_empty();
+                continue;
+            }
+            match left.next() {
+                Some(&letter) if letter == c => {}
+                None if is_after_quote => return (1, true),
+                _ => return (2, true),
+            }
+        }
+        // (a longer term may still be of another class)
+        (if left.as_slice().is_empty() { 0 } else { 2 }, false)
+    })
+}
+
+/// The terms of a line pattern's word, read by the walk that found them.
+struct KnownTerms(Terms);
+
+impl tantivy::query::SpanTermSource for KnownTerms {
+    fn match_term_infos(&self, reader: &tantivy::SegmentReader) -> tantivy::Result<Vec<TermInfo>> {
+        Ok(infos_in(&self.0, reader))
+    }
+
+    fn report_terms(&self, reader: &tantivy::SegmentReader) -> tantivy::Result<bool> {
+        let id = reader.segment_id();
+        Ok(self.0.values().flatten().any(|(own, _)| *own == id))
+    }
+}
+
+/// Whether `terms` has every term of `some`.
+fn has_all(terms: &Terms, some: &Terms) -> bool {
+    some.len() <= terms.len() && some.keys().all(|term| terms.contains_key(term))
 }
 
 /// What the index says of a pattern ([`LineIndex::line_candidates`]).
@@ -1845,6 +1978,25 @@ struct Narrowed {
     query: Option<Box<dyn Query>>,
     /// The expansion cap left out terms the query would name.
     truncated: bool,
+    /// The terms read for the pattern's words (for the timing line).
+    kept: usize,
+}
+
+/// What this process did for terms so far (for the timing line; other searches count too).
+struct TermWork {
+    nodes: u64,
+    settled: u64,
+    postings: u64,
+}
+
+impl TermWork {
+    fn so_far() -> TermWork {
+        TermWork {
+            nodes: MatchedTermsSink::nodes_walked(),
+            settled: MatchedTermsSink::groups_settled(),
+            postings: MatchedTermsSink::settling_postings(),
+        }
+    }
 }
 
 impl LineIndex {
@@ -1886,6 +2038,7 @@ impl LineIndex {
         let plan = Arc::new(crate::search::_regex::parse_line(pattern).map_err(|e| Error::Unsupported(e.to_string()))?);
         let timing = crate::engine_timing();
         let t = std::time::Instant::now();
+        let work = timing.then(TermWork::so_far);
         // one snapshot per part, taken once: the search's searcher is these
         // (or their union) and each part's FM sidecar is its own snapshot's
         // (a reload in between must not pair a sidecar with another segment)
@@ -1895,8 +2048,11 @@ impl LineIndex {
             [(_, one)] => one.clone(),
             _ => Searcher::union(&parts.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>())?,
         };
-        let book_lines = self.one_book(&searcher, request)?;
-        let Narrowed { query, truncated } = self.line_candidates(&plan, request, &searcher, &parts, book_lines, cancel.as_ref())?;
+        let scope = self.docs_in_scope(&searcher, HitScope::of(request))?;
+        let book_lines = self.one_book(&searcher, request, scope.as_ref())?;
+        let docs = scope.as_ref().map(|scope| &scope.docs);
+        let Narrowed { query, truncated, kept } =
+            self.line_candidates(&plan, request, &searcher, &parts, book_lines, docs, cancel.as_ref())?;
         if timing {
             eprintln!(
                 "  [timing] line regex candidates ({}): {:.1} ms",
@@ -1904,11 +2060,20 @@ impl LineIndex {
                 t.elapsed().as_secs_f64() * 1000.0
             );
         }
+        if let Some(before) = work {
+            let now = TermWork::so_far();
+            eprintln!(
+                "  [timing] line regex words: {kept} terms kept, {} beginnings of terms walked, {} cut groups settled, {} postings read",
+                now.nodes - before.nodes,
+                now.settled - before.settled,
+                now.postings - before.postings
+            );
+        }
         CancelToken::check(cancel.as_ref())?;
         let query: Box<dyn Query> = query.unwrap_or_else(|| Box::new(AllQuery));
         let collector = PlacedCollector {
             fields: self.fields,
-            scope: HitScope::of(request),
+            scope: scope.as_ref().map(|scope| scope.scope.clone()),
             drop_sections: None,
             keep_docs: false,
             after: request.after_position,
@@ -1928,7 +2093,7 @@ impl LineIndex {
         let weight: Arc<dyn tantivy::query::Weight> = Arc::from(query.weight(EnableScoring::disabled_from_searcher(&searcher))?);
         // catalog order (Otzaria sorts its line hits by catalogue) or generation
         // order, streamed as a word search's
-        let source = self.order_scan(&weight, &searcher, &collector, request, cancel.as_ref())?;
+        let source = self.order_scan(&weight, &searcher, &collector, request, scope.as_ref(), cancel.as_ref())?;
         let notices = if request.order == ResultsOrder::Relevance {
             vec![NOTICE_LINE_REGEX_CATALOG.to_string()]
         } else {
@@ -1942,7 +2107,8 @@ impl LineIndex {
     /// (rarest first), plus the lines with a word too long to be a term (no
     /// clause can name it); every line when no clause narrows the search, or
     /// the index has no line flags (a too-long word's lines are unknown).
-    /// `book_lines`: [`LineIndex::one_book`] of `request`.
+    /// `book_lines`: [`LineIndex::one_book`] of `request`; `scope`: its docs ([`LineIndex::docs_in_scope`]).
+    #[allow(clippy::too_many_arguments)]
     fn line_candidates(
         &self,
         plan: &LinePlan,
@@ -1950,6 +2116,7 @@ impl LineIndex {
         searcher: &Searcher,
         parts: &[(&LineIndex, Searcher)],
         book_lines: Option<u64>,
+        scope: Option<&TermScope>,
         cancel: Option<&CancelToken>,
     ) -> Result<Narrowed> {
         // a fragment open at its start reads the FM sidecar (any place in a
@@ -1961,9 +2128,9 @@ impl LineIndex {
             sidecars: sidecars.as_deref(),
             cancel,
             cap: if book_lines.is_some() { 0 } else { request.max_expanded_terms },
-            scope: self.cap_scope(searcher, request)?.map(|(scope, _)| scope),
+            scope: scope.filter(|_| request.cap_in_scope).cloned(),
             most: most_postings(book_lines),
-            steps: Steps::new(book_lines),
+            steps: Steps::new(book_lines, STEPS_PER_LINE),
             known: Default::default(),
         };
         let mut truncated = false;
@@ -1992,7 +2159,7 @@ impl LineIndex {
                 if terms.is_empty() {
                     terms = found.terms;
                 } else {
-                    Arc::make_mut(&mut terms).extend(found.terms.iter().cloned());
+                    Arc::make_mut(&mut terms).extend(found.terms.iter().map(|(term, infos)| (term.clone(), infos.clone())));
                 }
             }
             clauses.push((if terms.is_empty() { 0 } else { postings }, terms, is_cut));
@@ -2004,7 +2171,8 @@ impl LineIndex {
         // its terms to narrow (`/אמר לו$/`: the words far apart in a line are
         // no candidate); the walk is shared (issue #55 item 63)
         let least = clauses.first().map(|(postings, ..)| *postings);
-        let shapes = self.shape_query(plan, &mut reader, least)?;
+        let shapes = self.shape_query(plan, &mut reader, least, scope)?;
+        let kept = reader.terms_kept();
         let mut must: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for (_, terms, is_cut) in clauses {
             if terms.is_empty() {
@@ -2017,12 +2185,12 @@ impl LineIndex {
             // atom whose terms are all the clause's: a line the chain names
             // holds one of them) names no line fewer: left out, its postings
             // are not read a second time
-            if shapes.as_ref().is_some_and(|shapes| shapes.chains.iter().all(|atoms| atoms.iter().any(|a| a.is_subset(&terms)))) {
+            if shapes.as_ref().is_some_and(|shapes| shapes.chains.iter().all(|atoms| atoms.iter().any(|a| has_all(&terms, a)))) {
                 continue;
             }
             // (only a clause that limits the hits can have cut any)
             truncated |= is_cut;
-            must.push((Occur::Must, Box::new(crate::ExactTermsQuery::new(self.fields.text, terms.iter().cloned().collect()))));
+            must.push((Occur::Must, self.any_of(terms, scope)));
         }
         if let Some(shapes) = shapes {
             truncated |= shapes.truncated;
@@ -2039,7 +2207,7 @@ impl LineIndex {
             _ => None,
         };
         if must.is_empty() {
-            return Ok(Narrowed { query: short, truncated: false });
+            return Ok(Narrowed { query: short, truncated: false, kept });
         }
         let narrowed: Box<dyn Query> = Box::new(BooleanQuery::new(must));
         let with_short = |q: Box<dyn Query>| -> Box<dyn Query> {
@@ -2055,9 +2223,9 @@ impl LineIndex {
             LongWords::NoLine => Some(with_short(narrowed)),
             // no flags column: a line's too-long word is unknown, so the
             // fixed words cannot narrow (every line a candidate, or the short ones)
-            LongWords::Unknown => return Ok(Narrowed { query: short, truncated: false }),
+            LongWords::Unknown => return Ok(Narrowed { query: short, truncated: false, kept }),
         };
-        Ok(Narrowed { query, truncated })
+        Ok(Narrowed { query, truncated, kept })
     }
 
     /// The pattern's word-position condition ([`LinePlan::shapes`]) as a
@@ -2065,8 +2233,14 @@ impl LineIndex {
     /// gaps, `^` and `$` around them (an atom it gives none is dropped, the gaps around it add
     /// up). None when the index has no positions or some chain keeps
     /// no atom (it bounds nothing); an empty query when no chain can match.
-    /// `least`: the postings of the rarest clause.
-    fn shape_query(&self, plan: &LinePlan, reader: &mut WordReader<'_>, least: Option<u64>) -> Result<Option<Shapes>> {
+    /// `least`: the postings of the rarest clause. `scope`: the docs asked for (None: all).
+    fn shape_query(
+        &self,
+        plan: &LinePlan,
+        reader: &mut WordReader<'_>,
+        least: Option<u64>,
+        scope: Option<&TermScope>,
+    ) -> Result<Option<Shapes>> {
         use crate::search::_line_shape::{without, ShapeQuery};
         if !self.options.positions || plan.shapes.is_empty() {
             return Ok(None);
@@ -2074,7 +2248,7 @@ impl LineIndex {
         let line_last = self.fields.line_last.map(|f| reader.searcher.schema().get_field_name(f).to_string());
         let mut alternatives: Vec<Box<dyn Query>> = Vec::new();
         // the terms of the chains that are one word, wherever it is
-        let mut lone = BTreeSet::new();
+        let mut lone = BTreeMap::new();
         let mut chains: Vec<Vec<Terms>> = Vec::new();
         let mut truncated = false;
         for shape in &plan.shapes {
@@ -2112,15 +2286,22 @@ impl LineIndex {
             let terms: Vec<Terms> = atoms.into_iter().flatten().map(|words| words.terms).collect();
             if kept.atoms.len() == 1 && kept.start_max.is_none() && kept.end_slack.is_none() {
                 // no position to check
-                lone.extend(terms[0].iter().cloned());
+                lone.extend(terms[0].iter().map(|(term, infos)| (term.clone(), infos.clone())));
             } else {
-                let shape = ShapeQuery { field: self.fields.text, line_last: line_last.clone(), shape: kept, terms: terms.clone() };
+                let shape = ShapeQuery {
+                    field: self.fields.text,
+                    line_last: line_last.clone(),
+                    shape: kept,
+                    terms: terms.clone(),
+                    scope: scope.cloned(),
+                    cancel: reader.cancel.cloned(),
+                };
                 alternatives.push(Box::new(shape));
             }
             chains.push(terms);
         }
         if !lone.is_empty() {
-            alternatives.push(Box::new(crate::ExactTermsQuery::new(self.fields.text, lone.into_iter().collect())));
+            alternatives.push(self.any_of(Arc::new(lone), scope));
         }
         let query: Box<dyn Query> = match alternatives.len() {
             0 => Box::new(tantivy::query::EmptyQuery),
@@ -2128,6 +2309,11 @@ impl LineIndex {
             _ => Box::new(BooleanQuery::new(alternatives.into_iter().map(|q| (Occur::Should, q)).collect())),
         };
         Ok(Some(Shapes { query, chains, truncated }))
+    }
+
+    /// The lines in `scope` that hold one of `terms`.
+    fn any_of(&self, terms: Terms, scope: Option<&TermScope>) -> Box<dyn Query> {
+        Box::new(AnyQuery { field: self.fields.text, source: Arc::new(KnownTerms(terms)), scope: scope.cloned() })
     }
 
     /// Whether `automaton` accepts `term` (marks zero width on an index that keeps them).
@@ -2151,7 +2337,7 @@ impl LineIndex {
         bounds: &Bounds,
         steps: &Steps,
     ) -> Result<Walked> {
-        let mut found = BTreeSet::new();
+        let mut found: BTreeMap<Vec<u8>, SegmentInfos> = BTreeMap::new();
         let mut postings = 0u64;
         let mut seen = 0u64;
         for segment in searcher.segment_readers() {
@@ -2167,8 +2353,12 @@ impl LineIndex {
                         }
                         // summed over the segments (a term in several counts in each)
                         postings += u64::from(stream.value().doc_freq);
-                        if !found.contains(stream.key()) {
-                            found.insert(stream.key().to_vec());
+                        let info = (segment.segment_id(), stream.value().clone());
+                        match found.get_mut(stream.key()) {
+                            Some(infos) => infos.push(info),
+                            None => {
+                                found.insert(stream.key().to_vec(), vec![info]);
+                            }
                         }
                         if !bounds.allow(found.len(), postings) {
                             return Ok(Walked::Past(found.len(), postings));
@@ -2203,7 +2393,7 @@ impl LineIndex {
         steps: &Steps,
     ) -> Result<Walked> {
         let core = crate::index::fm_index::file::text_form(&fragment.text);
-        let mut found = BTreeSet::new();
+        let mut found: BTreeMap<Vec<u8>, SegmentInfos> = BTreeMap::new();
         let mut postings = 0u64;
         let mut seen = 0u64;
         let mut term = Vec::new();
@@ -2220,12 +2410,20 @@ impl LineIndex {
                     CancelToken::check(cancel)?;
                 }
                 term.clear();
-                if !dict.ord_to_term(u64::from(rowid) - 1, &mut term)? || !self.accepts(automaton, &term) {
+                let ord = u64::from(rowid) - 1;
+                if !dict.ord_to_term(ord, &mut term)? || !self.accepts(automaton, &term) {
                     continue;
                 }
-                postings += dict.get(&term)?.map_or(0, |info| u64::from(info.doc_freq));
-                if !found.contains(&term) {
-                    found.insert(term.clone());
+                let Some(info) = dict.term_info_from_ord(ord)? else {
+                    continue;
+                };
+                postings += u64::from(info.doc_freq);
+                let info = (segment.segment_id(), info);
+                match found.get_mut(&term) {
+                    Some(infos) => infos.push(info),
+                    None => {
+                        found.insert(term.clone(), vec![info]);
+                    }
                 }
                 if !bounds.allow(found.len(), postings) {
                     return Ok(Walked::Past(found.len(), postings));
@@ -2236,6 +2434,24 @@ impl LineIndex {
     }
 }
 
+/// What [`LineIndex::walk_for_book`] found.
+pub(crate) struct BookWalk {
+    /// The terms of the first words, whole.
+    pub(crate) terms: Vec<BTreeSet<Vec<u8>>>,
+    /// The steps taken, those of the walk before it too.
+    pub(crate) steps: u64,
+    /// Why the next word has no terms.
+    stopped: Option<Stopped>,
+}
+
+/// Where a word's walk ended before its last term.
+enum Stopped {
+    /// Out of [`Steps`], after so many on this word.
+    Steps(u64),
+    /// Past the [`Bounds`] at so many terms and postings.
+    Bounds(usize, u64),
+}
+
 /// See [`Bounds::most`].
 fn most_postings(book_lines: Option<u64>) -> u64 {
     book_lines.map_or(u64::MAX, |lines| lines.saturating_mul(POSTINGS_PER_LINE))
@@ -2243,30 +2459,94 @@ fn most_postings(book_lines: Option<u64>) -> u64 {
 
 impl LineIndex {
     /// The terms of `words`, one after the other, as far as looking them up in the whole dictionary
-    /// is worth it for a book of `book_lines` lines (within the [`Bounds`] and [`Steps`] of a line
-    /// pattern's words): each answer is whole, and the words past them have none.
+    /// is worth it where the texts of `lines` lines tell them too (within the [`Bounds`] of a line
+    /// pattern's words in a book of so many, and [`STEPS_PER_TEXT`]): each answer is whole, and the words
+    /// past them have none. Of the terms only those in `docs` (per segment, of the book) are kept:
+    /// the others can give no hit, and the search has nothing to read for them.
+    ///
+    /// `before`: the walk for fewer lines that stopped at the first of `words`. Its steps count too,
+    /// and nothing is walked where it is known that this one would stop at that word again.
     pub(crate) fn walk_for_book(
         &self,
         words: &[crate::RegexWord],
         searcher: &Searcher,
-        book_lines: u64,
+        lines: u64,
+        docs: &[DocRanges],
+        before: Option<&BookWalk>,
         cancel: Option<&CancelToken>,
-    ) -> Result<Vec<BTreeSet<Vec<u8>>>> {
+    ) -> Result<BookWalk> {
+        let lines = lines.max(FEW_LINES);
         let bounds = Bounds {
             terms: MOST_TERMS.load(Ordering::Relaxed),
             lines: searcher.num_docs(),
             least: None,
-            most: most_postings(Some(book_lines)),
+            most: most_postings(Some(lines)),
         };
-        let steps = Steps::new(Some(book_lines));
-        let mut found = Vec::new();
+        let steps = Steps::new(Some(lines), STEPS_PER_TEXT);
+        let budget = steps.left();
+        steps.take(before.map_or(0, |before| before.steps));
+        let mut walk = BookWalk { terms: Vec::new(), steps: 0, stopped: None };
+        let stops_again = |stopped: &Stopped| match *stopped {
+            Stopped::Steps(taken) => steps.left() <= taken,
+            Stopped::Bounds(terms, postings) => !bounds.allow(terms, postings),
+        };
+        if before.and_then(|before| before.stopped.as_ref()).is_some_and(stops_again) {
+            walk.steps = budget - steps.left();
+            return Ok(walk);
+        }
         for word in words {
+            let left = steps.left();
             match self.walk_terms(&word.automaton(), searcher, cancel, &bounds, &steps)? {
-                Walked::All(terms, _) => found.push(terms),
-                Walked::Past(..) => break,
+                Walked::All(terms, _) => walk.terms.push(self.terms_in(terms, searcher, docs, cancel)?),
+                Walked::Past(..) if steps.is_spent() => {
+                    walk.stopped = Some(Stopped::Steps(left));
+                    break;
+                }
+                Walked::Past(terms, postings) => {
+                    walk.stopped = Some(Stopped::Bounds(terms, postings));
+                    break;
+                }
             }
         }
-        Ok(found)
+        walk.steps = budget - steps.left();
+        Ok(walk)
+    }
+
+    /// Those of `terms` with a doc in `docs` (per segment): of each one's postings, the block there.
+    fn terms_in(
+        &self,
+        terms: BTreeMap<Vec<u8>, SegmentInfos>,
+        searcher: &Searcher,
+        docs: &[DocRanges],
+        cancel: Option<&CancelToken>,
+    ) -> Result<BTreeSet<Vec<u8>>> {
+        use rayon::prelude::*;
+        let segments = searcher.segment_readers().iter().zip(docs).filter(|(_, docs)| !docs.is_empty());
+        let segments: Vec<_> =
+            segments.map(|(segment, docs)| Ok((segment.segment_id(), segment.inverted_index(self.fields.text)?, docs))).collect::<Result<_>>()?;
+        let is_in = |infos: &SegmentInfos| -> Result<bool> {
+            for (id, info) in infos {
+                if let Some((_, inverted, docs)) = segments.iter().find(|(own, ..)| own == id) {
+                    if tantivy::query::term_in_doc_ranges(inverted, info, docs)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        };
+        let terms: Vec<(Vec<u8>, SegmentInfos)> = terms.into_iter().collect();
+        let kept = |terms: &[(Vec<u8>, SegmentInfos)]| -> Result<Vec<Vec<u8>>> {
+            CancelToken::check(cancel)?;
+            let mut kept = Vec::new();
+            for (term, infos) in terms {
+                if is_in(infos)? {
+                    kept.push(term.clone());
+                }
+            }
+            Ok(kept)
+        };
+        let kept: Vec<Vec<Vec<u8>>> = search_pool().install(|| terms.par_chunks(1024).map(kept).collect::<Result<_>>())?;
+        Ok(kept.into_iter().flatten().collect())
     }
 }
 

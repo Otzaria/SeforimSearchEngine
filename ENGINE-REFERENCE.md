@@ -1825,7 +1825,8 @@ way: every query, collector and statistic sees one index with more segments.
   - Relevance scan (`engine/src/search/_ranked_scan.rs`; issue #72): the hits are
     scored as the query's scorers find them, clause by clause, by the tantivy fork's
     `PrunedScan` (`query/pruned_scan.rs`). Each clause (`order.rs`, `PartKind`) knows
-    the most it can add. Once 1,024 places are taken and 2,048 hits found, only the lines of
+    the most it can add. Once 1,024 places are taken and 2,048 hits found (or the last place scores
+    the most a hit can: no later hit can take one, and the scan ends there), only the lines of
     the clauses that can still beat the last place are looked at (or the query's own, where it
     holds fewer), the filters and the clauses that
     read positions come last, and a line is given up as soon as the rest can't reach a
@@ -1849,8 +1850,8 @@ way: every query, collector and statistic sees one index with more segments.
     and its score, 12 bytes, sorted in place per segment, its base books' hits apart from the
     others'; the segments are merged, and a hit's line, book and position read, as the reader
     takes them. The scan for the first places keeps the hits it scores in
-    the same 12 bytes as long as it passed none over, per segment and group (`Candidates::known`):
-    the complete order reads the others alone. So a search with at most 2,048 in-line hits, and
+    the same 12 bytes up to the first it passed over, or up to where it ended, per segment and group
+    (`Candidates::known`, `ReadUpTo`): the complete order goes on from there. So a search with at most 2,048 in-line hits, and
     one whose scores never let a hit be passed over (an ordered phrase: BM25 does not reach its
     bound), scores each hit once; its 12 bytes a hit are then held from the first page on. A clause every hit of the main query holds (a word's all matched
     terms, when all the words are needed) is a constant and opens no posting list. Every hit is read before the first
@@ -4026,9 +4027,10 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
 - **Known deficiency (kept by choice): no lookup of words by length.** The term dictionary is
   sorted by text, so a pattern that only asks for a length (`/[א-ת]{15,}/`: every Hebrew word of 15
   letters or more) keeps every shorter prefix alive and walks the whole dictionary once (issue #55
-  item 6; ~2.5 s on the full library before the change below). A capped walk whose matches stay
-  under the cap now reads them in one depth-first pass (tantivy `AutomatonWeight::all_under_cap`)
-  instead of the shortest-first walk, which held every level's frontier. Nothing more was built
+  item 6; ~2.5 s on the full library before the change below). A capped walk that holds
+  over 16,384 beginnings of terms and has met few terms asks once, in one depth-first pass (tantivy
+  `AutomatonWeight::all_under_cap`), whether all matches fit the cap, instead of going on with every
+  level's beginnings. Nothing more was built
   (no in-memory length list, no index change) because we know of no real-life use for searching by
   word length. If it is ever needed it must be fixed with a by-length term list, which is an index
   format change.
@@ -4053,9 +4055,10 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   `one_book: true`, a book with its notes book: `LineIndex::one_book`) finds exactly
   what the regex finds in the book's lines, as if it ran on their text. `max_expanded_terms` (the word's own too) and `decline_over_cap` do not apply to it,
   `truncated` is never set for it. A wider scope keeps the cap.
-  The cost follows the book: the walks of the library's dictionary may take 128 steps (letters of
-  terms looked at) for each line of the book, all together, and read 1024 postings a line
-  (`Steps`, `Bounds::most`; a word of up to 8 terms is always read). Within that every term is
+  The cost follows the book: the walks of the library's dictionary may take so many steps (bytes of
+  terms looked at, about 80 ns each) for each line of the book, all together, 128 on the line and 4 by
+  word (there a line costs about 5 us, so a walk that ends without its words is lost for at most 0.3
+  us a line), and read 1024 postings a line (`Steps`, `Bounds::most`; a word of up to 8 terms is always read). Within that every term is
   taken; past it none is, never a part of them:
   - On the line: the words that fit narrow the book's lines (with their distances and `$`); with
     none left every line of the book is a candidate. `max_hits` does not cut them. Test
@@ -4072,7 +4075,8 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
     sections, scores, two lines and the combined search work as for any word.
     Lines asked for: the scope's; with a section scope the rest of the sections it cuts, over two
     lines the line after it; and only the ones that hold the request's plain words where a match
-    needs all its words in one line (no phrase alternative, partial matching, section or second line).
+    needs all its words in one line (no phrase alternative, partial matching, section or second line). A regex
+    word that is one text (`אמר` in `/[א-ת]+ש אמר/`) is a plain word here, whoever sends it.
     These plain words are then expanded twice, here and in the search: it needs their forms, match
     tiers and cap report, which a request cannot carry.
     `regex_terms_stamp` names what the terms are of (`terms_stamp`): the state of the index
@@ -4089,14 +4093,43 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   given for an index are not used).
 - **Under the cap a line pattern's fixed text** keeps the whole word always (nothing that holds it
   is as short), then the shortest: `[ו]אמר` (the term ואמר) is among the first for `/אמר לו$/`. A
-  text at a word's start (`/ אמר\S*/`) takes first the words where a quote follows it. For a text
-  open at its start that order would read the whole dictionary, so it stays shortest first, with the
-  FM sidecar too (both give the same terms).
-- **Known deficiency: relevance reads a segment twice when a reader goes past the first places.**
-  When the places are taken in the middle of a segment, what the first scan read there is dropped
-  (`SectionRead::known` None) and `CompleteOrder::every_hit` reads the segment from its start, its
-  lists opened again: they are let go before page one is given, since a host may stay there. Plan:
-  the second scan reads only what the first left.
+  text at a word's start (`/ אמר\S*/`) takes first the words where a quote follows it. It is one
+  walk with three classes of terms (`after_text`, tantivy `set_expansion_class`: the text alone, a
+  quote after it, a letter after it), each shortest first; what is left of a class is not visited
+  once the cap has no room for it, so it does not go over every word the text begins. For a text open at its start that order would read the whole dictionary, so it stays
+  shortest first, with the FM sidecar too (both give the same terms; of a text that also ends its
+  word the sidecar reads only the terms that end with it). A word whose matches are all
+  of one length (`[א-ת]{9}`) has no shortest: the dictionary is walked once, in parallel, and the
+  terms in the most lines are kept.
+- **A line pattern's open word is asked last** (`_line_shape.rs`, `BroadScorer`): of an atom in over
+  64 lists with 16 times the postings of the rarest atom, only the positions in the lines the
+  other atoms leave (their distances checked) are read, in batches of 128 lines and more: tantivy `PositionsOf` goes through each list once a
+  batch, side by side with the lines, decodes only the blocks at them, and reads a large batch in
+  parts on the search pool. Atoms of
+  the same terms share one reader. The candidates are the same. A segment's first hit is looked for
+  once (`ShapeWeight::first`): the scorers of its other doc ranges and groups of books start there. A
+  cancel ends the scorer at its next batch, or within 1,024 lines looked at, and who reads it asks the
+  token before it takes that for the end of the hits (`drain_alive`, `first_scorers`,
+  `Scan::group`). Tests
+  `line_regex_candidates_hold_every_match_with_broad_words`, `dev/engine-tests/regex_work.rs` (what
+  is walked and read, on a library and on one four times its size).
+- **In one book the posting lists are read there alone**: the scope's docs in each segment
+  (`LineIndex::docs_in_scope`, looked up once a search) go to
+  `TermLists::open_within` (words, phrases, line shapes, scores), which decodes the blocks in that
+  range and leaves out lists with nothing there. (A term's dictionary entry and the skip data of a
+  list of 128 lines or more are still read for each.) `_book_regex.rs` first tries a walk of 8,192
+  steps (worth 2,048 lines); when that is not enough, the lines that hold the request's plain words, read once, are the
+  budget of both walks together, and the second is not begun where the first shows that it would
+  stop at the same word again; and it gives only the terms that occur in the book.
+- **The words of a line pattern are looked up once**: the walk's term infos go with the terms to the
+  posting lists (`_line_shape.rs` `Terms`). A term the FM sidecar names has its info read by its number.
+  With `SEFORIM_ENGINE_TIMING` a line regex prints the terms kept, the beginnings of terms walked and
+  what settling the cap's cut read; the book step its walks, steps, lines and texts; a
+  relevance scan the hits it read on one thread and in parts.
+- **Known deficiency: relevance reads part of a segment twice when a reader goes past the first
+  places** and hits were passed over: `CompleteOrder::every_hit` goes on from the first of these,
+  so it reads again those the first scan scored after it, its lists opened again: they are let go
+  before page one is given, since a host may stay there.
 - **Known deficiency: a phrase's positions are read twice by relevance.** `SpanScorer` reads them to
   find a hit, `PhraseScorer` / `Part::Span` again to score it (the lists are shared since #72). Plan:
   (1) tantivy: `ScoreClause::score` also gets the query's current positions per slot, through a

@@ -5,4 +5,4 @@
 //! positions ([`crate::search::_line_shape`]) and the cross-line slots
 //! ([`crate::search::_cross_line`]).
 
-pub use tantivy::query::{DocUnion, TermLists};
+pub use tantivy::query::{DocUnion, PositionsOf, TermLists};

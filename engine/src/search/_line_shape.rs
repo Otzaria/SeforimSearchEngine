@@ -50,11 +50,15 @@
 //! the break (`.`, `[^ ]`, `\W`) spans either as many words as in one part, or
 //! at least that many positions more ([`Shape::gap_breaks`]).
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
 use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
-use tantivy::postings::Postings;
+use tantivy::postings::{Postings, TermInfo};
 use tantivy::DocSet;
 
-use crate::search::_doc_union::{DocUnion, TermLists};
+use crate::search::_doc_union::{DocUnion, PositionsOf, TermLists};
+use crate::search::searcher::pool::search_pool;
+use crate::search::searcher::CancelToken;
 use crate::tokenizer::character_classifier::{is_quote, is_transparent, is_word_char, is_word_mark};
 use crate::tokenizer::html_tokenizer::LINE_PART_BREAK;
 
@@ -783,7 +787,11 @@ pub fn positions_fit(shape: &Shape, positions: &[Vec<u32>], line_last: u64) -> b
     for i in 0..shape.gaps.len() {
         cur = next_places(shape, i, &cur, &positions[i + 1]);
     }
-    let Some(&last) = cur.last() else { return false };
+    cur.last().is_some_and(|&last| end_fits(shape, last, line_last))
+}
+
+/// Whether `$` allows the last atom's place `last` in a line of `line_last` ([`positions_fit`]).
+fn end_fits(shape: &Shape, last: u32, line_last: u64) -> bool {
     match shape.end_slack {
         Some(slack) if line_last > 0 => u64::from(last) + u64::from(slack) + 1 >= line_last,
         _ => true,
@@ -801,14 +809,29 @@ pub struct ShapeQuery {
     pub shape: Shape,
     /// Each atom's terms.
     pub terms: Vec<Terms>,
+    /// Only these docs are asked for (the search's scope): the lists are read there alone.
+    pub scope: Option<tantivy::query::TermScope>,
+    /// Once cancelled a scorer ends where it is. Who reads one asks the token when it ends: that
+    /// is then not the end of the hits.
+    pub cancel: Option<CancelToken>,
 }
 
-/// Index terms (their bytes), shared by the conditions that name the same ones.
-pub type Terms = std::sync::Arc<std::collections::BTreeSet<Vec<u8>>>;
+/// Index terms (their bytes), each with its info in every segment that has it, as the walk that found
+/// them read it: they are not looked up again. Shared by the conditions that name the same ones.
+pub type Terms = std::sync::Arc<std::collections::BTreeMap<Vec<u8>, SegmentInfos>>;
+
+/// A term's info in each segment that has it.
+pub type SegmentInfos = Vec<(tantivy::index::SegmentId, TermInfo)>;
+
+/// The infos of `terms` in `segment`.
+pub(crate) fn infos_in(terms: &Terms, segment: &tantivy::SegmentReader) -> Vec<TermInfo> {
+    let id = segment.segment_id();
+    terms.values().flatten().filter(|(own, _)| *own == id).map(|(_, info)| info.clone()).collect()
+}
 
 impl tantivy::query::Query for ShapeQuery {
     fn weight(&self, _: tantivy::query::EnableScoring<'_>) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
-        Ok(Box::new(ShapeWeight { query: self.clone(), lists: tantivy::query::SharedTermLists::default() }))
+        Ok(Box::new(ShapeWeight { query: self.clone(), lists: Default::default(), first: Default::default() }))
     }
 }
 
@@ -816,6 +839,9 @@ struct ShapeWeight {
     query: ShapeQuery,
     /// Those of [`ShapeQuery::own_terms`], shared by a segment's scorers (one per doc range).
     lists: tantivy::query::SharedTermLists,
+    /// Each segment's first hit (TERMINATED: none), once a scorer found it: the segment's other
+    /// scorers (one per doc range and per group of books) start there and do not look for it again.
+    first: std::sync::Mutex<std::collections::HashMap<tantivy::index::SegmentId, tantivy::DocId>>,
 }
 
 impl ShapeQuery {
@@ -831,59 +857,94 @@ impl ShapeQuery {
     }
 
     /// The posting lists of the atoms of [`own_terms`](Self::own_terms) in one segment. None: an
-    /// atom has no term there.
+    /// atom has no term there. Of a broad atom only what [`BroadScorer`] reads.
     fn open_lists(&self, reader: &tantivy::SegmentReader) -> tantivy::Result<Option<Vec<TermLists>>> {
         let inverted = reader.inverted_index(self.field)?;
+        let docs = tantivy::query::TermScope::docs_of(self.scope.as_ref(), reader)?;
         let own = self.own_terms();
-        let mut atoms = Vec::with_capacity(own.len());
+        let mut words = Vec::with_capacity(own.len());
         for terms in own.into_iter().map(|i| &self.terms[i]) {
-            let mut infos = Vec::with_capacity(terms.len());
-            for t in terms.iter() {
-                infos.extend(inverted.terms().get(t)?);
-            }
+            let infos = infos_in(terms, reader);
             if infos.is_empty() {
                 return Ok(None);
             }
-            let option = tantivy::schema::IndexRecordOption::WithFreqsAndPositions;
-            atoms.push(TermLists::open(&inverted, &infos, option, reader.max_doc())?);
+            words.push(infos);
+        }
+        let postings = |infos: &[TermInfo]| infos.iter().map(|info| u64::from(info.doc_freq)).sum::<u64>();
+        let rarest = words.iter().map(|infos| postings(infos)).min().unwrap_or(0);
+        let mut atoms = Vec::with_capacity(words.len());
+        for infos in &words {
+            let own = postings(infos);
+            let is_broad = own > rarest
+                && own >= rarest.saturating_mul(BROAD_FROM.load(Ordering::Relaxed))
+                && infos.len() > LISTS_FROM.load(Ordering::Relaxed);
+            atoms.push(if is_broad {
+                TermLists::open_places(&inverted, infos, reader.max_doc(), docs.clone())?
+            } else {
+                let option = tantivy::schema::IndexRecordOption::WithFreqsAndPositions;
+                TermLists::open_within(&inverted, infos, option, reader.max_doc(), docs.clone())?
+            });
         }
         Ok(Some(atoms))
     }
 }
 
+/// An atom of so many times the docs of the rarest one, in more than [`FEW_LISTS`] lists, is not
+/// intersected with the others: its positions are read in the lines they leave ([`BroadScorer`]).
+const BROAD: u64 = 16;
+/// Lists so few are read as they come, however many docs they have.
+const FEW_LISTS: usize = 64;
+
+static BROAD_FROM: AtomicU64 = AtomicU64::new(BROAD);
+static LISTS_FROM: AtomicUsize = AtomicUsize::new(FEW_LISTS);
+
+/// Tests only (process-wide): lower [`BROAD`] and [`FEW_LISTS`], so that a small library has broad
+/// atoms. No candidate depends on them.
+#[doc(hidden)]
+pub fn set_broad_bounds_for_tests(times: u64, lists: usize) {
+    BROAD_FROM.store(times, Ordering::Relaxed);
+    LISTS_FROM.store(lists, Ordering::Relaxed);
+}
+
 impl tantivy::query::Weight for ShapeWeight {
     fn scorer(&self, reader: &tantivy::SegmentReader, _boost: tantivy::Score) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
         let query = &self.query;
+        let known = || self.first.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = known().get(&reader.segment_id()).copied();
+        if first == Some(tantivy::TERMINATED) {
+            return Ok(Box::new(tantivy::query::EmptyScorer));
+        }
         let Some(lists) = self.lists.get_or_open(reader.segment_id(), || query.open_lists(reader))? else {
             return Ok(Box::new(tantivy::query::EmptyScorer));
         };
         let own = query.own_terms();
-        let of_atom = |i: usize| {
-            let first = query.first_with(i);
-            let at = own.iter().position(|&o| o == first).expect("the first atom with these terms has the lists");
-            DocUnion::new(lists[at].clone())
-        };
-        let unions: Vec<DocUnion> = (0..query.terms.len()).map(of_atom).collect();
+        // each atom's lists
+        let of: Vec<usize> = (0..query.terms.len())
+            .map(|i| own.iter().position(|&o| o == query.first_with(i)).expect("the first atom with these terms has the lists"))
+            .collect();
         let line_last = match &query.line_last {
             Some(name) if query.shape.end_slack.is_some() => reader.fast_fields().u64(name).ok(),
             _ => None,
         };
-        // the rarest atom leads the intersection
-        let mut lead: Vec<usize> = (0..unions.len()).collect();
-        lead.sort_by_key(|i| unions[*i].docs());
-        let mut scorer = ShapeScorer {
-            unions,
-            lead,
-            shape: query.shape.clone(),
-            line_last,
-            positions: Vec::new(),
-            doc: 0,
-            checking: true,
-            seen: 0,
-            kept: 0,
+        let broad: Vec<bool> = lists.iter().map(|lists| lists.is_places_alone()).collect();
+        let cancel = &query.cancel;
+        let keep_first = |doc: tantivy::DocId| {
+            // (a cancelled scorer's end says nothing)
+            if first.is_none() && !cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                known().insert(reader.segment_id(), doc);
+            }
         };
-        let first = scorer.unions[scorer.lead[0]].doc();
-        scorer.doc = scorer.settle(first);
+        if !broad.contains(&true) {
+            let scorer = ShapeScorer::new(query.shape.clone(), &of, &lists, line_last, false, first, cancel.clone());
+            keep_first(scorer.doc());
+            return Ok(Box::new(scorer));
+        }
+        let keep: Vec<bool> = of.iter().map(|&own| !broad[own]).collect();
+        let shape = without(&query.shape, &keep).expect("the rarest atom is kept");
+        let kept: Vec<usize> = of.iter().copied().filter(|&own| !broad[own]).collect();
+        let narrow = ShapeScorer::new(shape, &kept, &lists, line_last.clone(), true, first, cancel.clone());
+        let scorer = BroadScorer::new(narrow, query.shape.clone(), &of, &broad, &lists, line_last, first);
+        keep_first(scorer.doc());
         Ok(Box::new(scorer))
     }
 
@@ -892,12 +953,28 @@ impl tantivy::query::Weight for ShapeWeight {
     }
 }
 
+type LineLast = Option<tantivy::columnar::Column<u64>>;
+
+/// The position after the last content word of the line `doc` (0: none, or unknown).
+fn last_of(column: &LineLast, doc: tantivy::DocId) -> u64 {
+    column.as_ref().map_or(0, |column| match column.index {
+        // a column every line holds: its value by doc, no row lookup
+        tantivy::columnar::ColumnIndex::Full => column.values.get_val(doc),
+        _ => column.first(doc).unwrap_or(0),
+    })
+}
+
 struct ShapeScorer {
+    /// One for all atoms of the same terms.
     unions: Vec<DocUnion>,
+    /// Each atom's union.
+    of: Vec<usize>,
     lead: Vec<usize>,
     shape: Shape,
-    line_last: Option<tantivy::columnar::Column<u64>>,
+    line_last: LineLast,
+    /// Each union's in the doc looked at, where `read` says so.
     positions: Vec<Vec<u32>>,
+    read: Vec<bool>,
     doc: tantivy::DocId,
     /// Positions are still read: off once the check is seen to keep nearly
     /// every line holding the atoms ([`CHECK_SAMPLE`], [`CHECK_KEEPS`]):
@@ -905,10 +982,17 @@ struct ShapeScorer {
     /// the rest of the segment's lines are named as the word clauses name
     /// them (never more than without positions).
     checking: bool,
+    /// ... but not here: who reads the scorer needs the positions of each line.
+    always: bool,
     /// Lines holding every atom the check decided, and those it kept.
     seen: u32,
     kept: u32,
+    /// See [`ShapeQuery::cancel`]; asked at every [`CANCEL_LOOKS`]-th line looked at.
+    cancel: Option<CancelToken>,
+    looks: u32,
 }
+
+const CANCEL_LOOKS: u32 = 1024;
 
 /// Lines decided before the check may be turned off.
 const CHECK_SAMPLE: u32 = 1024;
@@ -919,21 +1003,79 @@ const CHECK_SAMPLE: u32 = 1024;
 const CHECK_KEEPS: u32 = 15;
 
 impl ShapeScorer {
+    /// `of`: each atom's lists among `lists`. `always`: see the field. `first`: a line that fits and
+    /// has no hit of the search before it, where the scorer starts (None: its first one is looked for).
+    fn new(
+        shape: Shape,
+        of: &[usize],
+        lists: &[std::sync::Arc<TermLists>],
+        line_last: LineLast,
+        always: bool,
+        first: Option<tantivy::DocId>,
+        cancel: Option<CancelToken>,
+    ) -> ShapeScorer {
+        let mut own: Vec<usize> = Vec::new();
+        let of = of.iter().map(|lists| {
+            own.iter().position(|o| o == lists).unwrap_or_else(|| {
+                own.push(*lists);
+                own.len() - 1
+            })
+        });
+        let of: Vec<usize> = of.collect();
+        let unions: Vec<DocUnion> = own.iter().map(|&at| DocUnion::new(lists[at].clone())).collect();
+        // the rarest atom leads the intersection
+        let mut lead: Vec<usize> = (0..unions.len()).collect();
+        lead.sort_by_key(|&i| unions[i].docs());
+        let mut scorer = ShapeScorer {
+            positions: vec![Vec::new(); unions.len()],
+            read: vec![false; unions.len()],
+            unions,
+            of,
+            lead,
+            shape,
+            line_last,
+            doc: 0,
+            checking: true,
+            always,
+            seen: 0,
+            kept: 0,
+            cancel,
+            looks: 0,
+        };
+        scorer.doc = first.unwrap_or_else(|| {
+            let first = scorer.unions[scorer.lead[0]].doc();
+            scorer.settle(first)
+        });
+        scorer
+    }
+
+    /// Reads the positions of `union` in the doc looked at, once.
+    fn read_positions(&mut self, union: usize) {
+        if !self.read[union] {
+            self.read[union] = true;
+            self.positions[union].clear();
+            self.unions[union].positions(&mut self.positions[union]);
+        }
+    }
+
     /// The first doc at or after `target` where every atom is and the
-    /// positions fit (TERMINATED: none).
+    /// positions fit (TERMINATED: none, or the search is cancelled).
     fn settle(&mut self, mut target: tantivy::DocId) -> tantivy::DocId {
+        let last_union = *self.of.last().expect("one atom at least");
         loop {
             if target == tantivy::TERMINATED {
                 return target;
+            }
+            self.looks = self.looks.wrapping_add(1);
+            if self.looks % CANCEL_LOOKS == 0 && self.is_cancelled() {
+                return tantivy::TERMINATED;
             }
             // leapfrog: every union on one doc; `$` is checked as soon as the
             // last atom is there (its positions against `line_last`), before
             // the unions after it in the order move: a line ruled out there
             // costs no other atom's seek or positions
-            let n = self.unions.len();
-            self.positions.resize_with(n, Vec::new);
+            self.read.fill(false);
             let mut agreed = true;
-            let mut end_read = false;
             let mut last = 0;
             for k in 0..self.lead.len() {
                 let i = self.lead[k];
@@ -944,25 +1086,19 @@ impl ShapeScorer {
                     agreed = false;
                     break;
                 }
-                if i == n - 1 && self.checking {
-                    if let (Some(slack), Some(column)) = (self.shape.end_slack, self.line_last.as_ref()) {
-                        // a column every line holds: its value by doc, no row lookup
-                        last = match column.index {
-                            tantivy::columnar::ColumnIndex::Full => column.values.get_val(target),
-                            _ => column.first(target).unwrap_or(0),
-                        };
-                        if last > 0 {
-                            end_read = true;
-                            self.positions[i].clear();
-                            self.unions[i].positions(&mut self.positions[i]);
-                            if self.positions[i].last().is_none_or(|p| u64::from(*p) + u64::from(slack) + 1 < last) {
-                                self.seen += 1;
-                                agreed = false;
-                                // this doc is out: on from the next
-                                target += 1;
-                                break;
-                            }
-                        }
+                if i != last_union || !self.checking {
+                    continue;
+                }
+                let Some(slack) = self.shape.end_slack else { continue };
+                last = last_of(&self.line_last, target);
+                if last > 0 {
+                    self.read_positions(i);
+                    if self.positions[i].last().is_none_or(|p| u64::from(*p) + u64::from(slack) + 1 < last) {
+                        self.seen += 1;
+                        agreed = false;
+                        // this doc is out: on from the next
+                        target += 1;
+                        break;
                     }
                 }
             }
@@ -973,9 +1109,9 @@ impl ShapeScorer {
                 return target;
             }
             self.seen += 1;
-            if self.chain_fits(last, end_read) {
+            if self.chain_fits(last) {
                 self.kept += 1;
-                if self.seen >= CHECK_SAMPLE && self.kept * 16 >= self.seen * CHECK_KEEPS {
+                if !self.always && self.seen >= CHECK_SAMPLE && self.kept * 16 >= self.seen * CHECK_KEEPS {
                     self.checking = false;
                 }
                 return target;
@@ -984,34 +1120,25 @@ impl ShapeScorer {
             target = u.advance();
         }
     }
-}
 
-impl ShapeScorer {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+    }
+
     /// [`positions_fit`] reading each atom's positions only when the chain
-    /// gets to it (`last_read`: the last atom's are read already): a line
-    /// ruled out at an early atom reads no later one's.
-    fn chain_fits(&mut self, line_last: u64, last_read: bool) -> bool {
-        let n = self.unions.len();
-        let read = |this: &mut Self, i: usize| {
-            if i + 1 < n || !last_read {
-                this.positions[i].clear();
-                this.unions[i].positions(&mut this.positions[i]);
-            }
-        };
-        read(self, 0);
-        let mut cur = first_places(&self.shape, &self.positions[0]);
+    /// gets to it: a line ruled out at an early atom reads no later one's.
+    fn chain_fits(&mut self, line_last: u64) -> bool {
+        self.read_positions(self.of[0]);
+        let mut cur = first_places(&self.shape, &self.positions[self.of[0]]);
         for i in 0..self.shape.gaps.len() {
             if cur.is_empty() {
                 return false;
             }
-            read(self, i + 1);
-            cur = next_places(&self.shape, i, &cur, &self.positions[i + 1]);
+            let next = self.of[i + 1];
+            self.read_positions(next);
+            cur = next_places(&self.shape, i, &cur, &self.positions[next]);
         }
-        let Some(&last) = cur.last() else { return false };
-        match self.shape.end_slack {
-            Some(slack) if line_last > 0 => u64::from(last) + u64::from(slack) + 1 >= line_last,
-            _ => true,
-        }
+        cur.last().is_some_and(|&last| end_fits(&self.shape, last, line_last))
     }
 }
 
@@ -1020,7 +1147,9 @@ impl DocSet for ShapeScorer {
         if self.doc == tantivy::TERMINATED {
             return self.doc;
         }
-        let next = self.unions[self.lead[0]].advance();
+        let lead = &mut self.unions[self.lead[0]];
+        // (a scorer that started at a known line: the unions are still before it)
+        let next = if lead.doc() < self.doc { lead.seek(self.doc + 1) } else { lead.advance() };
         self.doc = self.settle(next);
         self.doc
     }
@@ -1043,6 +1172,171 @@ impl DocSet for ShapeScorer {
 }
 
 impl tantivy::query::Scorer for ShapeScorer {
+    fn score(&mut self) -> tantivy::Score {
+        1.0
+    }
+}
+
+/// Lines given to the broad atoms at a time, at first: the first hits come soon.
+const FIRST_BATCH: usize = 128;
+/// ... and at most, however many lists they have: a batch passes over every list once.
+const MOST_BATCH: usize = 16 * 1024;
+
+/// The lines of a shape some of whose atoms are in thousands of lists with postings in most lines
+/// (an open word: `[א-ת]*`). The other atoms, the rarest first, choose the lines, their distances
+/// checked too; the broad atoms' positions are read in these alone, a batch at a time.
+struct BroadScorer {
+    narrow: ShapeScorer,
+    /// With every atom.
+    shape: Shape,
+    /// Where each atom's positions are: in `narrow` or in `broad`.
+    of: Vec<Source>,
+    broad: Vec<PositionsOf>,
+    line_last: LineLast,
+    batch: usize,
+    most: usize,
+    /// The hits of the last batch, and the one it is on.
+    found: Vec<tantivy::DocId>,
+    at: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Narrow(usize),
+    Broad(usize),
+}
+
+impl BroadScorer {
+    /// `of`: each atom's lists among `lists`; `broad`: which of those are. `first`: the first hit, where
+    /// `narrow` stands too (None: it is looked for).
+    fn new(
+        narrow: ShapeScorer,
+        shape: Shape,
+        of: &[usize],
+        broad: &[bool],
+        lists: &[std::sync::Arc<TermLists>],
+        line_last: LineLast,
+        first: Option<tantivy::DocId>,
+    ) -> BroadScorer {
+        let mut narrow_of = narrow.of.iter();
+        let source = |&own: &usize| match broad[own] {
+            true => Source::Broad(broad[..own].iter().filter(|&&is_broad| is_broad).count()),
+            false => Source::Narrow(*narrow_of.next().expect("every atom that is not broad")),
+        };
+        let of = of.iter().map(source).collect();
+        let broad: Vec<_> = lists.iter().zip(broad).filter(|(_, &is_broad)| is_broad).map(|(lists, _)| lists).collect();
+        let passed = broad.iter().map(|lists| lists.long_lists()).max().unwrap_or(0);
+        let mut scorer = BroadScorer {
+            narrow,
+            shape,
+            of,
+            broad: broad.into_iter().map(|lists| PositionsOf::new(lists.clone())).collect(),
+            line_last,
+            batch: FIRST_BATCH,
+            most: passed.clamp(FIRST_BATCH, MOST_BATCH),
+            found: first.into_iter().collect(),
+            at: 0,
+        };
+        if first.is_none() {
+            scorer.find();
+        }
+        scorer
+    }
+
+    /// Reads the broad atoms' positions in `docs`: false when the search is cancelled meanwhile.
+    fn read_broad(&mut self, docs: &[tantivy::DocId]) -> bool {
+        let cancel = self.narrow.cancel.as_ref();
+        let is_cancelled = || cancel.is_some_and(CancelToken::is_cancelled);
+        self.broad.iter_mut().all(|broad| {
+            // (the stream of the hits runs on a thread of its own, not on the search pool)
+            if broad.reads_in_parts(docs.len()) {
+                search_pool().install(|| broad.read(docs, &is_cancelled))
+            } else {
+                broad.read(docs, &is_cancelled)
+            }
+        })
+    }
+
+    /// Reads batches until one has a hit, or there is no line left, or the search is cancelled.
+    fn find(&mut self) {
+        // (a first hit that was known: `narrow` still stands on it)
+        if let Some(&last) = self.found.last().filter(|&&last| self.narrow.doc() <= last) {
+            self.narrow.seek(last + 1);
+        }
+        self.at = 0;
+        self.found.clear();
+        let mut docs = Vec::new();
+        // the narrow atoms' positions in `docs`, one after the other, and where each ends
+        let (mut places, mut ends) = (Vec::new(), Vec::new());
+        let mut positions: Vec<Vec<u32>> = vec![Vec::new(); self.shape.atoms.len()];
+        while self.found.is_empty() && self.narrow.doc() != tantivy::TERMINATED && !self.narrow.is_cancelled() {
+            docs.clear();
+            places.clear();
+            ends.clear();
+            while docs.len() < self.batch && self.narrow.doc() != tantivy::TERMINATED {
+                docs.push(self.narrow.doc());
+                for union in &self.narrow.positions {
+                    places.extend_from_slice(union);
+                    ends.push(places.len());
+                }
+                self.narrow.advance();
+            }
+            self.batch = (self.batch * 2).min(self.most);
+            if !self.read_broad(&docs) {
+                return;
+            }
+            let unions = self.narrow.positions.len();
+            for (n, &doc) in docs.iter().enumerate() {
+                if self.broad.iter().any(|broad| broad.positions(n).is_empty()) {
+                    continue;
+                }
+                for (source, positions) in self.of.iter().zip(&mut positions) {
+                    positions.clear();
+                    positions.extend_from_slice(match *source {
+                        Source::Broad(at) => self.broad[at].positions(n),
+                        Source::Narrow(union) => {
+                            let at = n * unions + union;
+                            let start = if at == 0 { 0 } else { ends[at - 1] };
+                            &places[start..ends[at]]
+                        }
+                    });
+                }
+                if positions_fit(&self.shape, &positions, last_of(&self.line_last, doc)) {
+                    self.found.push(doc);
+                }
+            }
+        }
+    }
+}
+
+impl DocSet for BroadScorer {
+    fn advance(&mut self) -> tantivy::DocId {
+        self.at += 1;
+        if self.at >= self.found.len() {
+            self.find();
+        }
+        self.doc()
+    }
+
+    fn seek(&mut self, target: tantivy::DocId) -> tantivy::DocId {
+        self.at += self.found[self.at.min(self.found.len())..].partition_point(|&doc| doc < target);
+        if self.at >= self.found.len() {
+            self.narrow.seek(target);
+            self.find();
+        }
+        self.doc()
+    }
+
+    fn doc(&self) -> tantivy::DocId {
+        self.found.get(self.at).copied().unwrap_or(tantivy::TERMINATED)
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.narrow.size_hint()
+    }
+}
+
+impl tantivy::query::Scorer for BroadScorer {
     fn score(&mut self) -> tantivy::Score {
         1.0
     }

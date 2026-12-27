@@ -387,6 +387,46 @@ fn line_regex_candidates_hold_every_match_with_words_dropped() {
     fuzz_on(0x3333_BBBB_7777_DDDD, IndexOptions { positions: true, keep_marks: false }, true, 1, true, patterns, lines);
 }
 
+/// The words of many terms asked for their positions in the lines the rare words leave
+/// (`BroadScorer`): with bounds this low nearly every pattern of two words has one. Process-wide
+/// bounds: alone in a process of its own.
+#[test]
+fn line_regex_candidates_hold_every_match_with_broad_words() {
+    const CHILD: &str = "SEFORIM_TEST_ALONE";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["search::_regex::line_fuzz::line_regex_candidates_hold_every_match_with_broad_words", "--exact", "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the check in its own process failed");
+        return;
+    }
+    // the same candidates as with every word read as it comes
+    let mut r = Rng(0x2468_ACE0_1357_9BDF);
+    let texts: Vec<String> = (0..400).map(|_| random_line(&mut r)).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &texts, 2);
+    for _ in 0..300 {
+        let pattern = random_pattern(&mut r);
+        if index.search_options(&regex(&pattern)).is_err() {
+            continue;
+        }
+        seforim_engine::search::_line_shape::set_broad_bounds_for_tests(u64::MAX, usize::MAX);
+        let plain = candidates(&index, &pattern, 2000);
+        seforim_engine::search::_line_shape::set_broad_bounds_for_tests(1, 0);
+        // the broad words' lists read on one thread, and one by one on the search pool
+        for from in [usize::MAX, 0] {
+            tantivy::query::PositionsOf::set_parts_for_tests(from, 1);
+            assert_eq!(candidates(&index, &pattern, 2000), plain, "{pattern}, in parts from {from}");
+        }
+    }
+    let (patterns, lines) = sizes();
+    fuzz(0x1111_2222_3333_4444, IndexOptions { positions: true, keep_marks: false }, 1, true, patterns, lines);
+    fuzz(0x5555_6666_7777_8888, IndexOptions { positions: true, keep_marks: true }, 3, false, patterns, lines);
+    fuzz_on(0x9999_AAAA_BBBB_CCCC, IndexOptions { positions: true, keep_marks: false }, true, 2, false, patterns, lines);
+}
+
 /// The misses QA found (a letter class that may be absent read as a word
 /// the line must hold): fixed cases.
 #[test]

@@ -12,17 +12,19 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use rustc_hash::{FxHashSet, FxHasher};
 use tantivy::columnar::Column;
-use tantivy::query::{EnableScoring, Scorer, Weight};
-use tantivy::{DocId, DocSet, Searcher, TERMINATED};
+use tantivy::query::{EnableScoring, Query};
+use tantivy::{DocId, Searcher};
 
 use crate::index::lines::fast_u64;
+use crate::search::_regex::line::library::{BookWalk, FEW_LINES};
 use crate::search::_same_section::{self as same_section, DocRanges};
 use crate::search::options::RegexTerms;
 use crate::search::searcher::pool::{parallel, search_pool, PARALLEL_MIN_BYTES};
-use crate::search::searcher::{plain_words, CancelToken, HitScope};
+use crate::search::searcher::{plain_words, CancelToken, HitScope, ScopeDocs};
 use crate::search::term_expansion::options_automaton::run;
 use crate::tokenizer::character_classifier::is_indexable_len;
 use crate::tokenizer::html_tokenizer::scan_parts;
@@ -36,6 +38,8 @@ pub struct BookRegex {
     /// those of the texts so far.
     terms: Vec<BTreeSet<String>>,
     walked: usize,
+    /// The bytes of terms the walks looked at.
+    steps: u64,
     /// What the terms are of ([`terms_stamp`]).
     stamp: String,
     /// The lines still to hand out; None: there is none, or none is needed.
@@ -45,6 +49,16 @@ pub struct BookRegex {
     keep_marks: bool,
     parts: bool,
     cancel: Option<CancelToken>,
+    /// For the timing line.
+    read: TextsRead,
+}
+
+/// The texts read so far.
+#[derive(Default)]
+struct TextsRead {
+    wanted: usize,
+    bytes: usize,
+    time: Duration,
 }
 
 /// `SearchRequest::regex_terms_stamp` of `request` on the index in the state `index` (its order
@@ -58,7 +72,12 @@ pub(crate) fn terms_stamp(index: &str, request: &SearchRequest) -> String {
     }
     let has_sections =
         request.same_section || request.exclude.as_ref().is_some_and(|e| e.same_section);
+    // (whatever terms a regex among them was given already: they are what this stamps)
     let plain = plain_words(request);
+    let plain: Vec<GroupSpec> = plain
+        .into_iter()
+        .map(GroupSpec::without_regex_terms)
+        .collect();
     // (what the plain words expand to also decides the lines)
     let cap = (!plain.is_empty()).then_some((request.max_expanded_terms, request.cap_in_scope));
     let lines = (
@@ -85,6 +104,7 @@ impl LineIndex {
         request: &SearchRequest,
         cancel: Option<CancelToken>,
     ) -> Result<Option<BookRegex>> {
+        let start = Instant::now();
         let plan = self.plan(request)?;
         let index = plan.lead.as_deref().unwrap_or(self);
         let request = &plan.request;
@@ -119,12 +139,62 @@ impl LineIndex {
         if words.is_empty() {
             return Ok(None);
         }
+        let scope = HitScope::of(request).filter(|scope| scope.may_be_one_book(request));
         let searcher = index.request_searcher(&plan.peers)?;
-        let Some(book_lines) = index.one_book(&searcher, request)? else {
+        let Some(scope) = index.docs_in_scope(&searcher, scope)? else {
             return Ok(None);
         };
-        let found = index.walk_for_book(&words, &searcher, book_lines, cancel.as_ref())?;
+        let Some(book_lines) = index.one_book(&searcher, request, Some(&scope))? else {
+            return Ok(None);
+        };
+        let ranges = index.regex_ranges(&searcher, request, &scope)?;
+        let walk = |words: &[RegexWord], lines: u64, before: Option<&BookWalk>| {
+            index.walk_for_book(words, &searcher, lines, &ranges, before, cancel.as_ref())
+        };
+        // the lines whose texts tell the words: the book's, or those of its plain words, which are
+        // looked for only when a short walk is not enough
+        let mut plain = None;
+        let has_plain = !plain_words(request).is_empty();
+        let opened = start.elapsed();
+        let few = if has_plain { FEW_LINES } else { book_lines };
+        let mut first = walk(&words, few, None)?;
+        let mut found = std::mem::take(&mut first.terms);
+        let (first_end, mut plain_end) = (start.elapsed(), start.elapsed());
+        let (mut steps, mut lines) = (first.steps, few);
+        if has_plain && found.len() < words.len() {
+            let query = index.plain_word_lines(
+                request,
+                &plan.peers,
+                &searcher,
+                Some(&scope),
+                cancel.as_ref(),
+            )?;
+            plain = query
+                .map(|query| docs_of(query.as_ref(), &searcher, &ranges, cancel.as_ref()))
+                .transpose()?;
+            lines = plain.as_ref().map_or(book_lines, |docs| {
+                docs.iter().map(|docs| docs.len() as u64).sum()
+            });
+            plain_end = start.elapsed();
+            if lines > FEW_LINES {
+                let next = walk(&words[found.len()..], lines, Some(&first))?;
+                steps = next.steps;
+                found.extend(next.terms);
+            }
+        }
         let walked = found.len();
+        if crate::engine_timing() {
+            let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+            eprintln!(
+                "  [timing] book regex: opened {:.1} ms, first walk {:.1} ms, plain words {:.1} ms, second walk {:.1} ms; {steps} steps, {walked} of {} words walked, {} terms, {lines} lines of the book's {book_lines}",
+                ms(opened),
+                ms(first_end - opened),
+                ms(plain_end - first_end),
+                ms(start.elapsed() - plain_end),
+                words.len(),
+                found.iter().map(BTreeSet::len).sum::<usize>()
+            );
+        }
         let mut terms: Vec<BTreeSet<String>> = Vec::with_capacity(words.len());
         for found in found {
             let found = found.into_iter().map(String::from_utf8);
@@ -133,15 +203,11 @@ impl LineIndex {
         }
         terms.resize(words.len(), BTreeSet::new());
         let lines = if walked < words.len() {
-            let plain = index.plain_word_lines(request, &plan.peers, &searcher, cancel.as_ref())?;
-            let plain = plain
-                .map(|query| query.weight(EnableScoring::disabled_from_searcher(&searcher)))
-                .transpose()?;
             Some(BookLines {
-                ranges: index.regex_ranges(&searcher, request)?,
+                ranges,
                 index: (index.fields.book_id, index.fields.line_id),
                 searcher,
-                books: HitScope::of(request).and_then(|scope| scope.books().cloned()),
+                books: scope.scope.books().cloned(),
                 plain,
                 segment: 0,
                 open: None,
@@ -154,12 +220,14 @@ impl LineIndex {
             words,
             terms,
             walked,
+            steps,
             stamp,
             lines,
             open: HashSet::new(),
             keep_marks: index.options.keep_marks,
             parts: index.fields.text_parts,
             cancel,
+            read: TextsRead::default(),
         }))
     }
 
@@ -174,26 +242,61 @@ impl LineIndex {
 
     /// The docs, per segment, a search of `request` (limited to one book) reads words in: its
     /// scope's, with the rest of the sections it cuts when a section decides, and the line after
-    /// when a match may run into it.
-    fn regex_ranges(&self, searcher: &Searcher, request: &SearchRequest) -> Result<Vec<DocRanges>> {
-        let mut scope = HitScope::of(request);
-        if request.cross_line {
-            scope = scope.map(|scope| scope.with_next_lines().into());
-        }
+    /// when a match may run into it. `scope`: the request's.
+    fn regex_ranges(
+        &self,
+        searcher: &Searcher,
+        request: &SearchRequest,
+        scope: &ScopeDocs,
+    ) -> Result<Vec<DocRanges>> {
+        let with_next = if request.cross_line {
+            self.docs_in_scope(searcher, Some(scope.scope.with_next_lines().into()))?
+        } else {
+            None
+        };
+        let scope = with_next.as_ref().unwrap_or(scope);
         let has_sections =
             request.same_section || request.exclude.as_ref().is_some_and(|e| e.same_section);
         if has_sections {
             same_section::require(self)?;
-            return self.section_ranges(searcher, scope.as_deref());
+            return self.section_ranges(searcher, Some(scope));
         }
-        let Some(scope) = scope else {
-            return Ok(Vec::new());
-        };
-        let segments = searcher.segment_readers().iter();
-        segments
-            .map(|segment| self.scope_doc_ranges(searcher, segment, &scope))
-            .collect()
+        Ok(scope.by_segment(searcher))
     }
+}
+
+/// The docs of `query` in `ranges`, per segment.
+fn docs_of(
+    query: &dyn Query,
+    searcher: &Searcher,
+    ranges: &[DocRanges],
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<Vec<DocId>>> {
+    let weight = query.weight(EnableScoring::disabled_from_searcher(searcher))?;
+    let mut found = Vec::with_capacity(ranges.len());
+    for (segment, ranges) in searcher.segment_readers().iter().zip(ranges) {
+        CancelToken::check(cancel)?;
+        let mut docs = Vec::new();
+        if !ranges.is_empty() {
+            let mut scorer = search_pool().install(|| weight.scorer(segment, 1.0))?;
+            for &(first, last) in ranges {
+                if scorer.doc() < first {
+                    scorer.seek(first);
+                }
+                while scorer.doc() <= last {
+                    docs.push(scorer.doc());
+                    if docs.len() % 4096 == 0 {
+                        CancelToken::check(cancel)?;
+                    }
+                    scorer.advance();
+                }
+            }
+        }
+        found.push(docs);
+    }
+    // (a cancelled scorer ends early)
+    CancelToken::check(cancel)?;
+    Ok(found)
 }
 
 /// The live lines of the scope, read as they are asked for.
@@ -205,8 +308,8 @@ struct BookLines {
     books: Option<HashSet<u64>>,
     /// Per segment, ascending and apart.
     ranges: Vec<DocRanges>,
-    /// Only the lines of this (`LineIndex::plain_word_lines`).
-    plain: Option<Box<dyn Weight>>,
+    /// Only these docs, per segment: the lines that hold the plain words.
+    plain: Option<Vec<Vec<DocId>>>,
     /// The segment read now.
     segment: usize,
     open: Option<OpenSegment>,
@@ -215,7 +318,6 @@ struct BookLines {
 struct OpenSegment {
     book_ids: Column<u64>,
     line_ids: Column<u64>,
-    plain: Option<Box<dyn Scorer>>,
     /// The first doc not looked at.
     next: DocId,
 }
@@ -231,16 +333,15 @@ impl BookLines {
                 Some(segment) => segment,
                 closed => {
                     CancelToken::check(cancel)?;
-                    let plain = self.plain.as_ref().map(|plain| plain.scorer(reader, 1.0));
                     closed.insert(OpenSegment {
                         book_ids: fast_u64(reader, self.index.0)?,
                         line_ids: fast_u64(reader, self.index.1)?,
-                        plain: plain.transpose()?,
                         next: 0,
                     })
                 }
             };
-            while let Some(doc) = segment.next_in(&self.ranges[self.segment]) {
+            let plain = self.plain.as_ref().map(|plain| &plain[self.segment][..]);
+            while let Some(doc) = segment.next_in(&self.ranges[self.segment], plain) {
                 if ids.len() == max {
                     return Ok(ids);
                 }
@@ -265,26 +366,14 @@ impl BookLines {
 }
 
 impl OpenSegment {
-    /// The next doc in `ranges` that holds the plain words.
-    fn next_in(&mut self, ranges: &[(DocId, DocId)]) -> Option<DocId> {
-        loop {
-            let range = ranges.partition_point(|&(_, last)| last < self.next);
-            self.next = self.next.max(ranges.get(range)?.0);
-            let Some(plain) = &mut self.plain else {
-                return Some(self.next);
-            };
-            let found = match plain.doc() {
-                doc if doc < self.next => plain.seek(self.next),
-                doc => doc,
-            };
-            if found == TERMINATED {
-                return None;
-            }
-            if found == self.next {
-                return Some(found);
-            }
-            self.next = found;
+    /// The next doc in `ranges`, of those of `plain`, which are in them.
+    fn next_in(&self, ranges: &[(DocId, DocId)], plain: Option<&[DocId]>) -> Option<DocId> {
+        if let Some(plain) = plain {
+            let next = plain.partition_point(|&doc| doc < self.next);
+            return plain.get(next).copied();
         }
+        let range = ranges.partition_point(|&(_, last)| last < self.next);
+        Some(self.next.max(ranges.get(range)?.0))
     }
 }
 
@@ -299,11 +388,11 @@ impl BookRegex {
             return Ok(Vec::new());
         };
         let ids = lines.next(max, self.cancel.as_ref())?;
-        // (the plain words' scorers end early when cancelled: not the end of the lines)
         CancelToken::check(self.cancel.as_ref())?;
         if ids.len() < max {
             self.lines = None;
         }
+        self.read.wanted += ids.len();
         self.open.extend(&ids);
         Ok(ids)
     }
@@ -311,6 +400,7 @@ impl BookRegex {
     /// The texts of wanted lines by line id, in any order and any portions, as the locate calls
     /// take them (None: the host has no such line any more).
     pub fn add_texts(&mut self, lines: &[(u64, Option<&str>)]) -> Result<()> {
+        let start = Instant::now();
         let texts: Vec<&str> = lines.iter().filter_map(|&(_, text)| text).collect();
         for (word, term) in self.accepted(&texts)? {
             self.terms[word].insert(term);
@@ -318,6 +408,8 @@ impl BookRegex {
         for (id, _) in lines {
             self.open.remove(id);
         }
+        self.read.bytes += texts.iter().map(|text| text.len()).sum::<usize>();
+        self.read.time += start.elapsed();
         Ok(())
     }
 
@@ -367,6 +459,16 @@ impl BookRegex {
     /// Fails while a line is still wanted: its words would be missing.
     fn check_whole(&self) -> Result<()> {
         if self.lines.is_none() && self.open.is_empty() {
+            if crate::engine_timing() {
+                let read = &self.read;
+                eprintln!(
+                    "  [timing] book regex: {} lines wanted, {} bytes of text read in {:.1} ms, {} terms",
+                    read.wanted,
+                    read.bytes,
+                    read.time.as_secs_f64() * 1000.0,
+                    self.terms.iter().map(BTreeSet::len).sum::<usize>()
+                );
+            }
             return Ok(());
         }
         Err(Error::Unsupported(format!(
@@ -413,5 +515,11 @@ impl BookRegex {
     /// Whether the dictionary answered for every regex (no text is wanted).
     pub fn is_walked(&self) -> bool {
         self.walked == self.words.len()
+    }
+
+    /// The bytes of the dictionary's terms its walks looked at (for tests).
+    #[doc(hidden)]
+    pub fn steps(&self) -> u64 {
+        self.steps
     }
 }

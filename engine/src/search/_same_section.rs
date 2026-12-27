@@ -50,7 +50,7 @@ use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, COLLECT_BLOCK_BUFFE
 
 use crate::index::lines::LineIndex;
 use crate::search::searcher::pool::search_pool;
-use crate::search::searcher::{merge_ranges, parts_for, CancelToken, HitScope};
+use crate::search::searcher::{merge_ranges, parts_for, CancelToken, ScopeDocs};
 use crate::{Error, Result};
 
 /// A section: the line id of its opening line.
@@ -93,16 +93,16 @@ pub(crate) type DocRanges = Vec<(DocId, DocId)>;
 
 impl LineIndex {
     /// The docs a same-section search of `scope` reads, per segment of
-    /// `searcher`: the scope's own ([`LineIndex::scope_doc_ranges`]) and, where a
+    /// `searcher`: the scope's own ([`LineIndex::docs_in_scope`]) and, where a
     /// position range cuts a section, the section's lines running on from the
     /// range's edge in any segment (the hits stay the scope's: the collector
     /// checks each).
-    pub(crate) fn section_ranges(&self, searcher: &Searcher, scope: Option<&HitScope>) -> Result<Vec<DocRanges>> {
+    pub(crate) fn section_ranges(&self, searcher: &Searcher, scope: Option<&ScopeDocs>) -> Result<Vec<DocRanges>> {
         let segments = searcher.segment_readers();
         let whole = |s: &SegmentReader| if s.max_doc() == 0 { Vec::new() } else { vec![(0, s.max_doc() - 1)] };
         let Some(scope) = scope else { return Ok(segments.iter().map(whole).collect()) };
-        let mut ranges = segments.iter().map(|s| self.scope_doc_ranges(searcher, s, scope)).collect::<Result<Vec<DocRanges>>>()?;
-        let limits = scope.position_ranges();
+        let mut ranges = scope.by_segment(searcher);
+        let limits = scope.scope.position_ranges();
         if limits.is_empty() {
             return Ok(ranges);
         }

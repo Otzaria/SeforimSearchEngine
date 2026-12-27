@@ -57,6 +57,11 @@ path = "book_update_atomicity.rs"
 name = "search_memory"
 path = "search_memory.rs"
 
+# In its own program: it counts what the whole process reads.
+[[test]]
+name = "regex_work"
+path = "regex_work.rs"
+
 [[test]]
 name = "otzaria_cases"
 path = "otzaria_cases.rs"
