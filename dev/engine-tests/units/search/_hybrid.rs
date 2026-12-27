@@ -936,6 +936,9 @@ fn the_letters_hash_keys_letters_only() {
     assert_eq!(a, letters_hash("<b>שְׁמַע</b> שמע, שמע: מאימתי  קורין."));
     assert_ne!(a, letters_hash("שמע שמע שמע מאימתי קורא"));
     assert_eq!(letters_hash("שמע ישראל"), 0);
+    // a line's notes, its text's further parts, are not of its key
+    let noted = seforim_engine::join_parts("שמע שמע שמע מאימתי קורין", &["הערה ראשונה", "שניה"]);
+    assert_eq!(a, letters_hash(&noted));
 }
 
 /// The ranking beside Otzaria 7.6.2's (dev/otzaria-hybrid-reference): with

@@ -43,7 +43,7 @@ use otzaria_semantic_search::semantic::types::FOUNDATIONAL_FACET;
 
 pub use seforim_semantic::{
     HitSource, HybridGrouping, HybridMode, HybridRequest as SemanticOptions, LexicalHit,
-    RankingProfile, SearchProfile, Vote,
+    RankingBooks, RankingProfile, SearchProfile, Vote,
 };
 
 /// The most lexical candidates one search hands to fusion.
@@ -63,12 +63,16 @@ pub struct HybridColumns {
     #[serde(default)]
     pub section: Option<String>,
     /// A u64 fast field: a hash of the line's text, for the duplicate penalty and
-    /// identical-text grouping (0: none, never grouped). None (the default): the vector set's
-    /// key of the line's first window, on both sides; that window of a line of 5 to 19 letters
-    /// holds its neighbours' text too, so such lines group only through a column.
+    /// identical-text grouping (0: none, never grouped). None (the default): on both sides the
+    /// letters of the line's text ([`letters_hash`]) when the search has the texts (`text`, or
+    /// `host_texts`), else the vector set's key of the line's first window; that window of a
+    /// line of 5 to 19 letters holds its neighbours' text too, so without texts such lines stay
+    /// apart. In the books order with a vector set it is always the set's key: that order ranks
+    /// the whole list before its first page, too many texts to read (this column covers it).
     #[serde(default)]
     pub line_hash: Option<String>,
-    /// A stored text field: the line's text, for the phrase and rare-word bonuses.
+    /// A stored text field: the line's text, for the phrase and rare-word bonuses and the
+    /// identical-text key.
     #[serde(default)]
     pub text: Option<String>,
 }
@@ -124,14 +128,16 @@ pub struct HybridSearchRequest {
     #[doc(hidden)]
     #[serde(skip)]
     pub whole_full_text: bool,
-    /// The host gives the full-text lines' texts (an index that stores none: the library index).
-    /// A session's page that needs texts it does not hold returns only `need_texts`, the line ids
-    /// of the window's full-text pool (at most its pool, never the whole list); the host gives
-    /// them ([`HybridSession::add_texts`], `se_hybrid_session_add_texts`) and asks for the page
-    /// again, which goes on from the open search (nothing runs twice). The texts feed the phrase
-    /// and rare-word bonuses and, without a vector set, the identical-text key (letters only, as
-    /// Otzaria's line hash). Sessions only (a one-shot search with it is refused). Ignored when
-    /// `columns.text` names a stored field.
+    /// The host gives the lines' texts (an index that stores none: the library index). A
+    /// session's page that needs texts it does not hold returns only `need_texts`, the line ids
+    /// of the window's full-text pool (at most its pool, never the whole list), then, when the
+    /// ranking reads identical-text keys (not in the books order with a vector set,
+    /// [`HybridColumns::line_hash`]), those of the lines the semantic side found for the
+    /// window; the host gives them ([`HybridSession::add_texts`], `se_hybrid_session_add_texts`)
+    /// and asks for the page again, which goes on from the open search and the scan it has
+    /// (nothing runs twice). The texts feed the phrase and rare-word bonuses (the full-text
+    /// lines') and the identical-text key ([`letters_hash`]). Sessions only
+    /// (a one-shot search with it is refused). Ignored when `columns.text` names a stored field.
     #[serde(default)]
     pub host_texts: bool,
     /// Plain rank fusion (Otzaria 7.6.2's ranking with no ranking options; old wire name
@@ -185,15 +191,23 @@ impl HybridSearchRequest {
     }
 
     /// Whether ranking a window reads the full-text lines' texts: the resolved ranking has a
-    /// phrase or rare-word bonus, or identical-text grouping keys lines by their text (no vector
-    /// set and no `columns.line_hash`). Otherwise a `host_texts` session asks for none.
+    /// phrase or rare-word bonus, or keys lines by their texts ([`Self::keys_by_text`]).
+    /// Otherwise a `host_texts` session asks for none.
     fn reads_texts(&self, vectors: bool) -> bool {
         let ranking = self.resolved_ranking();
-        ranking.phrase_match_bonus > 0.0
-            || ranking.rare_term_bonus > 0.0
-            || (self.semantic.grouping == Some(HybridGrouping::IdenticalText)
-                && !vectors
-                && self.columns.line_hash.is_none())
+        ranking.phrase_match_bonus > 0.0 || ranking.rare_term_bonus > 0.0 || self.keys_by_text(vectors)
+    }
+
+    /// Whether both sides' lines take their identical-text key from their texts
+    /// ([`letters_hash`]): it is read, no column holds it, and the texts can be had. In the books
+    /// order the whole candidate list is ranked before the first page: with a vector set its
+    /// lines keep the set's keys, and no text is asked for them.
+    fn keys_by_text(&self, vectors: bool) -> bool {
+        let read = match self.order {
+            HybridOrder::Relevance => self.reads_line_hashes(),
+            HybridOrder::Books => !vectors && self.semantic.grouping == Some(HybridGrouping::IdenticalText),
+        };
+        read && self.columns.line_hash.is_none() && (self.host_texts || self.columns.text.is_some())
     }
 
     /// Whether ranking a window reads its lines' sections: a section bonus, or grouping by them.
@@ -321,9 +335,9 @@ pub struct HybridSearchResult {
     pub has_more: bool,
     /// How long the whole search took, in milliseconds.
     pub latency_ms: u64,
-    /// `host_texts`: the full-text lines whose texts the session needs before it can rank this
-    /// page (line ids); when not empty nothing else in the result counts: give the texts and ask
-    /// for the page again.
+    /// `host_texts`: the lines whose texts the session needs before it can rank this page (line
+    /// ids; the full-text lines' first, then, in a page asked again, the semantic side's); when
+    /// not empty nothing else in the result counts: give the texts and ask for the page again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub need_texts: Vec<u64>,
     /// `relocate_lines`: the books (`book.id`s) whose rows the session needs before it can rank
@@ -363,9 +377,11 @@ fn without_tags(text: String) -> String {
     out
 }
 
-/// A line text's identical-text key without a vector set: FNV-1a over its letters only (Hebrew
-/// letters; other letters and digits lower-cased; markup tags, points, spaces and punctuation
-/// left out), as Otzaria's line hash keys a line; 0 (never grouped) under 12 letters.
+/// A line text's identical-text key: FNV-1a over its letters only (Hebrew letters; other letters
+/// and digits lower-cased; markup tags, points, spaces and punctuation left out), 0 (never
+/// grouped) under 12 letters. Of a text built of parts ([`crate::tokenizer::join_parts`]) the line
+/// itself, without the notes after it: two lines that differ in their notes alone are identical,
+/// as in the full-text search's identical-text grouping.
 pub fn letters_hash(text: &str) -> u64 {
     const MIN_LETTERS: usize = 12;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -377,7 +393,7 @@ pub fn letters_hash(text: &str) -> u64 {
     };
     let (mut letters, mut in_tag) = (0usize, false);
     let mut buf = [0u8; 4];
-    for c in text.chars() {
+    for c in crate::first_part(text).chars() {
         match c {
             '<' => in_tag = true,
             '>' if in_tag => in_tag = false,
@@ -427,6 +443,13 @@ fn column(index: &LineIndex, searcher: &tantivy::Searcher, name: &str, keys: &[u
 
 thread_local! {
     static FULL_TEXT_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static POOL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: how many times this thread read a window's full-text pool for fusion.
+#[doc(hidden)]
+pub fn pool_reads() -> usize {
+    POOL_READS.with(|n| n.get())
 }
 
 /// Tests only: `hook` runs on this thread in each hybrid search's full-text side, after its view
@@ -452,6 +475,100 @@ struct SemanticHalf {
     depth: usize,
     /// A window was fused: a first one that failed or was cancelled is a first one again.
     fused: bool,
+    keys: TextKeys,
+}
+
+/// The identical-text keys of the semantic side's lines, from their texts, kept for the search's
+/// next windows: each line is looked up in the library index, and its text read, once. The key
+/// is kept, not the text.
+#[derive(Debug, Default)]
+struct TextKeys {
+    /// The library view ([`LibraryLines::stamp`]) the line ids are of.
+    stamp: u64,
+    lines: HashMap<(u64, u64), TextKey>,
+    /// The lines keyed since the last fused window, by id: their texts are not needed any more
+    /// but for the full-text side's lines.
+    done: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TextKey {
+    /// The line's id: its text is not read yet.
+    Wanted(u64),
+    /// [`letters_hash`] of its text; 0 for a line the library has not.
+    Read(u64),
+}
+
+/// Why a window's fusion did not run.
+enum Stop {
+    Failed(Error),
+    /// The host's texts of these lines are needed first.
+    NeedTexts(Vec<u64>),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Stop::Failed(error)
+    }
+}
+
+impl TextKeys {
+    /// The key of each of `lines` (`(book, line index)`). `read` gives those of line ids, in
+    /// order; `None` for a line whose text the host has not given yet.
+    fn of(
+        &mut self,
+        lines: &[(u64, u64)],
+        library: &LibraryLines,
+        cancel: &seforim_semantic::CancellationToken,
+        read: impl FnOnce(&[u64]) -> Result<Vec<Option<u64>>>,
+    ) -> std::result::Result<Vec<u64>, Stop> {
+        use seforim_semantic::resolver::ResolveError;
+        if self.stamp != library.stamp {
+            self.stamp = library.stamp;
+            self.lines.clear();
+        }
+        let mut seen = HashSet::new();
+        let new: Vec<(u64, u64)> =
+            lines.iter().copied().filter(|l| !self.lines.contains_key(l) && seen.insert(*l)).collect();
+        if !new.is_empty() {
+            let ids = library.line_ids(&new, cancel).map_err(|e| match e {
+                ResolveError::Cancelled => Error::Cancelled,
+                e => Error::Unsupported(format!("hybrid search: {e}")),
+            })?;
+            self.lines.extend(new.into_iter().zip(ids.into_iter().map(|id| id.map_or(TextKey::Read(0), TextKey::Wanted))));
+        }
+        let mut seen = HashSet::new();
+        let wanted: Vec<((u64, u64), u64)> = lines
+            .iter()
+            .filter_map(|l| match self.lines[l] {
+                TextKey::Wanted(id) if seen.insert(*l) => Some((*l, id)),
+                _ => None,
+            })
+            .collect();
+        if !wanted.is_empty() {
+            let ids: Vec<u64> = wanted.iter().map(|&(_, id)| id).collect();
+            let mut need = Vec::new();
+            for ((line, id), key) in wanted.into_iter().zip(read(&ids)?) {
+                match key {
+                    Some(key) => {
+                        self.lines.insert(line, TextKey::Read(key));
+                        self.done.push(id);
+                    }
+                    None => need.push(id),
+                }
+            }
+            if !need.is_empty() {
+                return Err(Stop::NeedTexts(need));
+            }
+        }
+        Ok(lines
+            .iter()
+            .map(|l| match self.lines[l] {
+                TextKey::Read(key) => key,
+                TextKey::Wanted(_) => 0,
+            })
+            .collect())
+    }
 }
 
 impl SemanticHalf {
@@ -462,7 +579,12 @@ impl SemanticHalf {
         }
         let depth = if self.fused { window.saturating_mul(ahead) } else { window };
         self.depth = depth.min(seforim_semantic::MAX_K);
-        self.forget();
+        if self.fused {
+            // (what is held still serves when a deeper scan would find no more)
+            self.pool.set_depth(self.depth);
+        } else {
+            self.forget();
+        }
     }
 
     /// Drops what is held: the next window scans.
@@ -473,6 +595,16 @@ impl SemanticHalf {
 
 /// The full-text side's lines handed to fusion, by `(book, line)`: the line id and its score.
 type LexicalLines = HashMap<(u64, u64), (u64, f32)>;
+
+/// The full-text side as fusion reads it, with its [`LexicalLines`], for a pool of `pool` lines:
+/// kept by the open search until the window is fused, so a page the host asks again (it gave
+/// texts or book rows) reads nothing twice.
+#[derive(Clone)]
+struct PoolLines {
+    pool: usize,
+    hits: std::sync::Arc<[LexicalHit]>,
+    lines: std::sync::Arc<LexicalLines>,
+}
 
 /// `hit`'s group led by `lead` (one of its grouped lines) with `rest` grouped under it: the
 /// line's own line id and full-text score (when the full-text side found it), its own best vector
@@ -508,12 +640,12 @@ struct Window {
     /// The window asked for.
     asked: usize,
     /// A wider window could find lines this one did not: the full-text side's candidates were
-    /// cut to the pool, or the semantic side may have filled its candidate window.
+    /// cut to the pool, or the vector set has hits past the window's.
     more: bool,
     /// The full-text side's candidates were cut to the pool (any pool).
     pool_cut: bool,
     /// The full-text side's lines.
-    lexical: LexicalLines,
+    lexical: std::sync::Arc<LexicalLines>,
     /// The view the window read: the index set's segments and the vector set's generation.
     stamp: (Vec<String>, u64),
     meta: HybridSearchResult,
@@ -737,7 +869,7 @@ impl LineIndex {
                     asked: window,
                     more: false,
                     pool_cut: false,
-                    lexical: HashMap::new(),
+                    lexical: Default::default(),
                     stamp,
                     meta: HybridSearchResult {
                         hits: Vec::new(),
@@ -773,20 +905,21 @@ impl LineIndex {
         // 1. The full-text side (unless the search is semantic only), run on this thread while
         //    the semantic side embeds and scans on another (`hybrid_search_pooled`).
         // Its lines, its total (and whether exact) and how it was served.
-        type Side = (LexicalLines, u64, bool, SearchInfo);
+        type Side = (std::sync::Arc<LexicalLines>, u64, bool, SearchInfo);
         let mut side: Option<Side> = None;
         let mut lexical_cut = false;
         let mut pool_cut = false;
         let snapshot_ref = &snapshot;
         let line_columns = LineColumns::of(self, request)?;
         let section_field = line_columns.section;
+        let keys_by_text = request.keys_by_text(vectors.is_some());
         let foundational: HashSet<u64> = request.foundational_books.iter().copied().collect();
-        let full_text_side = || -> Result<Vec<LexicalHit>> {
+        let full_text_side = || -> Result<std::sync::Arc<[LexicalHit]>> {
             let full_text = match full_text {
                 Some(f) if semantic.mode != HybridMode::Semantic => f,
                 _ => {
-                    side = Some((HashMap::new(), 0, true, SearchInfo::default()));
-                    return Ok(Vec::new());
+                    side = Some((Default::default(), 0, true, SearchInfo::default()));
+                    return Ok(Vec::<LexicalHit>::new().into());
                 }
             };
             let timing = crate::engine_timing();
@@ -801,6 +934,12 @@ impl LineIndex {
             pool_cut = o.result.hits.len() > pool;
             // A pool the host fixed does not widen with the window.
             lexical_cut = pool_cut && request.lexical_pool.is_none() && pool < MAX_LEXICAL_POOL;
+            if let Some(kept) = o.kept.clone().filter(|kept| kept.pool == pool) {
+                let (total, exact) = o.total();
+                side = Some((kept.lines, total, exact, o.result.info()));
+                return Ok(kept.hits);
+            }
+            POOL_READS.with(|n| n.set(n.get() + 1));
             let t = std::time::Instant::now();
             let take = o.result.hits.len().min(pool);
             o.line_indexes(self, &request.columns, take)?;
@@ -820,13 +959,13 @@ impl LineIndex {
                 (None, Some(t)) if request.host_texts => Some(keys.iter().map(|id| t.get(id).cloned()).collect()),
                 _ => None,
             };
-            // The identical-text key: as the semantic side keys its lines (the key of the line's
-            // first embedded window) when a vector set is open, so a line both sides find groups
-            // with its copies either way; without one, the host text's letters.
+            // The identical-text key, the semantic side's lines' too, so a line groups with its
+            // copies whichever side found them: the letters of the texts, else the set's key of
+            // the line's first window.
             let line_hash = match (line_hash, vectors) {
                 (Some(h), _) => Some(h),
                 // the set's keys name the set's lines, not the library's while they differ
-                (None, Some(engine)) if !request.relocate_lines => {
+                (None, Some(engine)) if !keys_by_text && !request.relocate_lines => {
                     let places: Vec<(u64, u64)> = best
                         .iter()
                         .zip(&o.lines)
@@ -869,9 +1008,11 @@ impl LineIndex {
                     t.elapsed().as_secs_f64() * 1000.0
                 );
             }
+            let kept = PoolLines { pool, hits: lexical.into(), lines: lines.into() };
+            o.kept = Some(kept.clone());
             let (total, exact) = o.total();
-            side = Some((lines, total, exact, o.result.info()));
-            Ok(lexical)
+            side = Some((kept.lines, total, exact, o.result.info()));
+            Ok(kept.hits)
         };
 
         // 2. The semantic side and the fusion: SeforimSemanticSearch's coordinator.
@@ -882,10 +1023,13 @@ impl LineIndex {
         type Resolver = std::sync::Arc<dyn seforim_semantic::resolver::CandidateResolver>;
         let books = request.relocate_lines.then(|| relocation.cloned().unwrap_or_default());
         let library = match vectors {
-            Some(_) if semantic.mode != HybridMode::Lexical => self.library_lines(line_columns, &snapshot, &stamp.0)?,
+            Some(_) if semantic.mode != HybridMode::Lexical => {
+                self.library_lines(line_columns, keys_by_text, &snapshot, &stamp.0)?
+            }
             _ => None,
         };
-        let wrapped = books.is_some() || library.is_some();
+        let described = library.clone().filter(|l| l.section.is_some() || l.line_hash.is_some());
+        let wrapped = books.is_some() || described.is_some();
         let hook = {
             let missing = missing.clone();
             move |inner: Resolver| -> Resolver {
@@ -895,7 +1039,7 @@ impl LineIndex {
                     }
                     None => inner,
                 };
-                match &library {
+                match &described {
                     Some(library) => std::sync::Arc::new(crate::semantic_lines::Described::new(moved, library.clone())),
                     None => moved,
                 }
@@ -904,6 +1048,27 @@ impl LineIndex {
         let hook = wrapped.then_some(&hook as &seforim_semantic::ResolverHook);
         // (a deeper scan of moved lines would ask the host for the rows of more books)
         half.reach(asked, if request.relocate_lines { 1 } else { SCAN_AHEAD });
+        // The semantic side's lines keyed by their texts, once it has them and before the fusion:
+        // the window's own, however deep the scan went.
+        let SemanticHalf { pool: scans, keys, .. } = &mut *half;
+        let mut text_keys = |lines: &[(u64, u64)]| -> std::result::Result<Vec<u64>, Stop> {
+            let books_first = !missing.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            match &library {
+                // (with books to ask for, this window's ranking is not used)
+                Some(library) if !books_first => keys.of(lines, library, &token, |ids| {
+                    Ok(match request.columns.text.as_deref() {
+                        Some(name) => self
+                            .stored_text(name, ids)?
+                            .iter()
+                            .map(|t| Some(t.as_deref().map_or(0, letters_hash)))
+                            .collect(),
+                        None => ids.iter().map(|id| texts?.get(id).map(|t| letters_hash(t))).collect(),
+                    })
+                }),
+                _ => Ok(vec![0; lines.len()]),
+            }
+        };
+        let text_keys = keys_by_text.then_some(&mut text_keys as &mut seforim_semantic::TextKeys<'_, Stop>);
         let (result, lexical_count) = match vectors {
             Some(engine) => {
                 let mut count = 0;
@@ -912,13 +1077,29 @@ impl LineIndex {
                     || {
                         let lexical = full_text_side()?;
                         count = lexical.len();
-                        Ok::<_, Error>(lexical)
+                        Ok::<_, Stop>(lexical)
                     },
                     hook,
-                    &mut half.pool,
+                    scans,
+                    text_keys,
                     &token,
-                )?;
-                (result, count)
+                );
+                match result {
+                    Ok(result) => (result, count),
+                    Err(Stop::Failed(e)) => return Err(e),
+                    Err(Stop::NeedTexts(need_texts)) => {
+                        return Ok(Window {
+                            hits: Vec::new(),
+                            fused: 0,
+                            asked,
+                            more: true,
+                            pool_cut: false,
+                            lexical: Default::default(),
+                            stamp,
+                            meta: HybridSearchResult { need_texts, ..Self::empty_result(vectors) },
+                        })
+                    }
+                }
             }
             None => {
                 let lexical = full_text_side()?;
@@ -934,6 +1115,8 @@ impl LineIndex {
         if !need_books.is_empty() {
             // the lines of those books were left out
             half.forget();
+        } else if let Some(o) = open.as_mut() {
+            o.kept = None;
         }
         if crate::engine_timing() {
             eprintln!(
@@ -942,7 +1125,7 @@ impl LineIndex {
             );
         }
         CancelToken::check(Some(&cancel))?;
-        let (lexical, fulltext_total, fulltext_total_exact, info) = side.unwrap_or((HashMap::new(), 0, true, SearchInfo::default()));
+        let (lexical, fulltext_total, fulltext_total_exact, info) = side.unwrap_or((Default::default(), 0, true, SearchInfo::default()));
         let fused = result.group_count.unwrap_or(result.total) as usize;
         let semantic_skipped = result.semantic_skipped();
         let mut hits: Vec<HybridHit> = result
@@ -1004,9 +1187,9 @@ impl LineIndex {
                 (rank.get(&h.book_id).copied().unwrap_or(usize::MAX), h.book_id, h.line_index)
             });
         }
-        // The semantic side scanned for at least `half.depth` lines: as many lines as that means
-        // it may have more.
-        let more = lexical_cut || (result.semantic_available && result.total as usize >= half.depth);
+        // (the semantic side tells by its hits: a long line takes several, so fewer lines than the
+        // window do not mean it has no more)
+        let more = lexical_cut || result.semantic_more;
         Ok(Window {
             hits,
             fused,
@@ -1064,15 +1247,16 @@ impl LineColumns {
 
 impl LineIndex {
     /// Where the semantic side's lines are described in `snapshot`'s library index (the vector set
-    /// holds library lines); None when nothing is read of them.
+    /// holds library lines); None when nothing is read of them. `ids`: their line ids are.
     fn library_lines(
         &self,
         columns: LineColumns,
+        ids: bool,
         snapshot: &crate::search::searcher::SetSnapshot,
         stamp: &[String],
     ) -> Result<Option<std::sync::Arc<LibraryLines>>> {
         use std::hash::{Hash, Hasher};
-        if columns.section.is_none() && columns.line_hash.is_none() {
+        if !ids && columns.section.is_none() && columns.line_hash.is_none() {
             return Ok(None);
         }
         let searcher = &snapshot.searchers[0];
@@ -1085,6 +1269,7 @@ impl LineIndex {
         stamp.hash(&mut hasher);
         Ok(Some(std::sync::Arc::new(LibraryLines {
             searcher: searcher.clone(),
+            line_id: self.fields.line_id,
             books,
             book_id: self.fields.book_id,
             position: self.fields.position,
@@ -1114,6 +1299,8 @@ pub(crate) struct OpenFullText {
     /// The full-text request as lowered from the session's options (before the open's own
     /// settings): the later windows read it instead of lowering the options again.
     request: std::sync::Arc<SearchRequest>,
+    /// The last window's lines, until it is fused.
+    kept: Option<PoolLines>,
 }
 
 /// The most full-text lines an open search holds: the largest pool and one line more (whether
@@ -1248,7 +1435,7 @@ impl LineIndex {
             Ok(result)
         })();
         match opened {
-            Ok(result) => Ok(OpenFullText { result, snapshot: snapshot.clone(), cancel: own, lines: Vec::new(), request }),
+            Ok(result) => Ok(OpenFullText { result, snapshot: snapshot.clone(), cancel: own, lines: Vec::new(), request, kept: None }),
             Err(e) => {
                 // its producer ends now
                 own.cancel();
@@ -1353,7 +1540,8 @@ pub struct HybridSession {
     full_text: Option<OpenFullText>,
     /// The semantic side's candidates, kept for the next windows.
     semantic: SemanticHalf,
-    /// `host_texts`: the texts the host gave, by line id (the windows' full-text pools only).
+    /// `host_texts`: the texts the host gave, by line id: of the windows' full-text pools only (the
+    /// semantic side's other lines keep their keys, [`TextKeys`]).
     texts: HashMap<u64, String>,
     /// `relocate_lines`: the books the host gave the rows of (the books the pages' hits named).
     relocation: crate::semantic_lines::Relocation,
@@ -1405,8 +1593,8 @@ impl HybridSession {
         if self.request.plain_route() {
             return;
         }
-        // (another query vector: its own scans, from a first one)
-        self.semantic = SemanticHalf::default();
+        // (another query vector: its own scans, from a first one; a line's text is the same)
+        self.semantic = SemanticHalf { keys: std::mem::take(&mut self.semantic.keys), ..Default::default() };
         self.hits.truncate(self.shown);
         let shown = self.shown;
         self.held.retain(|_, &mut at| at < shown);
@@ -1445,6 +1633,12 @@ impl HybridSession {
         }
         self.hits.push(hit);
         true
+    }
+
+    /// Tests only: how many lines' texts it holds.
+    #[doc(hidden)]
+    pub fn texts_held(&self) -> usize {
+        self.texts.len()
     }
 
     /// The lines held so far (hits, each with its group).
@@ -1550,6 +1744,9 @@ impl LineIndex {
                     return Err(e);
                 }
             };
+            if !win.meta.need_texts.is_empty() {
+                return Ok(win.meta);
+            }
             if !win.meta.need_books.is_empty() {
                 return Ok(HybridSearchResult { need_books: win.meta.need_books, ..Self::empty_result(vectors) });
             }
@@ -1559,6 +1756,12 @@ impl LineIndex {
                 Some(s) if *s != win.stamp => return Err(stale()),
                 Some(_) => {}
                 None => session.stamp = Some(win.stamp.clone()),
+            }
+            if !session.semantic.keys.done.is_empty() {
+                let pool: HashSet<u64> = win.lexical.values().map(|&(id, _)| id).collect();
+                for id in session.semantic.keys.done.drain(..).filter(|id| !pool.contains(id)) {
+                    session.texts.remove(&id);
+                }
             }
             let complete = win.complete();
             let truncated = win.truncated();

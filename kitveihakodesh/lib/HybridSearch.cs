@@ -31,6 +31,18 @@ namespace KitveiHakodesh.Search
         public bool Relevant { get; }
     }
 
+    /// <summary>The books whose lines a hybrid search favours, a list of book ids per bonus; a book in several
+    /// lists gets each (<see cref="HybridSearchRequest.RankingBooks"/>).</summary>
+    public sealed class RankingBooks
+    {
+        /// <summary>The primary sources: 0.03.</summary>
+        public IReadOnlyList<long> Primary { get; set; } = Array.Empty<long>();
+        /// <summary>The books of the era the search favours: 0.02.</summary>
+        public IReadOnlyList<long> Era { get; set; } = Array.Empty<long>();
+        /// <summary>The books of the category the search favours: 0.02.</summary>
+        public IReadOnlyList<long> Category { get; set; } = Array.Empty<long>();
+    }
+
     /// <summary>One hybrid search (<see cref="SeforimIndex.HybridSearch"/>): the full-text search, the
     /// semantic query and how the one list is ranked and paged.</summary>
     public sealed class HybridSearchRequest
@@ -63,10 +75,13 @@ namespace KitveiHakodesh.Search
         /// (<see cref="LineDocument.ScopeKey"/>).</summary>
         public string? SectionColumn { get; set; }
         /// <summary>Optional number column, read for both sides' lines: a hash of the line's text (duplicates,
-        /// identical-text grouping; 0 is never grouped). Null: the vector set's key of the line, under which
-        /// lines of 5 to 19 letters do not group.</summary>
+        /// identical-text grouping; 0 is never grouped). Null: the letters of its text with
+        /// <see cref="HostTexts"/> or <see cref="TextColumn"/>, without its notes, else the vector set's key of
+        /// the line, under which lines of 5 to 19 letters do not group; in <see cref="HybridOrder.Books"/> with a
+        /// vector set always that key, as the whole list is ranked before its first page.</summary>
         public string? LineHashColumn { get; set; }
-        /// <summary>Optional stored text column: the line's text (phrase and rare-word bonuses).</summary>
+        /// <summary>Optional stored text column: the line's text (phrase and rare-word bonuses,
+        /// identical-text key).</summary>
         public string? TextColumn { get; set; }
         /// <summary>Full-text lines handed to the ranking; null = Offset + 2K (10,000 at most).</summary>
         public int? LexicalPool { get; set; }
@@ -74,15 +89,20 @@ namespace KitveiHakodesh.Search
         /// <summary>Book ids in the order <see cref="HybridOrder.Books"/> shows them (the catalogue or
         /// generation order); books not listed come after.</summary>
         public IReadOnlyList<long>? BookOrder { get; set; }
-        /// <summary>The host gives the full-text lines' texts (the library index stores none): the phrase and
-        /// rare-word bonuses read them, and without a vector set the identical-text key. Only the texts of the
-        /// lines a window ranks are asked for (its full-text pool), through the text source of a
+        /// <summary>The host gives the lines' texts (the library index stores none): the phrase and rare-word
+        /// bonuses read the full-text lines', and the identical-text key (the "Best" preset's duplicate penalty,
+        /// <see cref="HybridGrouping.IdenticalText"/>) both sides'. Only the texts of the lines a window ranks are
+        /// asked for (its full-text pool, then what the semantic side found), through the text source of a
         /// <see cref="HybridSession"/> (or of <see cref="SeforimIndex.HybridSearch"/>). Ignored with
         /// <see cref="TextColumn"/>.</summary>
         public bool HostTexts { get; set; }
         /// <summary>The host's foundational books (Otzaria's <c>/base</c> facet): their full-text lines get
         /// the ranking's foundational bonus.</summary>
         public IReadOnlyList<long>? FoundationalBooks { get; set; }
+        /// <summary>An option (null: no bonus): the books whose lines, whichever side found them, get a small
+        /// bonus in a ranking with <c>metadata_ranking_enabled</c> (the "Best" preset) that is not rank
+        /// fusion.</summary>
+        public RankingBooks? RankingBooks { get; set; }
         /// <summary>An option (off by default; Otzaria asked for it): the vector set's lines are moved to where they
         /// are in the host's library now, before fusion, for a library at another version than its set. Rarely
         /// needed: a library update always comes together with its set's update (one atomic update), and a library
@@ -103,7 +123,19 @@ namespace KitveiHakodesh.Search
             if (Ranking != null) { w.Name("ranking"); Sss.Write(w, Ranking); }
             w.Name("votes").BeginArray();
             foreach (var v in Votes) w.BeginObject().Field("text", v.Text).Field("relevant", v.Relevant).End();
-            w.End().End();
+            w.End();
+            if (RankingBooks != null)
+            {
+                w.Name("ranking_books").BeginObject();
+                foreach (var (name, books) in new[] { ("primary", RankingBooks.Primary), ("era", RankingBooks.Era), ("category", RankingBooks.Category) })
+                {
+                    w.Name(name).BeginArray();
+                    foreach (long b in books) w.Long(b);
+                    w.End();
+                }
+                w.End();
+            }
+            w.End();
             w.Name("columns").BeginObject();
             if (LineIndexColumn != null) w.Field("line_index", LineIndexColumn);
             if (SectionColumn != null) w.Field("section", SectionColumn);
@@ -355,8 +387,8 @@ namespace KitveiHakodesh.Search
                     continue;
                 }
                 if (result.NeedTexts.Count == 0) return result;
-                // the window's full-text lines first need their texts: given, the page goes on from the
-                // open search (nothing runs again)
+                // the window's lines first need their texts (the full-text side's, then the semantic side's):
+                // given, the page goes on from the open search and the kept scan (nothing runs again)
                 ct.ThrowIfCancellationRequested();
                 var texts = _texts!(result.NeedTexts);
                 if (texts == null || texts.Count != result.NeedTexts.Count)

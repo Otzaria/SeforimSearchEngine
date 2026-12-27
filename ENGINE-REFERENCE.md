@@ -3620,24 +3620,31 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    bonus, duplicate penalty / identical-text grouping and the phrase / rare-word bonuses.
    The library index stores no text, so the host gives it (`host_texts`, ABI 82; sessions only): a page
    answers `need_texts`, the line ids of its window's full-text pool it holds no text of (never more than the
-   pool: windowed), the host gives them (`se_hybrid_session_add_texts`; C# a text source on `HybridSession`,
+   pool: windowed) and then, when the lines' identical-text keys are read, those of the lines the semantic side
+   found for that window; the host gives them (`se_hybrid_session_add_texts`; C# a text source on `HybridSession`,
    Dart `HybridSession.page(texts:)`, `AsyncHybridSession`, `SeforimLibrary.hybridSession` reads its data
-   source itself) and asks again; the page goes on from the open search (nothing runs twice). Markup tags are
-   read as spaces. The texts feed the phrase / rare-word bonuses. A session asks for no texts when the
-   ranking it resolves (`semantic.ranking`, else Otzaria's with `otzaria_ranking`, else the preset
-   `semantic.profile`, Balanced by default) has no phrase or rare-word bonus, unless identical-text grouping
-   keys lines by their text (no vector set, no `columns.line_hash`). The identical-text key (duplicate penalty,
-   identical-text grouping) of a full-text line is, with a vector set, the semantic side's own key of that line
-   (its first window's key in the key file, `Engine::line_hashes`), so a line both sides find groups with the
-   same copies; without a set, its text's letters (FNV-1a over letters only, 0 under 12 letters, as Otzaria's
-   line hash). Where this differs from Otzaria 7.6.2: Otzaria keys every line (both sides) by its letters; here
-   with a set both sides use the first window's key, which for a short line embedded with its neighbours'
-   context is not its letters: identical lines of 12 letters or more and under 20 characters, which 7.6.2 groups,
-   stay apart here unless the host names `columns.line_hash`, read for both sides' lines. A line's section is
+   source itself) and asks again; the page goes on from the open search and the kept scan (nothing runs
+   twice). Markup tags are read as spaces. The texts feed the phrase / rare-word bonuses and the
+   identical-text key. A session asks for no texts when the ranking it resolves (`semantic.ranking`, else
+   Otzaria's with `otzaria_ranking`, else the preset `semantic.profile`, Balanced by default) has no phrase or
+   rare-word bonus and no line's identical-text key is read (no duplicate penalty, no identical-text
+   grouping), or `columns.line_hash` holds it. The identical-text key (duplicate penalty, identical-text
+   grouping) of both sides' lines is, first of: `columns.line_hash`; with the texts (`host_texts` or
+   `columns.text`), the text's letters (FNV-1a over letters only, 0 under 12 letters, as Otzaria's line hash:
+   Otzaria 7.6.2 keys every line so; without the line's notes, so lines that differ in their notes alone group,
+   as in the full-text search's identical-text grouping); without texts, the key of the line's first window in
+   the vector set's key file (`Engine::line_hashes` for a full-text line). In the books order with a vector set
+   it is always that key (or the column), never the texts: the whole list is ranked before the first page. That
+   window of a line of 5 to 19 letters holds its neighbours' text too, so without texts identical short lines
+   stay apart. The semantic side's lines get their letters' key after the scan and before the fusion
+   (`seforim_semantic::TextKeys`): each is looked up in the library index (`LibraryLines::line_ids`) and its
+   text read once a session (`TextKeys` in `_hybrid.rs`): the session keeps its key, not the text (it is asked
+   for again only when a later window's full-text pool has the line). Lines that rank fusion leaves out (below
+   `semantic_threshold`) are not asked for. A line's section is
    the index's scope role (`LineDoc::scope_key`, the section of a same-section search) unless the host names
    `columns.section`, for both sides' lines: the key file holds no section, so the set's resolver is wrapped
    (`semantic_lines::Described`) and each line it gives is looked up in the library index by its book and line
-   (`LibraryLines::describe`: its position by binary search in the segments holding its book; with
+   (`LibraryLines::docs`: its position by binary search in the segments holding its book; with
    `columns.line_index`, over the book's docs). Read only when the ranking has a section bonus / duplicate
    penalty (the Best preset) or the grouping needs it. A section or a hash of 0 is unknown and never groups;
    the attached indexes' lines have none. A full-text line of a book in `foundational_books` (ABI 92; the host's
@@ -3659,7 +3666,7 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    again, the full-text search stays open. A set line lands on the line whose first window has its key
    (`semantic_lines`: the published sets' recipe, `seforim_text::book_windows`, over the rows), its own index
    first, else the nearest; a line whose text changed is left out (never shown at a wrong line). With the option
-   on, a full-text line's identical-text key is its text's letters (the set's keys name the set's lines). Outside
+   on and no texts, a full-text line has no identical-text key (the set's keys name the set's lines). Outside
    fusion (`se_sss_search`, nearest) the host maps a page's lines itself with `se_sss_relocate`.
 3. Semantic side, fusion, ranking, grouping, page: SeforimSemanticSearch's own `HybridCoordinator` through
    `seforim_semantic::Engine::hybrid_search_pooled` (not re-implemented here). Without a vector set the same
@@ -3671,8 +3678,11 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    line 1,600 take two scans (query embedding, scan, line resolution) and all 10,000 lines three; each window
    only fuses again. The first scan is not deeper because `total` counts every candidate scanned: the first
    page keeps the `total`, order and time of a one-window search; after it `total` grows, as it always did with
-   the windows, in fewer and larger steps. Votes start over; `relocate_lines` scans window by window (a deeper
-   scan would ask the host for the rows of more books).
+   the windows, in fewer and larger steps. No scan is run when a deeper one would find no more (its candidates at
+   the 10,000 cap, or the set has no more). Votes start over; `relocate_lines` scans window by window (a deeper
+   scan would ask the host for the rows of more books). When lines are keyed by their texts the scans are the
+   same, but each window ranks (and `total` counts, and the host is asked for) only what a scan for that window
+   finds, not all the deep scan holds.
    `plain_fusion` (ABI 90; ABI 87 to 89's `otzaria_ranking`, still read) ranks as Otzaria 7.6.2 does when passed no ranking options: its default
    ranking (`SemanticRankingOptions::defaults()`: rank fusion `1 / (60 + rank)` from each side, no phrase /
    rare-word / section bonus or duplicate penalty, foundational bonus 0.002) and the full-text lines in its
@@ -3686,6 +3696,10 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    (item 116). An explicit `semantic.ranking` still wins. Checked against Otzaria 7.6.2 itself on a fixture, exact and fuzzy,
    ungrouped and identical-text grouped (every place the same line, group and score):
    `otzaria-hybrid-reference.yml`.
+   `semantic.ranking_books` (an option, empty by default; `{primary, era, category}`, `book.id`s; Dart / C#
+   `RankingBooks`): the lines of these books, whichever side found them, get 0.03 / 0.02 / 0.02 in a ranking
+   with `metadata_ranking_enabled` (the Best preset) that is not rank fusion. It replaces a bonus given by words
+   in a book's path and by facets, which no library line had.
 4. `votes` (`{text, relevant}`): the query vector moved toward the relevant lines' passage vectors and away
    from the others (Otzaria's Rocchio, weights 1.0 / 0.3); ignored in lexical mode.
 5. `order: books` + `book_order` (the host's catalogue or generation order): the whole fused list (up to 10,000
@@ -4373,7 +4387,7 @@ covers one-letter cores at the cap's cut); README "Differences from FtsLib" name
 `SE_ABI_VERSION` (`engine/src/ffi.rs`): what each version changed, newest first (moved here from the
 constant's comment). Add the new version's line here with every bump.
 
-- 99: the regex words of a search in one book, found from the book: se_book_regex_open / _wanted / _add_texts / _request / _free (Dart `BookRegex`; no C# wrapper: the C# package has no regex word); request fields `regex_terms` (beside a word's `regex`; `terms` in a low-level `regex` group), `regex_terms_stamp` and `one_book` (the scope is one book for the regex rules: a book with its notes book); `max_hits` does not cut a line regex in one book
+- 99: the regex words of a search in one book, found from the book: se_book_regex_open / _wanted / _add_texts / _request / _free (Dart `BookRegex`; no C# wrapper: the C# package has no regex word); request fields `regex_terms` (beside a word's `regex`; `terms` in a low-level `regex` group), `regex_terms_stamp` and `one_book` (the scope is one book for the regex rules: a book with its notes book); `max_hits` does not cut a line regex in one book; combined search option `semantic.ranking_books` (`{primary, era, category}`: the books whose lines get the ranking's metadata bonuses; Dart / C# `RankingBooks`); `need_texts` can name the semantic side's lines too, asked for after the full-text ones, when the identical-text key is read from the texts; `scan_threads` of se_sss_open is no longer read (one scan runs on one thread), and the `scanThreads` parameters are gone: Dart `SemanticEngine.open`, `AsyncSemanticEngine.open`, `SeforimLibrary.openSemantic`, C# `SemanticEngine.Open`
 - 98: combined search result field `semantic_skipped` (with `semantic_available` false: the semantic side was not asked, so nothing is wrong with it; C# `SemanticSkipped`, Dart `semanticSkipped`); the semantic lines carry the library index's section and `columns.line_hash`, as the full-text ones; SeforimSemanticSearch b4a4aea
 - 97: a saved matcher: se_search_save_matcher (a finished search's matcher as bytes, with a format version of their own) and se_highlighter_open / _highlight / _take_new_terms / _close (the texts located with no index; C# `SearchSession.SaveMatcher` + `Highlighter`, Dart `SearchSession.saveMatcher` + `Highlighter`); error kind 8 (saved matcher unreadable); se_search_window_words (each hit's window and its words from one read of its positions; C# `GetWindowWords`, Dart `windowWords`); a packed snippet's header has an eighth value, window_term_count, and those term ids after the marks (C# `Snippet.WindowTerms`, Dart `Snippet.windowTerms`); among equally tight windows (in words) the one with the typed words in query order, then of typed words only, then the earliest; se_writer_merge_and_close and se_index_build_fm_sidecar take a cancel token as their last argument (null = none); se_sss_window_passages (the passage of a semantic hit's window: the notes placed and the line cut by the set's own recipe, points kept; C# `WindowPassages`, Dart `windowPassages`)
 - 96: se_writer_refresh removed (search before the commit; a host commits early instead) and the rules' `refresh` key with it (an unknown key now); C# `SeforimIndexWriter.Refresh` / `IndexRules.Refresh` and Dart `IndexWriter.refresh` / `IndexRules.refresh` / the async writer's `refresh` removed

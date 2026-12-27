@@ -701,9 +701,9 @@ final class SemanticEngine {
 
   /// Opens the set installed in [vectorsDir]; [onnxRuntime] is the host's ONNX Runtime
   /// library (null: the engine's own lookup).
-  factory SemanticEngine.open(String vectorsDir, {String? onnxRuntime, int? scanThreads}) {
+  factory SemanticEngine.open(String vectorsDir, {String? onnxRuntime}) {
     final s = _Sss.instance;
-    final p = s.withJson({'vectors_dir': vectorsDir, 'onnx_runtime': onnxRuntime, 'scan_threads': scanThreads}, s.open);
+    final p = s.withJson({'vectors_dir': vectorsDir, 'onnx_runtime': onnxRuntime}, s.open);
     if (p == nullptr) throw s.error();
     return SemanticEngine._(p);
   }
@@ -889,6 +889,23 @@ class HybridVote {
   final bool relevant;
 }
 
+/// The books whose lines a hybrid search favours, a list of book ids per bonus; a book in several
+/// lists gets each ([HybridSearchRequest.rankingBooks]).
+class RankingBooks {
+  const RankingBooks({this.primary = const [], this.era = const [], this.category = const []});
+
+  /// The primary sources: 0.03.
+  final List<int> primary;
+
+  /// The books of the era the search favours: 0.02.
+  final List<int> era;
+
+  /// The books of the category the search favours: 0.02.
+  final List<int> category;
+
+  Map<String, Object?> toJson() => {'primary': primary, 'era': era, 'category': category};
+}
+
 /// One hybrid search ([SeforimIndexHybrid.hybridSearch]): the full-text search, the semantic
 /// query, and how the one list is ranked and paged.
 class HybridSearchRequest {
@@ -913,6 +930,7 @@ class HybridSearchRequest {
     this.hostTexts = false,
     this.plainFusion = false,
     this.foundationalBooks = const [],
+    this.rankingBooks,
     this.relocateLines = false,
   });
 
@@ -946,11 +964,14 @@ class HybridSearchRequest {
 
   /// Optional number columns, read for both sides' lines: the line's section (section bonus,
   /// same-section grouping; none named: the index's own section, [LineDocument.scopeKey]) and a
-  /// hash of its text (duplicates, identical-text grouping; none named: the vector set's key,
-  /// under which lines of 5 to 19 letters do not group). 0 is never grouped.
+  /// hash of its text (duplicates, identical-text grouping; none named: the letters of its text
+  /// with [hostTexts] or [textColumn], without its notes, else the vector set's key, under which
+  /// lines of 5 to 19 letters do not group; in [HybridOrder.books] with a vector set always that
+  /// key, as the whole list is ranked before its first page). 0 is never grouped.
   final String? sectionColumn, lineHashColumn;
 
-  /// Optional stored text column: the line's text (phrase and rare-word bonuses).
+  /// Optional stored text column: the line's text (phrase and rare-word bonuses, identical-text
+  /// key).
   final String? textColumn;
 
   /// Full-text lines handed to the ranking; null = offset + 2k (10,000 at most).
@@ -961,9 +982,10 @@ class HybridSearchRequest {
   /// order); books not listed come after.
   final List<int>? bookOrder;
 
-  /// The host gives the full-text lines' texts (the library index stores none): the phrase and
-  /// rare-word bonuses read them, and without a vector set the identical-text key. Only the
-  /// texts of the lines a window ranks are asked for (its full-text pool), through the text
+  /// The host gives the lines' texts (the library index stores none): the phrase and rare-word
+  /// bonuses read the full-text lines', and the identical-text key (the `Best` preset's duplicate
+  /// penalty, [HybridGrouping.identicalText]) both sides'. Only the texts of the lines a window
+  /// ranks are asked for (its full-text pool, then what the semantic side found), through the text
   /// source of [HybridSession.page] (or [SeforimIndexHybrid.hybridSearch]); `SeforimLibrary`
   /// reads them from its data source itself. Ignored with [textColumn].
   final bool hostTexts;
@@ -977,6 +999,11 @@ class HybridSearchRequest {
   /// ranking's foundational bonus (0.002 with [plainFusion]), and the foundational-books query
   /// searches them. Empty: no bonus, and that query does not run.
   final List<int> foundationalBooks;
+
+  /// An option (null: no bonus): the books whose lines, whichever side found them, get a small
+  /// bonus in a ranking with `metadata_ranking_enabled` (the `Best` preset) that is not rank
+  /// fusion.
+  final RankingBooks? rankingBooks;
 
   /// An option (off by default; Otzaria asked for it): the vector set's lines are moved to where
   /// they are in the host's library now, before fusion, for a library at another version than its
@@ -1014,6 +1041,7 @@ class HybridSearchRequest {
         hostTexts: hostTexts,
         plainFusion: plainFusion,
         foundationalBooks: foundationalBooks,
+        rankingBooks: rankingBooks,
         relocateLines: relocateLines,
       );
 
@@ -1039,6 +1067,7 @@ class HybridSearchRequest {
         hostTexts: hostTexts,
         plainFusion: plainFusion,
         foundationalBooks: foundationalBooks,
+        rankingBooks: rankingBooks,
         relocateLines: on,
       );
 
@@ -1055,6 +1084,7 @@ class HybridSearchRequest {
           if (profile != null) 'profile': profile,
           if (ranking != null) 'ranking': ranking,
           'votes': [for (final v in votes) {'text': v.text, 'relevant': v.relevant}],
+          if (rankingBooks != null) 'ranking_books': rankingBooks!.toJson(),
         },
         'columns': {
           if (lineIndexColumn != null) 'line_index': lineIndexColumn,
@@ -1311,8 +1341,8 @@ final class HybridSession implements Finalizable {
         continue;
       }
       if (result.needTexts.isEmpty || texts == null) return result;
-      // the window's full-text lines first need their texts: given, the page goes on from the
-      // open search (nothing runs again)
+      // the window's lines first need their texts (the full-text side's, then the semantic side's):
+      // given, the page goes on from the open search and the kept scan (nothing runs again)
       final given = texts(result.needTexts);
       if (given.length != result.needTexts.length) {
         throw ArgumentError('the text source must give one text per line id', 'texts');

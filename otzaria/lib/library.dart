@@ -1321,10 +1321,9 @@ final class SeforimLibrary {
   /// (null: the engine's own lookup). [semanticSearch], [hybridSearch] and [hybridSession] use
   /// it. The worker serves one call at a time: a scan waits for a full-text search sent before
   /// it.
-  Future<AsyncSemanticEngine> openSemantic(String vectorsDir, {String? onnxRuntime, int? scanThreads}) async {
+  Future<AsyncSemanticEngine> openSemantic(String vectorsDir, {String? onnxRuntime}) async {
     await closeSemantic();
-    return _semantic =
-        await AsyncSemanticEngine.open(worker, vectorsDir, onnxRuntime: onnxRuntime, scanThreads: scanThreads);
+    return _semantic = await AsyncSemanticEngine.open(worker, vectorsDir, onnxRuntime: onnxRuntime);
   }
 
   /// The open semantic set (null: none).
@@ -1376,6 +1375,8 @@ final class SeforimLibrary {
     return own.withFullText(await _bookRegexes(fullText, token));
   }
 
+  /// The texts a combined search ranks by, their notes after each line's own text: the word
+  /// bonuses read them, the identical-text key leaves them out (as [_textKeys]).
   Future<List<String?>> _lineTexts(List<int> ids) async {
     final texts = await withNotes(Map<int, String>.of(await source.lineTexts(ids)));
     return [for (final id in ids) texts[id]];
