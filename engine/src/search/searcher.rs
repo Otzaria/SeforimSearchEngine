@@ -1904,6 +1904,7 @@ impl LineIndex {
         docs: Option<&ScopeDocs>,
         cancel: Option<&CancelToken>,
     ) -> Result<streamed_hits::Source> {
+        let postings = tantivy::query::TermLists::postings_read();
         let first = self.first_scorers(weight.as_ref(), searcher, request.after_position, false, cancel)?;
         let (first, starts): (Vec<_>, Vec<DocId>) = first.into_iter().map(|walked| (Some(walked.scorer), walked.start)).unzip();
         let scope = collector.scope.as_ref();
@@ -1913,7 +1914,7 @@ impl LineIndex {
         } else {
             (OrderGroups::from([Self::scope_group(searcher, docs)]), Vec::new())
         };
-        let scan = streamed_hits::Scan::new(weight.clone(), searcher.segment_readers().to_vec(), collector.clone(), starts, first);
+        let scan = streamed_hits::Scan::new(weight.clone(), searcher.segment_readers().to_vec(), collector.clone(), starts, first, postings);
         Ok(streamed_hits::Source::groups(scan, groups, generations, None))
     }
 
@@ -3837,6 +3838,7 @@ impl LineIndex {
         }
         // A relevance order's scorers: its hits are read once their scores' parts are known (see
         // below). The walks run here.
+        let postings = tantivy::query::TermLists::postings_read();
         let mut ahead = None;
         if relevance {
             let t_scorer = std::time::Instant::now();
@@ -4361,7 +4363,7 @@ impl LineIndex {
             // order, streamed as the scan reads them: no hit is held, no sort.
             if let Some(score) = order::uniform_score(&plan).filter(|_| stream && !cross) {
                 let (first, starts) = scorers.into_iter().map(|walked| (Some(walked.scorer), walked.start)).unzip();
-                let scan = streamed_hits::Scan::new(weight.clone(), segments.to_vec(), collector.clone(), starts, first);
+                let scan = streamed_hits::Scan::new(weight.clone(), segments.to_vec(), collector.clone(), starts, first, postings);
                 let source = Source::groups(scan, groups, Vec::new(), Some(score));
                 return Ok(self.stream_result(session, source, true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
             }
@@ -4942,6 +4944,8 @@ pub(crate) struct Scan {
     /// A scorer that is not read, from the first group that reads the segment until the last one
     /// that does: it holds the posting lists, which the groups' scorers share.
     held: Vec<Option<Box<dyn Scorer>>>,
+    /// The postings read in this process before its first scorers (for the timing line).
+    postings_before: u64,
 }
 
 impl Scan {
@@ -4951,9 +4955,10 @@ impl Scan {
         collector: crate::search::searcher::PlacedCollector,
         starts: Vec<DocId>,
         first: Vec<Option<Box<dyn Scorer>>>,
+        postings_before: u64,
     ) -> Scan {
         let held = segments.iter().map(|_| None).collect();
-        Scan { weight, segments, collector, starts, first, held }
+        Scan { weight, segments, collector, starts, first, held, postings_before }
     }
 
     /// The group's scan, in catalog order; a segment it has no doc in is not opened. `later`: the
@@ -5411,7 +5416,10 @@ pub(crate) fn produce(
 ) {
     let timing = crate::engine_timing();
     let t = Instant::now();
-    let postings = tantivy::query::TermLists::postings_read();
+    let postings = match &source {
+        Source::Groups { scan, .. } => scan.postings_before,
+        _ => tantivy::query::TermLists::postings_read(),
+    };
     // a filter opens every matched term's postings for each chunk: one first chunk then
     let mut chunk = if filter.is_none() && source.reads_in_parts() { FIRST_PART } else { FIRST_CHUNK };
     // the candidates asked of the source so far
@@ -5489,10 +5497,13 @@ pub(crate) fn produce(
         };
     }
     if timing {
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        // (cursors add what they read when they are let go)
+        drop((source, filter));
         eprintln!(
             "  [timing] stream: {candidates} candidates, {kept} hits, {} postings read, {:.1} ms",
             tantivy::query::TermLists::postings_read() - postings,
-            t.elapsed().as_secs_f64() * 1000.0
+            ms
         );
     }
 }

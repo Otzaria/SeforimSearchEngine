@@ -1811,7 +1811,7 @@ fn terms_of<T: Send>(
     dict: &TermDictionary,
     rows: &[u32],
     cancel: Option<&CancelToken>,
-    keep: impl Fn(&[u8]) -> Option<T> + Sync,
+    keep: impl Fn(u64, &[u8]) -> Option<T> + Sync,
 ) -> Result<Vec<T>> {
     let range = |rows: &[u32]| -> Result<Vec<T>> {
         let mut buf = Vec::new();
@@ -1819,7 +1819,7 @@ fn terms_of<T: Send>(
         for (i, &rowid) in rows.iter().enumerate() {
             check_cancel(i, cancel)?;
             if term_of(dict, rowid, &mut buf)? {
-                out.extend(keep(&buf));
+                out.extend(keep(u64::from(rowid) - 1, &buf));
             }
         }
         Ok(out)
@@ -1881,15 +1881,25 @@ struct Candidate {
     /// The walk's cap rank; None: not read, or the walk has none.
     rank: Option<u32>,
     part: usize,
+    /// Its number in that index's dictionary.
+    ord: u64,
     term: Vec<u8>,
     /// Already found in the search's scope.
     in_scope: bool,
 }
 
 impl Candidate {
-    fn new(part: usize, term: &[u8]) -> Self {
-        Candidate { rank: None, part, term: term.to_vec(), in_scope: false }
+    fn new(part: usize, ord: u64, term: &[u8]) -> Self {
+        Candidate { rank: None, part, ord, term: term.to_vec(), in_scope: false }
     }
+}
+
+/// A term, and each index (of the search's) that has it with its number in the dictionary there: its
+/// info is read by that, not looked up.
+pub type NumberedTerm = (Vec<u8>, Vec<(usize, u64)>);
+
+fn terms_alone((terms, truncated): (Vec<NumberedTerm>, bool)) -> (Vec<Vec<u8>>, bool) {
+    (terms.into_iter().map(|(term, _)| term).collect(), truncated)
 }
 
 /// The walk's cap rank, see [`expand_cores`].
@@ -1991,14 +2001,14 @@ fn capped(
     rank: Option<Rank<'_>>,
     cancel: Option<&CancelToken>,
     in_scope: Option<InScope<'_>>,
-) -> Result<(Vec<Vec<u8>>, bool)> {
+) -> Result<(Vec<NumberedTerm>, bool)> {
     if let Some(in_scope) = in_scope {
         got = scoped_to_cap(got, cap, marked_terms, pinned, rank, in_scope, cancel)?;
     }
     if got.len() > cap {
         read_ranks(&mut got, rank, cancel)?;
     }
-    let ranked = got.into_iter().map(|c| (c.rank.unwrap_or(0), c.term)).collect();
+    let ranked = got.into_iter().map(|c| (c.rank.unwrap_or(0), (c.term, vec![(c.part, c.ord)]))).collect();
     cap_like_the_walk(parts, ranked, cap, marked_terms, pinned)
 }
 
@@ -2024,36 +2034,43 @@ const SUBSTRING_BLOCK_ROWS: usize = 64 * 1024;
 /// (the walk's truncation flag).
 fn cap_like_the_walk(
     parts: &[(&FmIndex, &InvertedIndexReader)],
-    mut ranked: Vec<(u32, Vec<u8>)>,
+    mut ranked: Vec<(u32, NumberedTerm)>,
     cap: usize,
     marked_terms: bool,
     pinned: &[Vec<u8>],
-) -> Result<(Vec<Vec<u8>>, bool)> {
+) -> Result<(Vec<NumberedTerm>, bool)> {
     // several indexes (issue #44): a term found in more than one keeps its best rank
     if parts.len() > 1 {
-        ranked.sort_unstable_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
-        ranked.dedup_by(|a, b| a.1 == b.1);
+        ranked.sort_unstable_by(|a, b| (&a.1 .0, a.0).cmp(&(&b.1 .0, b.0)));
+        ranked.dedup_by(|a, b| {
+            let is_same = a.1 .0 == b.1 .0;
+            if is_same {
+                b.1 .1.append(&mut a.1 .1);
+            }
+            is_same
+        });
     }
     let zero_width = zero_width_chars(marked_terms);
-    let mut forms: std::collections::HashMap<Vec<u8>, (u32, usize, u64, Vec<Vec<u8>>)> =
+    let mut forms: std::collections::HashMap<Vec<u8>, (u32, usize, u64, Vec<NumberedTerm>)> =
         std::collections::HashMap::new();
-    for (rank, term) in &ranked {
+    for (rank, numbered) in &ranked {
+        let term = &numbered.0;
         let form = zero_width.strip(term).into_owned();
         let slot = forms
             .entry(form)
             .or_insert((u32::MAX, zero_width.term_len(term), 0, Vec::new()));
         slot.0 = slot.0.min(*rank);
-        slot.3.push(term.clone());
+        slot.3.push(numbered.clone());
     }
     if forms.len() <= cap {
         ranked.sort_unstable_by(|a, b| a.1.cmp(&b.1));
         return Ok((ranked.into_iter().map(|(_, t)| t).collect(), false));
     }
-    let mut slots: Vec<(u32, usize, Reverse<u64>, Vec<u8>, Vec<Vec<u8>>)> =
+    let mut slots: Vec<(u32, usize, Reverse<u64>, Vec<u8>, Vec<NumberedTerm>)> =
         forms.into_iter().map(|(form, (rank, chars, _, terms))| (rank, chars, Reverse(0), form, terms)).collect();
     // Doc counts only break ties at the cut: the slots ranked (rank,
-    // length) like the last kept one are the only ones read (one dictionary
-    // lookup per form there, none elsewhere).
+    // length) like the last kept one are the only ones read (each term's info
+    // by its number).
     slots.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     if cap == 0 {
         return Ok((Vec::new(), true));
@@ -2073,18 +2090,21 @@ fn cap_like_the_walk(
     // walk's automaton accepts it and the dictionary has it).
     for pin in pinned {
         let form = zero_width.strip(pin);
-        if slots.iter().any(|s| s.3.as_slice() == &*form) || !ranked.iter().any(|(_, t)| t == pin) {
+        if slots.iter().any(|s| s.3.as_slice() == &*form) {
             continue;
         }
+        let Some((_, numbered)) = ranked.iter().find(|(_, (term, _))| term == pin) else {
+            continue;
+        };
         if cap == 0 {
             break;
         }
         if slots.len() >= cap {
             slots.truncate(cap - 1);
         }
-        slots.insert(0, (0, 0, Reverse(0), form.into_owned(), vec![pin.clone()]));
+        slots.insert(0, (0, 0, Reverse(0), form.into_owned(), vec![numbered.clone()]));
     }
-    let mut terms: Vec<Vec<u8>> = slots.into_iter().flat_map(|s| s.4).collect();
+    let mut terms: Vec<NumberedTerm> = slots.into_iter().flat_map(|s| s.4).collect();
     terms.sort_unstable();
     Ok((terms, true))
 }
@@ -2094,11 +2114,13 @@ fn cap_like_the_walk(
 /// its dictionary held, so a line with two of the forms counts once. One
 /// term: its doc count; several: their postings read and the docs counted
 /// once each (only the slots tied at the cap's cut get here).
-fn slot_doc_freq(parts: &[(&FmIndex, &InvertedIndexReader)], terms: &[Vec<u8>]) -> Result<u64> {
+fn slot_doc_freq(parts: &[(&FmIndex, &InvertedIndexReader)], terms: &[NumberedTerm]) -> Result<u64> {
     let mut total = 0u64;
-    for (_, inverted) in parts {
+    for (at, (_, inverted)) in parts.iter().enumerate() {
         let dict = inverted.terms();
-        let infos: Vec<_> = terms.iter().filter_map(|t| dict.get(t).transpose()).collect::<std::io::Result<_>>()?;
+        let here = terms.iter().flat_map(|(_, numbers)| numbers).filter(|(part, _)| *part == at);
+        let infos: Vec<_> =
+            here.filter_map(|(_, ord)| dict.term_info_from_ord(*ord).transpose()).collect::<std::io::Result<_>>()?;
         if infos.len() <= 1 {
             total += infos.first().map_or(0, |i| u64::from(i.doc_freq));
             continue;
@@ -2150,17 +2172,17 @@ pub fn expand_wildcard(
     let mut kept = Vec::new();
     for (part, &(fm, inverted)) in parts.iter().enumerate() {
         let rows = fm.find_row_ids(core, suffix_only);
-        let got = terms_of(inverted.terms(), &rows, cancel, |term| {
+        let got = terms_of(inverted.terms(), &rows, cancel, |ord, term| {
             let ok = if marked_terms && !automaton.requires_marks() {
                 automaton.accepts(&strip_mark_bytes(term))
             } else {
                 automaton.accepts(term)
             };
-            ok.then(|| Candidate::new(part, term))
+            ok.then(|| Candidate::new(part, ord, term))
         })?;
         kept.extend(got);
     }
-    capped(parts, kept, cap, marked_terms, &[], None, cancel, in_scope)
+    Ok(terms_alone(capped(parts, kept, cap, marked_terms, &[], None, cancel, in_scope)?))
 }
 
 /// An Otzaria open-letter word walk (advanced prefixes / suffixes, part of
@@ -2183,6 +2205,23 @@ pub fn expand_cores(
     cancel: Option<&CancelToken>,
     in_scope: Option<InScope<'_>>,
 ) -> Result<Option<(Vec<Vec<u8>>, bool)>> {
+    let found = expand_cores_numbered(parts, accepts, cores, cap, marked_terms, pinned, rank, cancel, in_scope)?;
+    Ok(found.map(terms_alone))
+}
+
+/// [`expand_cores`], each term with its number in every index that has it.
+#[allow(clippy::too_many_arguments)]
+pub fn expand_cores_numbered(
+    parts: &[(&FmIndex, &InvertedIndexReader)],
+    accepts: &(dyn Fn(&[u8]) -> bool + Sync),
+    cores: &[String],
+    cap: usize,
+    marked_terms: bool,
+    pinned: &[Vec<u8>],
+    rank: Option<&dyn Fn(&[u8]) -> u32>,
+    cancel: Option<&CancelToken>,
+    in_scope: Option<InScope<'_>>,
+) -> Result<Option<(Vec<NumberedTerm>, bool)>> {
     let mut anchors: Vec<String> = cores.iter().map(|c| text_form(c)).collect();
     if anchors.is_empty() || anchors.iter().any(|a| a.chars().count() < FM_CORE_MIN_CHARS) {
         return Ok(None);
@@ -2194,8 +2233,8 @@ pub fn expand_cores(
         let mut rows: Vec<u32> = anchors.iter().flat_map(|a| fm.find_row_ids(a, false)).collect();
         rows.sort_unstable();
         rows.dedup();
-        kept.extend(terms_of(inverted.terms(), &rows, cancel, |term| {
-            accepts(term).then(|| Candidate::new(part, term))
+        kept.extend(terms_of(inverted.terms(), &rows, cancel, |ord, term| {
+            accepts(term).then(|| Candidate::new(part, ord, term))
         })?);
     }
     Ok(Some(capped(parts, kept, cap, marked_terms, pinned, rank, cancel, in_scope)?))
@@ -2227,16 +2266,16 @@ pub fn expand_substring(
     // the rows are read to count them. A row count within the cap is
     // within it in forms too.
     let zero_width = zero_width_chars(marked_terms);
-    let mut kept: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut kept: Vec<(u32, NumberedTerm)> = Vec::new();
     let mut counted: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut over = false;
-    for &(fm, inverted) in parts {
+    for (part, &(fm, inverted)) in parts.iter().enumerate() {
         let rows = fm.find_row_ids(&core, false);
         // read in blocks, so a decline stops soon after the count goes over
         for block in rows.chunks(SUBSTRING_BLOCK_ROWS) {
-            for term in terms_of(inverted.terms(), block, cancel, |term| Some(term.to_vec()))? {
+            for (ord, term) in terms_of(inverted.terms(), block, cancel, |ord, term| Some((ord, term.to_vec())))? {
                 counted.insert(zero_width.strip(&term).into_owned());
-                kept.push((0, term));
+                kept.push((0, (term, vec![(part, ord)])));
                 if counted.len() > cap {
                     over = true;
                     if decline {
@@ -2247,11 +2286,12 @@ pub fn expand_substring(
         }
     }
     if !over {
-        kept.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-        kept.dedup_by(|a, b| a.1 == b.1);
-        return Ok((kept.into_iter().map(|(_, t)| t).collect(), false));
+        let mut terms: Vec<_> = kept.into_iter().map(|(_, (term, _))| term).collect();
+        terms.sort_unstable();
+        terms.dedup();
+        return Ok((terms, false));
     }
-    let (terms, _) = cap_like_the_walk(parts, kept, cap, marked_terms, &[])?;
+    let (terms, _) = terms_alone(cap_like_the_walk(parts, kept, cap, marked_terms, &[])?);
     Ok((terms, true))
 }
 }

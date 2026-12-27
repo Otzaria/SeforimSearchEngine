@@ -4100,7 +4100,9 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   terms in the most lines are kept.
 - **A line pattern's open word is asked last** (`_line_shape.rs`, `BroadScorer`): of an atom in over
   64 lists with 16 times the postings of the rarest atom, only the positions in the lines the
-  other atoms leave (their distances checked) are read, in batches of 128 lines and more. Atoms of
+  other atoms leave (their distances checked) are read, in batches of 128 lines and more: tantivy `PositionsOf` goes through each list once a
+  batch, side by side with the lines, decodes only the blocks at them, and reads a large batch in
+  parts on the search pool. Atoms of
   the same terms share one reader. The candidates are the same. A segment's first hit is looked for
   once (`ShapeWeight::first`): the scorers of its other doc ranges and groups of books start there. A
   cancel ends the scorer at its next batch, or within 1,024 lines looked at, and who reads it asks the
@@ -4117,9 +4119,9 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   budget of both walks together, and the second is not begun where the first shows that it would
   stop at the same word again; and it gives only the terms that occur in the book.
 - **The words of a line pattern are looked up once**: the walk's term infos go with the terms to the
-  posting lists (`_line_shape.rs` `Terms`); only terms from the FM sidecar are looked up after it.
-  With `SEFORIM_ENGINE_TIMING` a line regex prints the terms kept, the beginnings of terms walked, the
-  lookups and what settling the cap's cut read; the book step its walks, steps, lines and texts; a
+  posting lists (`_line_shape.rs` `Terms`). A term the FM sidecar names has its info read by its number.
+  With `SEFORIM_ENGINE_TIMING` a line regex prints the terms kept, the beginnings of terms walked and
+  what settling the cap's cut read; the book step its walks, steps, lines and texts; a
   relevance scan the hits it read on one thread and in parts.
 - **Known deficiency: relevance reads part of a segment twice when a reader goes past the first
   places** and hits were passed over: `CompleteOrder::every_hit` goes on from the first of these,

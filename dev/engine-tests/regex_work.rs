@@ -2,7 +2,9 @@
 //! has four times the lines: the work follows what the search can find, not the library. In a
 //! program of its own, one test: the counts are the process's.
 
-use seforim_engine::search::_line_shape::{look_up, terms_looked_up, ShapeQuery, Terms};
+use std::collections::BTreeMap;
+
+use seforim_engine::search::_line_shape::{SegmentInfos, ShapeQuery, Terms};
 use seforim_engine::search::_regex::parse_line;
 use seforim_engine::*;
 use tantivy::query::{EnableScoring, MatchedTermsSink, Query, Scorer, TermLists};
@@ -154,7 +156,17 @@ fn before_a_form(
     assert_eq!(shape.atoms.len(), 2, "{pattern}");
     let searcher = index.searcher();
     let terms_of = |terms: Vec<Vec<u8>>| -> Terms {
-        Terms::new(look_up(&searcher, index.fields().text, terms).unwrap())
+        let mut found: BTreeMap<Vec<u8>, SegmentInfos> = BTreeMap::new();
+        for segment in searcher.segment_readers() {
+            let inverted = segment.inverted_index(index.fields().text).unwrap();
+            for term in &terms {
+                if let Some(info) = inverted.terms().get(term).unwrap() {
+                    let infos = found.entry(term.clone()).or_default();
+                    infos.push((segment.segment_id(), info));
+                }
+            }
+        }
+        Terms::new(found)
     };
     let forms = (0..FORMS).map(|n| form(n).into_bytes()).collect();
     let terms = vec![terms_of(vec![first.as_bytes().to_vec()]), terms_of(forms)];
@@ -257,6 +269,75 @@ fn groups_look_for_the_first_hit_once(index: &LineIndex, lines: usize) {
     assert!(generations <= catalog * 11 / 10);
 }
 
+/// A cap that counts the words of two small books: the library's words that match are many, but
+/// those of the books never fill the cap. The walk does not go on to every word's end with all their
+/// beginnings: once these are many, the words are streamed once.
+fn a_small_scope_ends_the_wide_walk() {
+    // the words' beginnings of up to six letters, all there can be: from so many on (over 16,384)
+    // the walk asks
+    let most: u64 = (0..=6).map(|length| 6u64.pow(length)).sum();
+    for words in [60_000, 180_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let options = IndexOptions {
+            positions: true,
+            keep_marks: false,
+        };
+        let index = LineIndex::create_sample(dir.path(), options).unwrap();
+        let mut writer = index.writer(100_000_000, 1).unwrap();
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        const LETTERS: [char; 6] = ['א', 'ב', 'ג', 'ד', 'ז', 'ח'];
+        let mut want = Vec::new();
+        for i in 0..words / 10 {
+            let mut word = || -> String {
+                (0..3 + next(10))
+                    .map(|_| LETTERS[next(6) as usize])
+                    .collect()
+            };
+            let line: Vec<String> = (0..10).map(|_| word()).collect();
+            if i < 20 && line.iter().any(|word| word.ends_with('ח')) {
+                want.push(i);
+            }
+            writer
+                .add(&LineDoc {
+                    line_id: i,
+                    position: i,
+                    book_id: 1 + i / 10,
+                    text: line.join(" "),
+                    scope_key: None,
+                    no_cross: false,
+                    extra: Vec::new(),
+                })
+                .unwrap();
+        }
+        writer.commit(None).unwrap();
+        writer.merge_all().unwrap();
+        index.reload().unwrap();
+        let request = SearchRequest {
+            groups: vec![GroupSpec::Regex {
+                pattern: "[א-ת]+ח".into(),
+                compiled: None,
+                terms: None,
+            }],
+            books: Some(vec![1, 2]),
+            cap_in_scope: true,
+            max_expanded_terms: 2000,
+            ..Default::default()
+        };
+        let before = MatchedTermsSink::nodes_walked();
+        let (hits, _, _) = counted(|| index.search(&request).unwrap());
+        let nodes = MatchedTermsSink::nodes_walked() - before;
+        println!("two books' words of {words}: {nodes} beginnings of terms walked");
+        assert_eq!(hits, want);
+        assert!(nodes > 16_384 && nodes <= most, "{nodes} of {most}");
+    }
+}
+
 #[test]
 fn a_regex_reads_what_it_can_find() {
     let sizes = [8_000usize, 32_000];
@@ -295,20 +376,19 @@ fn a_regex_reads_what_it_can_find() {
     println!("text at a word's start: {walked:?} terms walked");
     assert_eq!(walked[0], walked[1]);
     assert!(walked[0] <= 60, "{walked:?}");
-    // One walk for the three edges: the longer beginnings are not visited, and the terms are not
-    // looked up after it.
-    let work: Vec<(u64, u64)> = libraries
+    // One walk for the three edges: the longer beginnings are not visited.
+    let nodes: Vec<u64> = libraries
         .iter()
         .map(|index| {
-            let before = (MatchedTermsSink::nodes_walked(), terms_looked_up());
+            let before = MatchedTermsSink::nodes_walked();
             line_regex(index, "/^תני רבי/", 5);
-            let nodes = MatchedTermsSink::nodes_walked() - before.0;
-            (nodes, terms_looked_up() - before.1)
+            MatchedTermsSink::nodes_walked() - before
         })
         .collect();
-    println!("beginnings of terms walked, terms looked up: {work:?}");
-    assert_eq!(work[0], work[1]);
-    assert!(work[0].0 <= 200 && work[0].1 == 0, "{work:?}");
+    println!("beginnings of terms walked: {nodes:?}");
+    assert_eq!(nodes[0], nodes[1]);
+    assert!(nodes[0] <= 200, "{nodes:?}");
+    a_small_scope_ends_the_wide_walk();
 
     // A regex word in one book: the book's part of its lists.
     let read: Vec<u64> = libraries

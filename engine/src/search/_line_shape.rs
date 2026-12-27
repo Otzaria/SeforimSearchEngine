@@ -57,6 +57,7 @@ use tantivy::postings::{Postings, TermInfo};
 use tantivy::DocSet;
 
 use crate::search::_doc_union::{DocUnion, PositionsOf, TermLists};
+use crate::search::searcher::pool::search_pool;
 use crate::search::searcher::CancelToken;
 use crate::tokenizer::character_classifier::{is_quote, is_transparent, is_word_char, is_word_mark};
 use crate::tokenizer::html_tokenizer::LINE_PART_BREAK;
@@ -822,42 +823,6 @@ pub type Terms = std::sync::Arc<std::collections::BTreeMap<Vec<u8>, SegmentInfos
 /// A term's info in each segment that has it.
 pub type SegmentInfos = Vec<(tantivy::index::SegmentId, TermInfo)>;
 
-/// Those of `terms` that `searcher`'s segments have, looked up in their dictionaries.
-#[doc(hidden)]
-pub fn look_up(
-    searcher: &tantivy::Searcher,
-    field: tantivy::schema::Field,
-    terms: impl IntoIterator<Item = Vec<u8>>,
-) -> tantivy::Result<std::collections::BTreeMap<Vec<u8>, SegmentInfos>> {
-    let mut segments = Vec::new();
-    for segment in searcher.segment_readers() {
-        segments.push((segment.segment_id(), segment.inverted_index(field)?));
-    }
-    let mut found = std::collections::BTreeMap::new();
-    let mut looked_up = 0;
-    for term in terms {
-        let mut infos = Vec::new();
-        for (id, inverted) in &segments {
-            looked_up += 1;
-            infos.extend(inverted.terms().get(&term)?.map(|info| (*id, info)));
-        }
-        if !infos.is_empty() {
-            found.insert(term, infos);
-        }
-    }
-    LOOKED_UP.fetch_add(looked_up, Ordering::Relaxed);
-    Ok(found)
-}
-
-static LOOKED_UP: AtomicU64 = AtomicU64::new(0);
-
-/// The dictionary lookups of line regexes' terms so far in this process ([`look_up`]), for tests and
-/// timing.
-#[doc(hidden)]
-pub fn terms_looked_up() -> u64 {
-    LOOKED_UP.load(Ordering::Relaxed)
-}
-
 /// The infos of `terms` in `segment`.
 pub(crate) fn infos_in(terms: &Terms, segment: &tantivy::SegmentReader) -> Vec<TermInfo> {
     let id = segment.segment_id();
@@ -1278,6 +1243,20 @@ impl BroadScorer {
         scorer
     }
 
+    /// Reads the broad atoms' positions in `docs`: false when the search is cancelled meanwhile.
+    fn read_broad(&mut self, docs: &[tantivy::DocId]) -> bool {
+        let cancel = self.narrow.cancel.as_ref();
+        let is_cancelled = || cancel.is_some_and(CancelToken::is_cancelled);
+        self.broad.iter_mut().all(|broad| {
+            // (the stream of the hits runs on a thread of its own, not on the search pool)
+            if broad.reads_in_parts(docs.len()) {
+                search_pool().install(|| broad.read(docs, &is_cancelled))
+            } else {
+                broad.read(docs, &is_cancelled)
+            }
+        })
+    }
+
     /// Reads batches until one has a hit, or there is no line left, or the search is cancelled.
     fn find(&mut self) {
         // (a first hit that was known: `narrow` still stands on it)
@@ -1303,20 +1282,18 @@ impl BroadScorer {
                 self.narrow.advance();
             }
             self.batch = (self.batch * 2).min(self.most);
-            self.broad.iter_mut().for_each(|broad| broad.read(&docs));
+            if !self.read_broad(&docs) {
+                return;
+            }
             let unions = self.narrow.positions.len();
-            let mut broad: Vec<Vec<u32>> = vec![Vec::new(); self.broad.len()];
             for (n, &doc) in docs.iter().enumerate() {
-                for (reader, positions) in self.broad.iter_mut().zip(&mut broad) {
-                    reader.positions(doc, positions);
-                }
-                if broad.iter().any(Vec::is_empty) {
+                if self.broad.iter().any(|broad| broad.positions(n).is_empty()) {
                     continue;
                 }
                 for (source, positions) in self.of.iter().zip(&mut positions) {
                     positions.clear();
                     positions.extend_from_slice(match *source {
-                        Source::Broad(at) => &broad[at],
+                        Source::Broad(at) => self.broad[at].positions(n),
                         Source::Narrow(union) => {
                             let at = n * unions + union;
                             let start = if at == 0 { 0 } else { ends[at - 1] };

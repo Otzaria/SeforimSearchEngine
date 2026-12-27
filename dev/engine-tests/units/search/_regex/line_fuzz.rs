@@ -415,7 +415,11 @@ fn line_regex_candidates_hold_every_match_with_broad_words() {
         seforim_engine::search::_line_shape::set_broad_bounds_for_tests(u64::MAX, usize::MAX);
         let plain = candidates(&index, &pattern, 2000);
         seforim_engine::search::_line_shape::set_broad_bounds_for_tests(1, 0);
-        assert_eq!(candidates(&index, &pattern, 2000), plain, "{pattern}");
+        // the broad words' lists read on one thread, and one by one on the search pool
+        for from in [usize::MAX, 0] {
+            tantivy::query::PositionsOf::set_parts_for_tests(from, 1);
+            assert_eq!(candidates(&index, &pattern, 2000), plain, "{pattern}, in parts from {from}");
+        }
     }
     let (patterns, lines) = sizes();
     fuzz(0x1111_2222_3333_4444, IndexOptions { positions: true, keep_marks: false }, 1, true, patterns, lines);

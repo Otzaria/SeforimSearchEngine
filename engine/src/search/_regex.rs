@@ -1523,10 +1523,10 @@ use tantivy::{DocId, Searcher};
 use regex_syntax::hir::{Hir, HirKind};
 
 use super::{Fragment, LinePlan};
-use crate::index::fm_index::expansion::{expand_cores, FM_CORE_MIN_CHARS};
+use crate::index::fm_index::expansion::{expand_cores_numbered, FM_CORE_MIN_CHARS};
 use crate::index::fm_index::FmIndex;
 use crate::index::lines::{LineIndex, LINE_FLAG_LONG_WORD};
-use crate::search::_line_shape::{infos_in, look_up, terms_looked_up, Atom, SegmentInfos, Terms};
+use crate::search::_line_shape::{infos_in, Atom, SegmentInfos, Terms};
 use crate::search::_same_section::{DocRanges, DocSetQuery};
 use crate::search::searcher::pool::search_pool;
 use crate::search::searcher::{AnyQuery, CancelToken, HitScope, PlacedCollector, SearchResult};
@@ -1820,8 +1820,9 @@ impl WordReader<'_> {
         pinned: &[Vec<u8>],
     ) -> Result<Option<(BTreeMap<Vec<u8>, SegmentInfos>, bool)>> {
         let field = self.index.fields.text;
+        let segments = self.searcher.segment_readers();
         let mut inverted = Vec::with_capacity(fms.len());
-        for segment in self.searcher.segment_readers() {
+        for segment in segments {
             inverted.push(segment.inverted_index(field)?);
         }
         let parts: Vec<(&FmIndex, &tantivy::InvertedIndexReader)> =
@@ -1829,12 +1830,20 @@ impl WordReader<'_> {
         let accepts = |term: &[u8]| self.index.accepts(automaton, term);
         let cores = [fragment.text.clone()];
         let marked_terms = self.index.options.keep_marks;
-        let found = expand_cores(&parts, &accepts, &cores, self.cap, marked_terms, pinned, None, self.cancel, None)?;
+        let found = expand_cores_numbered(&parts, &accepts, &cores, self.cap, marked_terms, pinned, None, self.cancel, None)?;
         let Some((terms, truncated)) = found else {
             return Ok(None);
         };
-        // (it tells the terms alone)
-        Ok(Some((look_up(self.searcher, field, terms)?, truncated)))
+        let mut read = BTreeMap::new();
+        for (term, numbers) in terms {
+            let mut infos = SegmentInfos::with_capacity(numbers.len());
+            for (part, ord) in numbers {
+                let info = inverted[part].terms().term_info_from_ord(ord)?;
+                infos.extend(info.map(|info| (segments[part].segment_id(), info)));
+            }
+            read.insert(term, infos);
+        }
+        Ok(Some((read, truncated)))
     }
 
     /// The best terms of `automaton` within the cap in the wildcard walk's order (`class` before
@@ -1964,7 +1973,6 @@ struct Narrowed {
 /// What this process did for terms so far (for the timing line; other searches count too).
 struct TermWork {
     nodes: u64,
-    looked_up: u64,
     settled: u64,
     postings: u64,
 }
@@ -1973,7 +1981,6 @@ impl TermWork {
     fn so_far() -> TermWork {
         TermWork {
             nodes: MatchedTermsSink::nodes_walked(),
-            looked_up: terms_looked_up(),
             settled: MatchedTermsSink::groups_settled(),
             postings: MatchedTermsSink::settling_postings(),
         }
@@ -2044,9 +2051,8 @@ impl LineIndex {
         if let Some(before) = work {
             let now = TermWork::so_far();
             eprintln!(
-                "  [timing] line regex words: {kept} terms kept, {} beginnings of terms walked, {} terms looked up, {} cut groups settled, {} postings read",
+                "  [timing] line regex words: {kept} terms kept, {} beginnings of terms walked, {} cut groups settled, {} postings read",
                 now.nodes - before.nodes,
-                now.looked_up - before.looked_up,
                 now.settled - before.settled,
                 now.postings - before.postings
             );
@@ -2392,10 +2398,11 @@ impl LineIndex {
                     CancelToken::check(cancel)?;
                 }
                 term.clear();
-                if !dict.ord_to_term(u64::from(rowid) - 1, &mut term)? || !self.accepts(automaton, &term) {
+                let ord = u64::from(rowid) - 1;
+                if !dict.ord_to_term(ord, &mut term)? || !self.accepts(automaton, &term) {
                     continue;
                 }
-                let Some(info) = dict.get(&term)? else {
+                let Some(info) = dict.term_info_from_ord(ord)? else {
                     continue;
                 };
                 postings += u64::from(info.doc_freq);
