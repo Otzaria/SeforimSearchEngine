@@ -175,7 +175,8 @@ WordSpec otzariaWord(String w, {WordOptions? options, int? phrase, int? fuzzy}) 
 }
 
 /// Otzaria's `MAX_LINE_HITS`: the matching lines one line-regex search keeps; one more
-/// ends it truncated (the engine's `maxHits`).
+/// ends it truncated (the engine's `maxHits`). In one book there is no such limit
+/// ([SearchOptions.oneBook]).
 const int otzariaMaxLineHits = 100000;
 
 /// Otzaria 7.6.2's advanced prefix window (`user_prefix_window`) before a root of

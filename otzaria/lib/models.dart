@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'note_ids.dart' show isVirtualId, noteIdBase;
+
 /// How an index is built. Fixed at creation.
 class IndexOptions {
   const IndexOptions(
@@ -1024,6 +1026,7 @@ class SearchOptions {
   /// The most hits kept, in the order they are delivered: one more ends the
   /// search there with [SearchInfo.truncated] (hits the texts decide: as the
   /// count reaches them). Never a choice of the best. Null = every hit.
+  /// Not for a [lineRegex] in one book ([oneBook]), which is never capped.
   int? maxHits;
 
   /// FtsLib's word distance. Null = no limit.
@@ -1142,6 +1145,25 @@ class SearchOptions {
   /// fuzzy floors). Null, or any field left null, keeps the default ranking.
   RelevanceParams? relevanceParams;
 
+  /// The books [books] and [lineRanges] leave when they are one book: its id (none: no
+  /// book at all), and its notes book's when that is searched with it. Null when nothing
+  /// limits them, or to more books. ([positionRanges] of one book: only the index knows.)
+  List<int>? get oneBook {
+    final (only, ranges) = (books, lineRanges);
+    if (only == null && ranges == null) return null;
+    final ids = <int>{};
+    for (final id in ranges == null ? only! : ranges.map((r) => r.$1)) {
+      if (ranges != null && only != null && !only.contains(id)) continue;
+      ids.add(id);
+      if (ids.length > 2) return null;
+    }
+    final sorted = ids.toList()..sort();
+    if (sorted case [final book, final notes] when isVirtualId(book) || notes != noteIdBase + book) return null;
+    return sorted;
+  }
+
+  bool get _isLineRegexInOneBook => lineRegex != null && oneBook != null;
+
   Map<String, Object?> toJson() => {
         'terms': [for (final t in terms) t.toJson()],
         if (lineRegex != null) 'line_regex': lineRegex,
@@ -1150,7 +1172,11 @@ class SearchOptions {
         if (sameSection) 'same_section': true,
         if (afterPosition != null) 'after_position': afterPosition,
         if (resumeStamp != null) 'resume_stamp': resumeStamp,
-        if (maxExpandedTerms != null) 'max_expanded_terms': maxExpandedTerms,
+        // (0: the engine takes a book with its notes book for two)
+        if (_isLineRegexInOneBook)
+          'max_expanded_terms': 0
+        else if (maxExpandedTerms != null)
+          'max_expanded_terms': maxExpandedTerms,
         if (regexTermsStamp != null) 'regex_terms_stamp': regexTermsStamp,
         if (lexicalFuzzy) 'lexical_fuzzy': true,
         ..._wordFields(grammarPrefixes, grammarSuffixes, aramaicPrefixes, aramaicSuffixes, ktivMaleHaser,
@@ -1158,7 +1184,7 @@ class SearchOptions {
             matchNikud, matchTeamim, typoMode == TypoMode.editRoots ? null : typoMode, prefixMaxLetters,
             suffixMaxLetters, partOfWordMaxLetters, grammarPrefixMaxLetters, ktivRules, ktivMaxVariants, typoListMax),
         if (windowPerForm) 'window_per_form': true,
-        if (maxHits != null) 'max_hits': maxHits! < 0 ? 0 : maxHits,
+        if (maxHits != null && !_isLineRegexInOneBook) 'max_hits': maxHits! < 0 ? 0 : maxHits,
         if (maxWordDistance != null) 'max_word_distance': maxWordDistance,
         if (requireOrdered) 'require_ordered': true,
         if (minGroups != null) 'min_groups': minGroups,

@@ -8,6 +8,7 @@ import 'package:ffi/ffi.dart';
 import 'index.dart';
 import 'models.dart';
 import 'native.dart';
+import 'session.dart' show LineBatch;
 
 SeforimNative get _n => SeforimNative.instance;
 
@@ -80,6 +81,20 @@ final class BookRegex implements Finalizable {
         lens[i] = l;
       }
       if (_n.bookRegexAddTexts(_h, lines, ptrs, lens, n) < 0) throw _n.error();
+    });
+  }
+
+  /// [addTexts] of [ids]' texts in one block, never made into strings (a line that is gone:
+  /// an empty text). It takes the block.
+  void addLines(List<int> ids, LineBatch texts) {
+    if (texts.pairs || ids.length != texts.length) throw ArgumentError('one text per line id');
+    using((a) {
+      final native = texts.toNative(a);
+      final lines = a<Uint64>(ids.isEmpty ? 1 : ids.length);
+      for (var i = 0; i < ids.length; i++) {
+        lines[i] = ids[i];
+      }
+      if (_n.bookRegexAddTexts(_h, lines, native.texts, native.lengths, ids.length) < 0) throw _n.error();
     });
   }
 

@@ -422,26 +422,9 @@ final class SearchSession implements Finalizable {
   /// texts in one block: whether each passed and was counted (false past a
   /// line regex's cap).
   List<bool> countLines(LineBatch batch, int first) {
-    final (lengths, pairs) = (batch.lengths, batch.pairs);
-    final n = pairs ? lengths.length ~/ 2 : lengths.length;
-    final bytes = batch._bytes.materialize().asUint8List();
+    final (n, pairs) = (batch.length, batch.pairs);
     return using((a) {
-      final buf = a<Uint8>(bytes.isEmpty ? 1 : bytes.length);
-      buf.asTypedList(bytes.length).setAll(0, bytes);
-      final ptrs = a<Pointer<Uint8>>(n == 0 ? 1 : n), nextPtrs = a<Pointer<Uint8>>(n == 0 ? 1 : n);
-      final lens = a<Size>(n == 0 ? 1 : n), nextLens = a<Size>(n == 0 ? 1 : n);
-      var at = 0;
-      for (var i = 0; i < n; i++) {
-        final length = lengths[pairs ? 2 * i : i];
-        ptrs[i] = buf + at;
-        lens[i] = length;
-        at += length;
-        if (!pairs) continue;
-        final next = lengths[2 * i + 1];
-        nextPtrs[i] = next < 0 ? nullptr : buf + at;
-        nextLens[i] = next < 0 ? 0 : next;
-        if (next > 0) at += next;
-      }
+      final (texts: ptrs, lengths: lens, next: nextPtrs, nextLengths: nextLens) = batch.toNative(a);
       if (!pairs) {
         final flags = a<Uint8>(n == 0 ? 1 : n);
         if (_n.countBatchPassing(_h, ptrs, lens, n, flags) < 0) throw _n.error();
@@ -759,4 +742,31 @@ final class LineBatch {
   /// (-1: a hit of one line).
   final Int32List lengths;
   final bool pairs;
+
+  /// The hits.
+  int get length => pairs ? lengths.length ~/ 2 : lengths.length;
+
+  /// The texts in memory of [a] as the engine's calls take them; [next] a null pointer for
+  /// a hit of one line. Once only: it takes the block.
+  ({Pointer<Pointer<Uint8>> texts, Pointer<Size> lengths, Pointer<Pointer<Uint8>> next, Pointer<Size> nextLengths})
+      toNative(Allocator a) {
+    final bytes = _bytes.materialize().asUint8List();
+    final buf = a<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+    buf.asTypedList(bytes.length).setAll(0, bytes);
+    final n = length, room = n == 0 ? 1 : n;
+    final ptrs = a<Pointer<Uint8>>(room), nextPtrs = a<Pointer<Uint8>>(room);
+    final lens = a<Size>(room), nextLens = a<Size>(room);
+    var at = 0;
+    for (var i = 0; i < n; i++) {
+      final size = lengths[pairs ? 2 * i : i];
+      ptrs[i] = buf + at;
+      lens[i] = size;
+      at += size;
+      final next = pairs ? lengths[2 * i + 1] : -1;
+      nextPtrs[i] = next < 0 ? nullptr : buf + at;
+      nextLens[i] = next < 0 ? 0 : next;
+      if (next > 0) at += next;
+    }
+    return (texts: ptrs, lengths: lens, next: nextPtrs, nextLengths: nextLens);
+  }
 }

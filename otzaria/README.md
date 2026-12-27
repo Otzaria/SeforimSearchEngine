@@ -51,6 +51,8 @@ s.locateBatch(texts); s.locate(text);                    // Snippet? (null = fil
 s.countNeedsText; s.countBatch(texts); s.counts();       // exact totals: HitCounts(total, byBook, validated, exact)
 index.search(options, cancel: t);                       // t = SearchCancelToken(); t.cancel() -> SearchCancelledException
 s.takeNewTerms();                                        // term table, indexed by SnippetMark.termId
+// regex words in ONE book: BookRegex.open(index, options) first (AsyncBookRegex on a SearchWorker), from the book's texts;
+// without it the search looks them up in the whole dictionary. SeforimLibrary does it itself.
 s.close(); index.close();
 ```
 
@@ -165,6 +167,10 @@ lib.search(options, matchMode: SnippetMatchMode.allMatches, grouping: Grouping.s
 final counts = await lib.counts(SearchOptions(query)); // exact total + per book
 // counts: where the texts decide (a line regex, two lines) it is a search like any other: it may push the
 // least recently used held one out, and throws SearchEndedError when the user index closes meanwhile
+// regex words in one book (SearchOptions.oneBook: a book, also with its notes book) are never capped: search, counts,
+// count, hybridSearch and hybridSession find what they mean in the book's texts first (none read when the index's
+// dictionary answers). For the host's own lib.worker calls, one request for all pages:
+final request = await lib.withBookRegexes(options, cancel: token);
 final inBook = await lib.findInBook(bookId, words);     // every occurrence, by line
 await lib.close();
 ```
