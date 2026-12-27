@@ -189,7 +189,7 @@ pub type ScanPart = (DocId, DocId, Option<Vec<(DocId, DocId)>>);
 
 /// A part of a scan reads at least this many docs of the clause that drives the scorer: a part
 /// has a scorer of its own, every word's cursor in it, which fewer docs do not pay for.
-const SCAN_PART_MIN_DOCS: u64 = 32 * 1024;
+pub(crate) const SCAN_PART_MIN_DOCS: u64 = 32 * 1024;
 
 /// In how many parts a scan of `reads` docs of a segment is worth reading on `threads` threads (at
 /// most 2 each). What it costs follows the docs of the clause that drives the scorer (its `cost`:
@@ -4135,19 +4135,12 @@ impl LineIndex {
             if timing {
                 eprintln!("  [timing] relevance score parts: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
             }
-            let order = CompleteOrder {
-                scan,
-                ranges: read_docs,
-                cross: cross_run,
-                after: request.after_position,
-                base_books: base_books.to_vec(),
-            };
+            let mut order = CompleteOrder::new(scan, groups, read_docs, base_books, cross_run, request.after_position);
             // The first places alone, and the complete order when a reader goes past them. (Where an
             // in-line hit may also go on in the next line, its positions decide which: the cross-line
             // pass has to come first, and it needs every in-line hit.)
-            let mut in_line = None;
             if stream && !whole && !(cross && session.count_needs_text) {
-                let first = order.scan.first_places(&groups, FIRST_CHUNK, cancel.as_ref())?;
+                let first = order.first_places(FIRST_CHUNK, cancel.as_ref())?;
                 if timing {
                     eprintln!("  [timing] relevance first {} places: {:.1} ms", first.len(), t.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -4155,7 +4148,7 @@ impl LineIndex {
                     let first = order.scan.batch(&first)?;
                     let rest = move |cancel: Option<&CancelToken>| -> Result<Source> {
                         let t = std::time::Instant::now();
-                        let mut hits = order.read(None, 0, cancel)?.0;
+                        let mut hits = order.read(0, cancel)?.0;
                         hits.skip(FIRST_CHUNK);
                         if timing {
                             eprintln!("  [timing] relevance complete order: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
@@ -4165,10 +4158,9 @@ impl LineIndex {
                     let source = Source::Deferred { first: Some(first), rest: Some(Box::new(rest)), inner: None };
                     return Ok(self.stream_result(session, source, true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
                 }
-                // (fewer than that: every in-line hit)
-                in_line = Some(first);
+                // (fewer than that: every in-line hit is known)
             }
-            let (ordered, needs_text) = order.read(in_line, if stream && !whole { FIRST_CHUNK } else { 0 }, cancel.as_ref())?;
+            let (ordered, needs_text) = order.read(if stream && !whole { FIRST_CHUNK } else { 0 }, cancel.as_ref())?;
             session.count_needs_text |= needs_text;
             if timing {
                 eprintln!("  [timing] relevance complete order: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);

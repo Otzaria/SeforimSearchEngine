@@ -268,10 +268,6 @@ impl Rank {
     pub(crate) fn score(self) -> ScoreKey {
         ScoreKey { tier: self.tier, rest: self.rest }
     }
-
-    pub(crate) fn base_book(self) -> bool {
-        !self.not_base_book
-    }
 }
 
 /// The combined search's full-text order as keys (aligned with `hits`): BM25 score, best first,
@@ -1322,9 +1318,9 @@ const SCORE_RANGE_MIN: usize = 8 * 1024;
 pub(crate) struct ScoreParts {
     /// The main query's.
     main: Vec<PartLists>,
-    /// Which hits those score (None: all), with a scorer that is not read: it holds the posting
-    /// lists the scans' scorers share.
-    membership: Option<(Arc<dyn Weight>, Mutex<Box<dyn Scorer>>)>,
+    /// Which hits those score (None: all), with the scorer it was opened with, until the first scan
+    /// takes it.
+    membership: Option<(Arc<dyn Weight>, Mutex<Option<Box<dyn Scorer>>>)>,
     /// The phrase alternatives'.
     phrases: Vec<PartLists>,
 }
@@ -1334,10 +1330,15 @@ impl ScoreParts {
     pub(crate) fn scan(&self, segment: &SegmentReader, hits: Box<dyn Scorer>) -> Result<PrunedScan> {
         let clauses = self.main.iter().chain(&self.phrases).map(PartLists::clause).collect();
         let scan = PrunedScan::new(hits, clauses);
-        Ok(match &self.membership {
-            Some((weight, _)) => scan.with_gate(weight.scorer(segment, 1.0)?, self.main.len()),
-            None => scan,
-        })
+        let Some((weight, opened)) = &self.membership else {
+            return Ok(scan);
+        };
+        let opened = opened.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let members = match opened {
+            Some(scorer) => scorer,
+            None => weight.scorer(segment, 1.0)?,
+        };
+        Ok(scan.with_gate(members, self.main.len()))
     }
 }
 
@@ -1398,7 +1399,7 @@ impl ScoreSpecs {
         let main: &[PartSpec] = if found { &self.main } else { &[] };
         Ok(ScoreParts {
             main: open_parts(segment, self.field, main)?,
-            membership: membership.map(|(weight, scorer)| (weight, Mutex::new(scorer))),
+            membership: membership.map(|(weight, scorer)| (weight, Mutex::new(Some(scorer)))),
             phrases: open_parts(segment, self.field, &self.phrases)?,
         })
     }

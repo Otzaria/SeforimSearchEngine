@@ -4099,7 +4099,7 @@ fn a_search_in_one_book_reads_that_book_alone() {
     assert_eq!(visits[0], visits[1]);
 
     // Relevance order: a search of one book reads that book's hits, once.
-    const LONG: u64 = 1500;
+    const LONG: u64 = 3000;
     let dir = tempfile::tempdir().unwrap();
     let docs: Vec<LineDoc> =
         (0..3 * LONG).map(|i| line(i, i, i / LONG, &format!("{XA} {XF} {XC}"))).collect();
@@ -4115,8 +4115,8 @@ fn a_search_in_one_book_reads_that_book_alone() {
         assert_eq!(index.docs_visited() - visited, LONG, "read in book {book} alone");
         assert_eq!(index.hits_read() - taken, LONG);
 
-        // a list cut within the first places reads no more than these
-        for (max_hits, read) in [(10, 1024), (1023, 1024), (1024, LONG)] {
+        // a list cut within the first places reads no more than twice as many hits as these
+        for (max_hits, read) in [(10, 2048), (1023, 2048), (1024, LONG)] {
             let visited = index.docs_visited();
             let cut = index.search_options(&SearchOptions { max_hits: Some(max_hits), ..limited.clone() }).unwrap();
             let got: Vec<u64> = cut.hits.iter().map(|h| h.line_id).collect();
@@ -4127,15 +4127,59 @@ fn a_search_in_one_book_reads_that_book_alone() {
             assert_eq!(index.docs_visited() - visited, read, "at most {max_hits} hits");
         }
 
-        // a page alone: the scan ends when the first places are taken (every hit scores alike
-        // here); past them every hit is read, once
+        // a page alone: the scan ends when the first places are taken and as many more hits found
+        // (every hit scores alike here); past them every hit is read, once
         let visited = index.docs_visited();
         let mut paged = index.search_options_streaming(&limited, None).unwrap();
         paged.pull(50, None).unwrap();
-        assert_eq!(index.docs_visited() - visited, 1024);
+        assert_eq!(index.docs_visited() - visited, 2048);
         paged.pull(usize::MAX, None).unwrap();
-        assert_eq!(index.docs_visited() - visited, 1024 + LONG);
+        assert_eq!(index.docs_visited() - visited, 2048 + LONG);
         assert_eq!(paged.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), ids);
+    }
+}
+
+/// A relevance search whose scan passes no hit over scores each hit once, however far it is paged:
+/// a phrase (its bound is not reached), and any search with few more hits than places.
+///
+/// Catches: the complete order read again after the first places; hits lost or doubled where the
+/// base books and the others are read apart, or in several segments.
+#[test]
+fn a_scan_that_passes_no_hit_over_is_the_complete_order() {
+    const LINES: u64 = 6000;
+    let long = format!("{XA} {XF} {}", vec![XC; 40].join(" "));
+    let text = |i: u64| if i % 3 == 0 { long.clone() } else { format!("{XA} {XF} {XC}") };
+    let docs: Vec<LineDoc> = (0..LINES).map(|i| line(i, i, i / 500, &text(i))).collect();
+    let options = IndexOptions { positions: true, keep_marks: false };
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let one = build_one_segment(dirs[0].path(), options, &docs);
+    let several = LineIndex::create_sample(dirs[1].path(), options).unwrap();
+    for part in docs.chunks(2500) {
+        let mut writer = several.writer(50_000_000, 1).unwrap();
+        writer.no_merges();
+        part.iter().for_each(|doc| writer.add(doc).unwrap());
+        writer.commit(None).unwrap();
+    }
+    assert_eq!(several.reader().unwrap().searcher().segment_readers().len(), 3);
+    let words = ftslib_query_syntax::opts_plain(&format!("{XA} {XF}"));
+    let any = SearchOptions { order: ResultsOrder::Relevance, ..words };
+    let phrase = SearchOptions { require_ordered: true, max_word_distance: Some(2), ..any.clone() };
+    let few = SearchOptions { books: Some(vec![1, 3, 4]), ..any };
+    for index in [&one, &several] {
+        for (o, hits) in [(&phrase, LINES), (&few, 1500)] {
+            for base_books in [vec![], vec![3, 4], vec![999]] {
+                let o = SearchOptions { base_books, ..o.clone() };
+                let want: Vec<u64> = index.search_options(&o).unwrap().hits.iter().map(|h| h.line_id).collect();
+                assert_eq!(want.len() as u64, hits);
+                let visited = index.docs_visited();
+                let mut paged = index.search_options_streaming(&o, None).unwrap();
+                paged.pull(50, None).unwrap();
+                paged.pull(usize::MAX, None).unwrap();
+                assert_eq!(paged.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), want);
+                // (base books that take all the places leave the others for later: 1,000 do not)
+                assert_eq!(index.docs_visited() - visited, hits, "{:?}", o.base_books);
+            }
+        }
     }
 }
 

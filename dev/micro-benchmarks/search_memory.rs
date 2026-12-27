@@ -163,6 +163,25 @@ fn queries() -> Vec<(String, SearchRequest)> {
             Some(ProximitySpec::Ordered { gaps: vec![0] }),
         ),
     ));
+    // with books of their own place in the order, as Otzaria sends them
+    let with_base = |request: SearchRequest| SearchRequest {
+        base_books: (1..=300).collect(),
+        ..request
+    };
+    for (name, distance) in [
+        ("exact", 0),
+        ("fuzzy distance 1", 1),
+        ("fuzzy distance 2", 2),
+    ] {
+        let word = |word| match distance {
+            0 => exact(word),
+            distance => near(word, distance),
+        };
+        all.push((
+            format!("{name}, 3 words, by relevance, base books"),
+            with_base(ranked(words(3).map(word).collect(), None)),
+        ));
+    }
     all
 }
 
