@@ -94,7 +94,7 @@ class LineRead {
 /// leaves the old one working). No cursor stays open between calls
 /// ([bookLines] reads in chunks), so a reopen never closes the DB under a
 /// live cursor. [close] is idempotent. Single-isolate use.
-class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSource, TocPathSource {
+class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSource, OwnBooksSource, TocPathSource {
   SeforimSqlDb(String path, SeforimSqlOpener opener) : this._(path, opener, _open(path, opener));
 
   SeforimSqlDb._(this.path, this._opener, _Open o)
@@ -246,6 +246,7 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
     _stamp = o.stamp;
     _dataVersion = o.dataVersion;
     hasNotes = o.notes;
+    _noteBooks = null;
   }
 
   bool _oneDatabase = false;
@@ -548,6 +549,17 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
   /// (books by orderIndex). Books outside the tree go last.
   @override
   List<int> catalogBookOrder() {
+    final order = ownBookOrder();
+    if (!hasNotes) return order;
+    // issue #13: each book's notes book right after it
+    final withNotes = booksWithNotes();
+    return [
+      for (final b in order) ...[b, if (withNotes.contains(b)) notesBookId(b)]
+    ];
+  }
+
+  @override
+  List<int> ownBookOrder() {
     final hasCatOrder = _hasColumn(connection, 'category', 'orderIndex');
     final hasBase = _hasColumn(connection, 'book', 'isBaseBook');
     final cats = _select('SELECT id, parentId FROM category ORDER BY level'
@@ -586,21 +598,30 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
 
     roots.forEach(walk);
     order.addAll(orphans);
-    if (!hasNotes) return order;
-    // issue #13: each book's notes book right after it
-    final withNotes = booksWithNotes();
-    return [
-      for (final b in order) ...[b, if (withNotes.contains(b)) notesBookId(b)]
-    ];
+    return order;
   }
 
-  /// Real book ids that have `line_note` rows (empty without the table).
-  Set<int> booksWithNotes() => !hasNotes
-      ? {}
-      : {
-          for (final r in _select('SELECT DISTINCT ${_intCol('l.bookId')} FROM line_note n JOIN line l ON l.id = n.lineId'))
-            if (r[0] case final int book) book
-        };
+  /// [booksWithNotes] of the connection that is open; a reopen
+  /// ([_ensureCurrent]: any change of the database) drops it.
+  Set<int>? _noteBooks;
+
+  /// Real book ids that have `line_note` rows (empty without the table). Read
+  /// once per opening of the database, when first asked (or on the way by
+  /// [bookLineCounts]): the whole `line_note` table (its key alone where that
+  /// is an index of its own, with the bodies in a WITHOUT ROWID table) and each
+  /// note's `line` row, no query can do with less. Only what needs every book asks:
+  /// a full build and an order with notes books.
+  Set<int> booksWithNotes() {
+    if (!_inReadTx) _ensureCurrent();
+    if (!hasNotes) return const {};
+    return _noteBooks ??= Set.unmodifiable({
+      for (final r in _select('SELECT DISTINCT ${_intCol('l.bookId')} FROM line_note n CROSS JOIN line l ON l.id = n.lineId'))
+        if (r[0] case final int book) book
+    });
+  }
+
+  @override
+  bool bookHasNotes(int bookId) => booksWithNotes().contains(bookId);
 
   /// The index build's loud guard (issue #13): throws, naming the id, when a
   /// real line / book id or a note does not fit the virtual id scheme.
@@ -1094,11 +1115,22 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
   /// book's title (issue #13). A title that cannot be decoded is empty.
   @override
   Map<int, String> bookTitles() {
-    final out = {for (final r in _select('SELECT id, ${_bytesCol('title')} FROM book')) r[0] as int: _textOf(r[1])};
+    final out = ownBookTitles();
     for (final b in booksWithNotes()) {
-      out[notesBookId(b)] = '$notesTitlePrefix ${out[b] ?? b}';
+      out[notesBookId(b)] = notesBookTitle(out, notesBookId(b));
     }
     return out;
+  }
+
+  @override
+  Map<int, String> ownBookTitles() =>
+      {for (final r in _select('SELECT id, ${_bytesCol('title')} FROM book')) r[0] as int: _textOf(r[1])};
+
+  /// The title of the virtual notes book [notesBook], from its source book's in
+  /// [titles] (its id when that has none).
+  static String notesBookTitle(Map<int, String> titles, int notesBook) {
+    final source = sourceBookOf(notesBook)!;
+    return '$notesTitlePrefix ${titles[source] ?? source}';
   }
 
   /// The notes book title prefix (the Hebrew word for notes).
@@ -1126,18 +1158,27 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
 
   @override
   Map<int, int> bookLineCounts() => _readSnapshot(() {
-        final counts = {
-          for (final r in _select('SELECT bookId, COUNT(*) AS n FROM line GROUP BY bookId'))
-            r[0] as int: r[1] as int
-        };
+        final counts = ownBookLineCounts();
         if (hasNotes) {
-          for (final r in _select(
-              "SELECT l.bookId AS b, COUNT(*) AS n FROM line_note n JOIN line l ON l.id = n.lineId WHERE typeof(n.noteIndex) = 'integer' GROUP BY l.bookId")) {
-            counts[notesBookId(r[0] as int)] = r[1] as int;
+          // the notes lead (CROSS JOIN): without statistics SQLite would look
+          // every line of the library up in line_note
+          final noted = <int>{};
+          for (final r in _select("SELECT ${_intCol('l.bookId')}, SUM(typeof(n.noteIndex) = 'integer')"
+              ' FROM line_note n CROSS JOIN line l ON l.id = n.lineId GROUP BY 1')) {
+            if (r[0] case final int book) {
+              noted.add(book);
+              if (r[1] case final int notes when notes > 0) counts[notesBookId(book)] = notes;
+            }
           }
+          _noteBooks = Set.unmodifiable(noted);
         }
         return counts;
       });
+
+  @override
+  Map<int, int> ownBookLineCounts() => {
+        for (final r in _select('SELECT bookId, COUNT(*) AS n FROM line GROUP BY bookId')) r[0] as int: r[1] as int
+      };
 
   int countLines() => _select('SELECT COUNT(*) FROM line').first[0] as int;
 

@@ -6,7 +6,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:otzaria_search/seforim_db.dart' show SeforimSqlDb;
+import 'package:otzaria_search/seforim_db.dart' show SeforimSqlDb, isWellFormedUtf8;
 
 /// One `line_note` row of a book: rows with a NULL body or a non-integer `lineIndex` /
 /// `noteIndex` are left out by the reader, [charPos] is -1 when not an integer.
@@ -244,6 +244,8 @@ String _stripDataUris(String text) {
   return out.toString();
 }
 
+bool _startsWithBom(List<int> b) => b.length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF;
+
 bool _containsDataScheme(List<int> b) {
   for (var i = 0; i + 5 <= b.length; i++) {
     if (b[i] == 0x64 && b[i + 1] == 0x61 && b[i + 2] == 0x74 && b[i + 3] == 0x61 && b[i + 4] == 0x3A) return true;
@@ -284,31 +286,31 @@ int? libraryBookTextFingerprint(List<Uint8List> rows, List<BookNoteRow> notes) {
   var firstRowBom = false, hasDataUri = false;
   var textLine = 0;
   for (final row in rows) {
-    List<int> bytes = row;
+    var bytes = row;
     if (bookRows > 0) push(const [0x0A]);
     if (hasNotes) {
-      final raw = _lossy(bytes);
-      final rowText = bookRows == 0 && raw.startsWith('\uFEFF') ? raw.substring(1) : raw;
-      final nextLine = textLine + 1 + '\n'.allMatches(rowText).length;
+      // a book with notes: the text is without its first BOM
+      if (bookRows == 0 && _startsWithBom(row)) bytes = Uint8List.sublistView(row, 3);
+      var nextLine = textLine + 1;
+      for (final b in bytes) {
+        if (b == 0x0A) nextLine++;
+      }
       final rowNotes = <int, List<BookNoteRow>>{};
       while (noteAt < notes.length && notes[noteAt].lineIndex < nextLine) {
         final note = notes[noteAt];
         if (note.lineIndex >= textLine) (rowNotes[note.lineIndex] ??= []).add(note);
         noteAt++;
       }
-      final rehydrated = _rehydrateRow(rowText, textLine, rowNotes);
-      textLine = nextLine;
-      if (rehydrated != null) {
-        bytes = utf8.encode(rehydrated);
-      } else if (rowText.length != raw.length) {
-        bytes = utf8.encode(rowText);
+      if (rowNotes.isNotEmpty) {
+        if (_rehydrateRow(_lossy(bytes), textLine, rowNotes) case final text?) bytes = utf8.encode(text);
       }
+      textLine = nextLine;
     }
-    if (_containsDataScheme(bytes)) hasDataUri = true;
-    if (bookRows == 0 && bytes.length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
-      firstRowBom = true;
-    }
-    push(utf8.encode(_stripDataUris(_lossy(bytes))));
+    final data = _containsDataScheme(bytes);
+    if (data) hasDataUri = true;
+    if (bookRows == 0 && _startsWithBom(bytes)) firstRowBom = true;
+    // decoding and encoding back changes only a row with a data URI or bad bytes
+    push(!data && isWellFormedUtf8(bytes) ? bytes : utf8.encode(_stripDataUris(_lossy(bytes))));
     bookRows++;
   }
   if (bookRows == 0) return null;

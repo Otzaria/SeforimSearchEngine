@@ -47,14 +47,6 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
     /// </summary>
     public static class OtzariaBookUpdates
     {
-        /// <summary>The library books in catalog order (no virtual notes books): the order positions follow.</summary>
-        internal static List<long> BookOrder(OtzariaSeforimSource db)
-        {
-            var order = new List<long>();
-            foreach (long b in db.CatalogBookOrder()) if (!SeforimDbNoteIds.IsVirtual(b)) order.Add(b);
-            return order;
-        }
-
         /// <summary>The per-book record: id -&gt; [hash, lines, notes] (notes 0: a line's notes are its parts),
         /// Dart <c>bookRecord</c>.</summary>
         private static Dictionary<long, long[]> Record(Dictionary<long, long> hashes, Dictionary<long, long> counts)
@@ -128,7 +120,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
                 report.MergeStarted = index.StartBackgroundMerge();
                 return report;
             }
-            var order = BookOrder(db);
+            var order = db.CatalogBookOrder();
             var counts = db.BookLineCounts();
             var first = new Dictionary<long, long>();   // engine positions, from 0
             long next = 0;

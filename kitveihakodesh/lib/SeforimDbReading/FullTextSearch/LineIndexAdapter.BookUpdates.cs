@@ -73,11 +73,10 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                 return NotApplicable(change);
 
             using var corpus = _openCorpus();
-            var ranges = corpus.BookPositionRanges();
+            var ranges = corpus.BookPositionRanges(out var order);
             var current = CurrentBookStamps(corpus, ranges);
             if (current == null) return NotApplicable("the database has no book.contentHash");
 
-            var order = corpus.CatalogBookOrder();
             string orderStamp = OrderStamp(order);
             // a build records its books when the database has book.contentHash (BuildLinesCore);
             // without the record nothing tells which books changed
@@ -205,8 +204,8 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         private string? CurrentBooksRecord()
         {
             using var corpus = _openCorpus();
-            var current = CurrentBookStamps(corpus, corpus.BookPositionRanges());
-            return current == null ? null : FormatBooks(current, OrderStamp(corpus.CatalogBookOrder()));
+            var current = CurrentBookStamps(corpus, corpus.BookPositionRanges(out var order));
+            return current == null ? null : FormatBooks(current, OrderStamp(order));
         }
 
         /// <summary>True when the index is complete and a per-book update can bring it to the

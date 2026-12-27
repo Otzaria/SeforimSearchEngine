@@ -5,7 +5,7 @@ import 'otzaria_search.dart';
 
 import 'note_ids.dart';
 import 'data_source.dart';
-import 'index_builder.dart' show SkippedLine, bookLineDocuments, feedsBook, indexBookOrder, lenientBookReads, oneDatabaseReads, reportUnreadable;
+import 'index_builder.dart' show SkippedLine, bookLineDocuments, fedBookOrder, fedLineCounts, lenientBookReads, oneDatabaseReads, reportUnreadable;
 
 /// [updateChangedBooks] stopped by its `cancelled` callback (the books not
 /// committed yet are redone by the next call).
@@ -99,13 +99,8 @@ bool bookUpdateNeeded(SeforimIndex index, SeforimDataSource db, {List<int>? book
   for (final e in hashes.entries) {
     if (recorded[e.key]?[0] != e.value) return true;
   }
-  return payload.json['order'] != _orderStamp(_fedOrder(db, bookOrder, index.info().textParts));
+  return payload.json['order'] != _orderStamp(fedBookOrder(db, bookOrder, index.info().textParts));
 }
-
-/// The books that feed lines, in the host's order ([indexBookOrder]): the
-/// order the positions follow and the payload's `"order"` stamps.
-List<int> _fedOrder(SeforimDataSource db, List<int>? bookOrder, bool textParts) =>
-    [for (final b in indexBookOrder(db, bookOrder)) if (feedsBook(b, textParts)) b];
 
 /// A stamp of the catalog book order the positions follow (FNV-1a, 32 bit).
 String _orderStamp(List<int> order) {
@@ -182,8 +177,9 @@ BookUpdateReport _updateBooks(SeforimIndex index, SeforimDataSource db, void Fun
   final textParts = info.textParts;
   // built with the removed appended footnote layout: only a rebuild fits it
   if (info.oldNoteLayout) return notApplicable('index built with the old appended footnote layout: rebuild it');
-  final order = _fedOrder(db, bookOrder, textParts);
-  final counts = db.bookLineCounts();
+  // the counts first: with notes books they tell the order which books have one
+  final counts = fedLineCounts(db, textParts);
+  final order = fedBookOrder(db, bookOrder, textParts);
   final first = <int, int>{}; // engine positions, from 0
   var next = 0;
   for (final b in order) {

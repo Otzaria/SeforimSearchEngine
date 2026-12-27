@@ -166,7 +166,12 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
         /// out is fed empty, a note that cannot be read is left out, and each is added to it. Null: such a line throws,
         /// naming it.</summary>
         public static IEnumerable<LineDocument> BookLineDocuments(OtzariaSeforimSource db, long bookId, long position,
-            ICollection<OtzariaSkippedLine>? skipped = null)
+            ICollection<OtzariaSkippedLine>? skipped = null) => BookLineDocuments(db, bookId, position, skipped, db.HasNotes);
+
+        // mayHaveNotes false: the book is known to have none (OtzariaSeforimSource.BookHasNotes), so no line is
+        // looked up in line_note
+        private static IEnumerable<LineDocument> BookLineDocuments(OtzariaSeforimSource db, long bookId, long position,
+            ICollection<OtzariaSkippedLine>? skipped, bool mayHaveNotes)
         {
             if (SeforimDbNoteIds.IsVirtual(bookId)) yield break;
             var unreadable = skipped == null ? null : new Dictionary<long, string>();
@@ -176,22 +181,22 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
                 chunk.Add(line);
                 if (chunk.Count == 1000)
                 {
-                    foreach (var d in Flush(db, chunk, position, unreadable, skipped)) yield return d;
+                    foreach (var d in Flush(db, chunk, position, unreadable, skipped, mayHaveNotes)) yield return d;
                     position += chunk.Count;
                     chunk.Clear();
                 }
             }
-            foreach (var d in Flush(db, chunk, position, unreadable, skipped)) yield return d;
+            foreach (var d in Flush(db, chunk, position, unreadable, skipped, mayHaveNotes)) yield return d;
             if (skipped != null) foreach (var e in unreadable!) skipped.Add(new OtzariaSkippedLine(bookId, e.Key, e.Value));
         }
 
         private static List<LineDocument> Flush(OtzariaSeforimSource db, List<OtzariaDbLine> chunk, long position,
-            Dictionary<long, string>? unreadable, ICollection<OtzariaSkippedLine>? skipped)
+            Dictionary<long, string>? unreadable, ICollection<OtzariaSkippedLine>? skipped, bool mayHaveNotes)
         {
             var docs = new List<LineDocument>(chunk.Count);
             if (chunk.Count == 0) return docs;
             Dictionary<long, List<OtzariaLineNote>>? rows = null;
-            if (db.HasNotes)
+            if (mayHaveNotes)
             {
                 var ids = new List<long>(chunk.Count);
                 foreach (var l in chunk) ids.Add(l.Id);
@@ -257,7 +262,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             foreach (long book in order)
             {
                 if (maxBooks > 0 && books++ >= maxBooks) yield break;
-                foreach (var doc in BookLineDocuments(db, book, position, skipped))
+                foreach (var doc in BookLineDocuments(db, book, position, skipped, db.BookHasNotes(book)))
                 {
                     var d = doc;
                     d.ScopeKey = keys.Next(d);
@@ -371,7 +376,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
                 foreach (long b in db.CatalogBookOrder())
                 {
                     if (maxBooks > 0 && n++ >= maxBooks) break;
-                    if (!SeforimDbNoteIds.IsVirtual(b)) total += db.BookLineCount(b);
+                    total += db.BookLineCount(b);
                 }
             }
             var skipped = new List<OtzariaSkippedLine>();
@@ -386,7 +391,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
                 hashes = hashes.Where(e => fed.Contains(e.Key)).ToDictionary(e => e.Key, e => e.Value);
             }
             var counts = db.BookLineCounts();
-            var order = OtzariaBookUpdates.BookOrder(db);
+            var order = db.CatalogBookOrder();
             // The engine's create empties the folder, or replaces the index in place at the first commit while
             // another program has it open: never a folder delete.
             var index = SeforimIndex.Create(directory, OtzariaIndexFormat.Options());

@@ -93,7 +93,12 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         public IEnumerable<(long Id, string Text, FtsDocumentPlacement Placement)> FetchPlacedDocuments(IEnumerable<long> ids) =>
             Guard(C.FetchPlacedDocuments(ids));
         public Dictionary<long, FtsDocumentPlacement> FetchPlacements(IReadOnlyList<long> ids) => C.FetchPlacements(ids);
-        public Dictionary<long, (long First, long Count)> BookPositionRanges() => C.BookPositionRanges();
+        public Dictionary<long, (long First, long Count)> BookPositionRanges() => C.BookPositionRanges(out _);
+
+        /// <summary><see cref="BookPositionRanges()"/> and <see cref="CatalogBookOrder"/> in one read (it counts
+        /// every line and note of the library).</summary>
+        public Dictionary<long, (long First, long Count)> BookPositionRanges(out List<long> catalogOrder) =>
+            C.BookPositionRanges(out catalogOrder);
 
         /// <summary>The book ids in the index order (catalog order, each notes book after its
         /// book): the order a re-sort (<c>resort</c>) brings an existing index to.</summary>
@@ -444,12 +449,6 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         /// <see cref="BookPositionRanges"/>, so the two can never disagree. (Core 277de7a9.)
         /// </summary>
         private (List<long> BookOrder, Dictionary<long, long> LineCounts) BooksInResultOrder()
-            => BooksInResultOrderCore();
-
-        /// <summary>The book ids in the index order (see <see cref="SeforimDbFtsCorpus.CatalogBookOrder"/>).</summary>
-        public List<long> CatalogBookOrder() => BooksInResultOrderCore().BookOrder;
-
-        private (List<long> BookOrder, Dictionary<long, long> LineCounts) BooksInResultOrderCore()
         {
             var treeOrder = SeforimDbBookTreeOrder.Load(_connection);
 
@@ -491,6 +490,9 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             return (withNotes, lineCounts);
         }
 
+        /// <summary>The book ids in the index order (see <see cref="SeforimDbFtsCorpus.CatalogBookOrder"/>).</summary>
+        public List<long> CatalogBookOrder() => BooksInResultOrder().BookOrder;
+
         /// <summary>A book's catalog rank; false when the catalog does not list it (the catalog
         /// keys real book ids as int; a larger id is unlisted).</summary>
         private static bool TreeRank(Dictionary<int, int> treeOrder, long bookId, out int rank)
@@ -519,9 +521,10 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         /// FtsLib's (its rowid, from 1), as Core; the engine's own positions are these minus one
         /// (LineIndexAdapter.Search converts). (Core 277de7a9.)
         /// </summary>
-        public Dictionary<long, (long First, long Count)> BookPositionRanges()
+        public Dictionary<long, (long First, long Count)> BookPositionRanges(out List<long> bookOrder)
         {
-            var (bookOrder, lineCounts) = BooksInResultOrder();
+            Dictionary<long, long> lineCounts;
+            (bookOrder, lineCounts) = BooksInResultOrder();
             var ranges = new Dictionary<long, (long First, long Count)>(bookOrder.Count);
             long next = 1;
             foreach (long bookId in bookOrder)

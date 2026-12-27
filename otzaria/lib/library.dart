@@ -19,6 +19,7 @@ import 'index_builder.dart';
 import 'line_readers.dart';
 import 'note_ids.dart' show isVirtualId;
 import 'note_layout.dart' show LineNote, otzariaNoteLayout;
+import 'seforim_sql_db.dart' show SeforimSqlDb;
 import 'user_documents.dart';
 import 'user_index.dart';
 
@@ -146,7 +147,7 @@ final class SeforimLibrary {
   /// line's text is the line with its notes laid out as Otzaria's
   /// ([withNotes]).
   bool _textParts = false;
-  Map<int, String>? _titles;
+  Map<int, String>? _titles, _allTitles;
   Map<int, String>? _userTitles;
   UserIndex? _user;
 
@@ -223,7 +224,7 @@ final class SeforimLibrary {
     // search after the app starts does not wait for them (CONTRIBUTING.md
     // "Search speed": the cold first search as low as practical)
     try {
-      await lib.bookTitles();
+      await lib._ownTitles();
     } catch (_) {
       await worker.close();
       rethrow;
@@ -239,12 +240,28 @@ final class SeforimLibrary {
     return lib;
   }
 
-  /// Book titles by id (virtual notes books included), cached until the index
-  /// changes ([reload]).
+  /// Book titles by id, cached until the index changes ([reload]); the virtual
+  /// notes books included when the index has them (not with lines of parts).
+  /// Which books have notes is read for that at the first call: a result's
+  /// title ([SearchHit.bookTitle]) does not need it.
   Future<Map<int, String>> bookTitles() async {
-    if (_titles case final titles?) return titles;
+    if (_textParts || source is! OwnBooksSource) return _ownTitles();
+    if (_allTitles case final titles?) return titles;
     final reloads = _reloads;
     final titles = await source.bookTitles();
+    if (reloads == _reloads) _allTitles = titles; // else read before the change, maybe
+    return titles;
+  }
+
+  /// The titles the result pages show: the books' own ([OwnBooksSource]; every
+  /// title of another source), a notes book's made from its source book's.
+  Future<Map<int, String>> _ownTitles() async {
+    if (_titles case final titles?) return titles;
+    final reloads = _reloads;
+    final titles = await switch (source) {
+      final OwnBooksSource own => own.ownBookTitles(),
+      _ => source.bookTitles(),
+    };
     if (reloads == _reloads) _titles = titles; // else read before the change, maybe
     return titles;
   }
@@ -931,10 +948,15 @@ final class SeforimLibrary {
     final shown = {...lines, for (final s in siblings) ...s}.toList();
     final (where, userSources) = await _locations(shown);
     final refs = await _references(show.reference, shown);
-    final titles = await bookTitles();
+    final titles = await _ownTitles();
     final userTitles = userSources.isEmpty ? const <int, String>{} : await _userBookTitles();
     int bookOf(int id) => where[id]?.bookId ?? (_isUser(id) ? _userBookOf(id) : 0);
-    String titleOf(int id) => titles[bookOf(id)] ?? userTitles[bookOf(id)] ?? '';
+    String titleOf(int id) {
+      final book = bookOf(id);
+      return titles[book] ??
+          userTitles[book] ??
+          (!_isUser(id) && isVirtualId(book) ? SeforimSqlDb.notesBookTitle(titles, book) : '');
+    }
     return [
       for (var i = 0; i < lines.length; i++)
         SearchHit(
@@ -1182,7 +1204,7 @@ final class SeforimLibrary {
   var _reloads = 0;
   void _reloaded() {
     _reloads++;
-    _titles = null;
+    _titles = _allTitles = null;
   }
 
   /// What the library's index is now ([IndexInfo]: its lines, options and the

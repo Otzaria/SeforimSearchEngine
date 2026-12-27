@@ -140,9 +140,10 @@ namespace KitveiHakodesh.SeforimDbReading
         internal const string FtsCountNotes =
             "SELECT COUNT(*) FROM line_note n JOIN line l ON l.id = n.lineId";
 
-        /// <summary>Notes per SOURCE book: the notes book's line count.</summary>
+        /// <summary>Notes per SOURCE book: the notes book's line count. The notes lead (CROSS JOIN): without
+        /// statistics SQLite would look every line of the library up in <c>line_note</c>.</summary>
         internal const string FtsNoteCountsByBook =
-            "SELECT l.bookId, COUNT(*) FROM line_note n JOIN line l ON l.id = n.lineId GROUP BY l.bookId";
+            "SELECT l.bookId, COUNT(*) FROM line_note n CROSS JOIN line l ON l.id = n.lineId GROUP BY l.bookId";
 
         /// <summary>One source book's notes in notes-book order, from the @skip-th on.</summary>
         internal const string FtsReadBookNotes =

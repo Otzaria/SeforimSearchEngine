@@ -51,7 +51,7 @@ Future<LineBatch> readLines(SeforimDataSource source, LineCheck check) async {
     final notes = source.hasNotes ? await (source as LineNotesSource).lineNoteRows(real) : const <int, List<LineNote>>{};
     for (final id in real) {
       final bytes = read[id];
-      if (bytes != null && !notes.containsKey(id) && !_namesFootnotes(bytes)) continue;
+      if (bytes != null && !notes.containsKey(id) && !namesFootnotes(bytes)) continue;
       final text = bytes == null ? texts[id] : utf8.decode(bytes);
       if (text != null) read[id] = utf8.encode(otzariaNoteLayout(text, notes[id]));
     }
@@ -59,21 +59,6 @@ Future<LineBatch> readLines(SeforimDataSource source, LineCheck check) async {
   final none = Uint8List(0);
   Uint8List of(int id) => read[id] ??= switch (given[id] ?? texts[id]) { final text? => utf8.encode(text), null => none };
   return LineBatch([for (final id in lines) of(id)], next == null ? null : [for (final id in next) id == null ? null : of(id)]);
-}
-
-/// Whether the line [html] has the word `footnote` (ASCII case-insensitive):
-/// without it no element is a marker or a body ([footnoteRanges]).
-bool _namesFootnotes(Uint8List html) {
-  const word = [0x66, 0x6F, 0x6F, 0x74, 0x6E, 0x6F, 0x74, 0x65];
-  final last = html.length - word.length;
-  next:
-  for (var i = 0; i <= last; i++) {
-    for (var k = 0; k < word.length; k++) {
-      if (html[i + k] | 0x20 != word[k]) continue next;
-    }
-    return true;
-  }
-  return false;
 }
 
 /// The isolates that read lines' texts, each through a data source of its own.

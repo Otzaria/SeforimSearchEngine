@@ -130,6 +130,30 @@ abstract interface class LineNotesSource {
   FutureOr<Map<int, List<LineNote>>> lineNoteRows(Iterable<int> lineIds);
 }
 
+/// A [SeforimDataSource] that also tells of its own books alone, the virtual
+/// notes books left out: an index of lines of parts
+/// (`IndexOptions.textParts`) feeds none, and a library titles a notes book
+/// from its source book, so neither asks which books have footnotes (a read of
+/// the whole `line_note` table). `SeforimSqlDb` and `CompositeSeforimDataSource`
+/// implement it; of another source the full answers are read and the notes
+/// books skipped.
+abstract interface class OwnBooksSource {
+  /// [SeforimDataSource.bookTitles] of the books alone. It may hold notes
+  /// books too; one it leaves out is titled `SeforimSqlDb.notesBookTitle`.
+  FutureOr<Map<int, String>> ownBookTitles();
+
+  /// [SeforimDataSource.catalogBookOrder] without the notes books.
+  List<int> ownBookOrder();
+
+  /// [SeforimDataSource.bookLineCounts] without the notes books.
+  Map<int, int> ownBookLineCounts();
+
+  /// False only when no line of [bookId] has a `line_note` row: a full build
+  /// then looks none of its lines up. The first call may read the whole
+  /// `line_note` table, so nothing that reads only a few books asks it.
+  bool bookHasNotes(int bookId);
+}
+
 /// A [SeforimDataSource] that also gives lines' texts as UTF-8 bytes, for a
 /// search whose hits the texts decide (`SearchOptions.lineRegex`): no Dart
 /// string is made of a line that does not match. `SeforimSqlDb` and

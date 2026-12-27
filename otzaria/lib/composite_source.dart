@@ -93,7 +93,7 @@ typedef CompositePartOpener = ({int slot, SeforimDataSourceOpener open});
 /// A part's id that does not fit its slot's range (2^30 and over) throws a
 /// [StateError] naming the slot and id when it is read (an index build reads every
 /// one). Single-isolate use, as its parts.
-class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, LineBytesSource, TocPathSource {
+class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, LineBytesSource, OwnBooksSource, TocPathSource {
   /// [parts]: at least one, slots distinct. [closeParts]: [close] closes them.
   CompositeSeforimDataSource(List<CompositePart> parts, {this.closeParts = true}) : parts = List.unmodifiable(parts) {
     if (parts.isEmpty) throw ArgumentError.value(parts, 'parts', 'at least one part');
@@ -233,11 +233,14 @@ class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, 
       _lineMap(ids, (s, local) => s.sectionsOf(local), (slot, section) => compositeSectionId(slot, section));
 
   @override
-  FutureOr<Map<int, String>> bookTitles() => _join<Map<int, String>, Map<int, String>>(
-      [for (final p in parts) (p.slot, p.source.bookTitles())],
-      (all) => {
-            for (final (slot, m) in all)
-              for (final e in m.entries) compositeBookId(slot, e.key): e.value,
+  FutureOr<Map<int, String>> bookTitles() => _titles((s) => s.bookTitles());
+
+  FutureOr<Map<int, String>> _titles(FutureOr<Map<int, String>> Function(SeforimDataSource) read) =>
+      _join<Map<int, String>, Map<int, String>>(
+          [for (final p in parts) (p.slot, read(p.source))],
+          (all) => {
+                for (final (slot, m) in all)
+                  for (final e in m.entries) compositeBookId(slot, e.key): e.value,
           });
 
   @override
@@ -257,6 +260,42 @@ class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, 
         for (final p in parts)
           for (final e in p.source.bookLineCounts().entries) compositeBookId(p.slot, e.key): e.value,
       };
+
+  // [OwnBooksSource]: each part's own answer; of a part that gives none, its
+  // full answer (without the notes books in the order and the counts)
+
+  @override
+  FutureOr<Map<int, String>> ownBookTitles() =>
+      _titles((s) => s is OwnBooksSource ? (s as OwnBooksSource).ownBookTitles() : s.bookTitles());
+
+  @override
+  List<int> ownBookOrder() => [
+        for (final p in parts)
+          for (final b in switch (p.source) {
+            final OwnBooksSource s => s.ownBookOrder(),
+            final s => s.catalogBookOrder().where((b) => !isVirtualId(b)),
+          })
+            compositeBookId(p.slot, b),
+      ];
+
+  @override
+  Map<int, int> ownBookLineCounts() => {
+        for (final p in parts)
+          for (final e in switch (p.source) {
+            final OwnBooksSource s => s.ownBookLineCounts().entries,
+            final s => s.bookLineCounts().entries.where((e) => !isVirtualId(e.key)),
+          })
+            compositeBookId(p.slot, e.key): e.value,
+      };
+
+  @override
+  bool bookHasNotes(int bookId) {
+    final s = splitCompositeBookId(bookId);
+    return switch (_bySlot[s.slot]) {
+      final OwnBooksSource part => part.bookHasNotes(s.localId),
+      final part => part?.hasNotes ?? false,
+    };
+  }
 
   @override
   Iterable<DbLine> bookLines(int bookId) sync* {
