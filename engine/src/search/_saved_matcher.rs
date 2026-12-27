@@ -10,7 +10,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::search::_text_words::{HeldBy, TextWords};
 use crate::search::snippets::query_groups::PreparedTermParts;
 use crate::search::snippets::session::{
     LineSearch, Matcher, NegativeFilter, Snippet, SnippetSession, TermTable,
@@ -21,7 +20,7 @@ use crate::{
 
 /// The format's version. Bump it on any change to the bytes or to what they
 /// mean (the locator's rules, how the tokenizer writes a term).
-const VERSION: u32 = 2;
+const VERSION: u32 = 1;
 const MAGIC: [u8; 4] = *b"SESM";
 /// Magic, version, checksum of the rest.
 const HEADER: usize = 16;
@@ -38,15 +37,6 @@ struct Saved {
     word_span: bool,
     /// A line regex: the pattern as typed and `LineSearch::parts`.
     line: Option<(MatchedTerm, bool)>,
-    /// Regex words the texts decide (`crate::search::_text_words`).
-    text_words: Option<SavedTextWords>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SavedTextWords {
-    patterns: Vec<String>,
-    matchers: Vec<HeldBy>,
-    negatives: Vec<HeldBy>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,11 +128,6 @@ impl SnippetSession {
             text_parts: self.locator.reads_parts(),
             word_span: self.word_span,
             line: self.line.as_ref().map(|l| (l.term.clone(), l.parts)),
-            text_words: self.text_words.as_ref().map(|words| SavedTextWords {
-                patterns: words.patterns(),
-                matchers: words.matchers.clone(),
-                negatives: words.negatives.clone(),
-            }),
         };
         let mut out = vec![0u8; HEADER];
         rmp_serde::encode::write(&mut out, &saved)
@@ -183,42 +168,17 @@ impl Highlighter {
         }
         let saved: Saved = rmp_serde::from_slice(&bytes[HEADER..])
             .map_err(|e| unreadable(format!("damaged ({e})")))?;
-        let text_words = match saved.text_words {
-            Some(of) => {
-                let mut words = TextWords::of_patterns(&of.patterns)
-                    .map_err(|e| unreadable(format!("word pattern: {e}")))?;
-                let is_whole = of.matchers.len() == saved.matchers.len()
-                    && of.negatives.len() == saved.negatives.len()
-                    && of
-                        .matchers
-                        .iter()
-                        .chain(&of.negatives)
-                        .all(|held| words.knows(held));
-                if !is_whole {
-                    return Err(unreadable("damaged (word patterns)"));
-                }
-                words.matchers = of.matchers;
-                words.negatives = of.negatives;
-                Some(words)
-            }
-            None => None,
-        };
-        let open_slots = |held: Option<&HeldBy>| -> Vec<usize> {
-            held.into_iter().flatten().map(|&(slot, _)| slot).collect()
-        };
-        let prepared = |terms, group_count, open: Vec<usize>| {
-            PreparedQueryGroups::from_parts(terms, group_count, open.into_iter())
+        let prepared = |terms, group_count| {
+            PreparedQueryGroups::from_parts(terms, group_count)
                 .map(std::sync::Arc::new)
                 .ok_or_else(|| unreadable("damaged (terms)"))
         };
         let matchers = saved
             .matchers
             .into_iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let open = open_slots(text_words.as_ref().and_then(|words| words.matchers.get(i)));
+            .map(|m| {
                 Ok(Matcher {
-                    prepared: prepared(m.terms, m.group_count, open)?,
+                    prepared: prepared(m.terms, m.group_count)?,
                     original_group_count: m.original_group_count,
                     require_ordered: m.require_ordered,
                     max_word_distance: m.max_word_distance.unwrap_or(usize::MAX),
@@ -231,11 +191,9 @@ impl Highlighter {
         let negative = saved
             .negatives
             .into_iter()
-            .enumerate()
-            .map(|(i, n)| {
-                let open = open_slots(text_words.as_ref().and_then(|words| words.negatives.get(i)));
+            .map(|n| {
                 Ok(NegativeFilter {
-                    prepared: prepared(n.terms, n.group_count, open)?,
+                    prepared: prepared(n.terms, n.group_count)?,
                     max_word_distance: n.max_word_distance.unwrap_or(usize::MAX),
                     require_ordered: n.require_ordered,
                     proximity: n.proximity,
@@ -286,7 +244,6 @@ impl Highlighter {
             word_span: saved.word_span,
             word_windows: false,
             line,
-            text_words,
         };
         session.set_match_mode(mode);
         Ok(Highlighter { session })

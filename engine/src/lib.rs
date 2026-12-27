@@ -25,8 +25,8 @@ pub mod index {
 }
 pub mod inline_suggest;
 pub mod search {
+    pub mod _book_regex;
     pub mod _cross_line;
-    pub mod _text_words;
     pub mod _doc_union;
     pub mod _fuzzy;
     pub mod _grammar;
@@ -65,9 +65,10 @@ pub use search::snippets::{MatchMode, Proximity, SnippetDescriptor, SnippetWindo
 pub use search::snippets::query_groups::{PreparedQueryGroups, PreparedTerm};
 pub use search::_fuzzy::HebrewFuzzyQuery;
 pub use search::_grammar::HebrewGrammarQuery;
+pub use search::_book_regex::BookRegex;
 pub use search::options::{
-    ExcludeOptions, ExcludeSpec, FtsLibGrammar, GroupSpec, KtivRulesSpec, PhraseOptions, ProximitySpec, SearchOptions,
-    SearchRequest, TypoModeSpec, WalkOptionsSpec, WordForm, WordMatchSpec, WordOptions, WordSpec,
+    ExcludeOptions, ExcludeSpec, FtsLibGrammar, GroupSpec, KtivRulesSpec, PhraseOptions, ProximitySpec, RegexTerms,
+    SearchOptions, SearchRequest, TypoModeSpec, WalkOptionsSpec, WordForm, WordMatchSpec, WordOptions, WordSpec,
 };
 pub use search::_hybrid::{HybridColumns, HybridHit, HybridOrder, HybridSearchRequest, HybridSearchResult, HybridSession};
 pub use search::_saved_matcher::Highlighter;

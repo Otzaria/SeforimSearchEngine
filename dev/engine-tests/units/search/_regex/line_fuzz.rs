@@ -569,6 +569,17 @@ fn line_regex_words_take_the_expansion_cap() {
     }
 }
 
+/// A fixed part of a word whose terms the cap cuts says nothing of the hits when the whole words
+/// where the pattern puts them, none of them cut, already limit them: the result is not cut.
+#[test]
+fn a_cut_part_of_a_word_that_limits_nothing_does_not_cut_the_result() {
+    let lines: Vec<String> =
+        ["ואמר משה", "לאמר משה", "אמר משה", "שנאמר משה", "כשנאמר משה"].iter().map(|s| s.to_string()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &lines, 1);
+    assert_eq!(candidates(&index, "/[ול]אמר[ ,]/", 3), ([100, 101].into(), false));
+}
+
 /// The cap keeps the same terms of a fixed part of a word through the FM sidecar as in the walk:
 /// the part itself as a word, then the shortest, then the ones with the most lines.
 #[test]

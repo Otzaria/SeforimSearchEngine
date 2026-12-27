@@ -1865,7 +1865,7 @@ impl LineIndex {
     /// not worth reading ([`Bounds`]) is left out of the condition, more lines are
     /// left to the host's texts, and nothing is cut.
     ///
-    /// A request limited to one book ([`LineIndex::book_lines`]) has no cap, whatever it asks, and
+    /// A request limited to one book ([`LineIndex::one_book`]) has no cap, whatever it asks, and
     /// its cost follows the book: words are left out as with 0, and past the [`Steps`] the book's
     /// lines are worth too. With no word left every line of the book is a candidate, as if the
     /// pattern ran on the book's text.
@@ -1951,7 +1951,7 @@ impl LineIndex {
         // a fragment open at its start reads the FM sidecar (any place in a
         // term) when every part of the search has one; else it walks
         let sidecars = line_sidecars(searcher, parts, cancel)?;
-        let book_lines = self.book_lines(searcher, request)?;
+        let book_lines = self.one_book(searcher, request)?.map(|book| book.lines);
         let mut reader = WordReader {
             index: self,
             searcher,
@@ -1968,12 +1968,12 @@ impl LineIndex {
         // once one clause names few lines the costly ones are skipped
         let mut order: Vec<&Vec<Fragment>> = plan.clauses.iter().collect();
         order.sort_by_key(|clause| !clause.iter().all(|f| f.start));
-        // each clause's summed doc counts and its terms (none: a fixed word no
-        // line holds)
-        let mut clauses: Vec<(u64, Terms)> = Vec::new();
+        // each clause's summed doc counts, its terms (none: a fixed word no
+        // line holds) and whether the expansion cap cut them
+        let mut clauses: Vec<(u64, Terms, bool)> = Vec::new();
         'clauses: for clause in order {
             let cheap = clause.iter().all(|f| f.start);
-            let least = clauses.iter().map(|(postings, _)| *postings).min();
+            let least = clauses.iter().map(|(postings, ..)| *postings).min();
             if !cheap && least.is_some_and(|least| least <= FEW_POSTINGS) {
                 break;
             }
@@ -1992,20 +1992,20 @@ impl LineIndex {
                     Arc::make_mut(&mut terms).extend(found.terms.iter().cloned());
                 }
             }
-            truncated |= is_cut;
-            clauses.push((if terms.is_empty() { 0 } else { postings }, terms));
+            clauses.push((if terms.is_empty() { 0 } else { postings }, terms, is_cut));
         }
-        clauses.sort_by_key(|(postings, _)| *postings);
+        clauses.sort_by_key(|(postings, ..)| *postings);
         // the words where the pattern puts them (index with positions): an
         // atom open at its start is walked here even when a clause above
         // named few lines and skipped its clause, since the positions need
         // its terms to narrow (`/אמר לו$/`: the words far apart in a line are
         // no candidate); the walk is shared (issue #55 item 63)
-        let least = clauses.first().map(|(postings, _)| *postings);
+        let least = clauses.first().map(|(postings, ..)| *postings);
         let shapes = self.shape_query(plan, &mut reader, least)?;
         let mut must: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for (_, terms) in clauses {
+        for (_, terms, is_cut) in clauses {
             if terms.is_empty() {
+                truncated |= is_cut;
                 // a fixed word no line holds: no line matches (save the long words)
                 must.push((Occur::Must, Box::new(tantivy::query::EmptyQuery)));
                 continue;
@@ -2017,6 +2017,8 @@ impl LineIndex {
             if shapes.as_ref().is_some_and(|shapes| shapes.chains.iter().all(|atoms| atoms.iter().any(|a| a.is_subset(&terms)))) {
                 continue;
             }
+            // (only a clause that limits the hits can have cut any)
+            truncated |= is_cut;
             must.push((Occur::Must, Box::new(crate::ExactTermsQuery::new(self.fields.text, terms.iter().cloned().collect()))));
         }
         if let Some(shapes) = shapes {
@@ -2237,16 +2239,16 @@ fn most_postings(book_lines: Option<u64>) -> u64 {
 }
 
 impl LineIndex {
-    /// Whether the words of `automata` (regex words) are worth looking up in the dictionary for a
-    /// book of `book_lines` lines, all their terms and nothing cut: within the [`Bounds`] and
-    /// [`Steps`] of a line pattern's words.
-    pub(crate) fn is_worth_walking<'w>(
+    /// The terms of `words`, one after the other, as far as looking them up in the whole dictionary
+    /// is worth it for a book of `book_lines` lines (within the [`Bounds`] and [`Steps`] of a line
+    /// pattern's words): each answer is whole, and the words past them have none.
+    pub(crate) fn walk_for_book(
         &self,
-        automata: impl Iterator<Item = &'w WordAutomaton>,
+        words: &[crate::RegexWord],
         searcher: &Searcher,
         book_lines: u64,
         cancel: Option<&CancelToken>,
-    ) -> Result<bool> {
+    ) -> Result<Vec<BTreeSet<Vec<u8>>>> {
         let bounds = Bounds {
             terms: MOST_TERMS.load(Ordering::Relaxed),
             lines: searcher.num_docs(),
@@ -2254,12 +2256,14 @@ impl LineIndex {
             most: most_postings(Some(book_lines)),
         };
         let steps = Steps::new(Some(book_lines));
-        for automaton in automata {
-            if let Walked::Past(..) = self.walk_terms(automaton, searcher, cancel, &bounds, &steps)? {
-                return Ok(false);
+        let mut found = Vec::new();
+        for word in words {
+            match self.walk_terms(&word.automaton(), searcher, cancel, &bounds, &steps)? {
+                Walked::All(terms, _) => found.push(terms),
+                Walked::Past(..) => break,
             }
         }
-        Ok(true)
+        Ok(found)
     }
 }
 

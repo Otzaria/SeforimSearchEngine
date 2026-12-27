@@ -982,9 +982,14 @@ class SearchOptions {
   /// Each word of a [lineRegex] takes it too: there 0 finds every match, and may
   /// leave more lines whose texts the host has to read (slower on a pattern of
   /// common words). A regex (a word's or the line's) in one book is never capped,
-  /// whatever this says; the texts may decide its hits
-  /// ([SearchSession.countNeedsText]).
+  /// whatever this says; a word's is found at the cost of the book, not of the
+  /// library, by [BookRegex].
   int? maxExpandedTerms;
+
+  /// The state of the index the words' [WordSpec.regexTerms] are of, set by
+  /// [BookRegex.fillTerms]. When the index has changed since, the search does not
+  /// use them and looks the regexes up itself.
+  String? regexTermsStamp;
 
   /// Otzaria's fuzzy mode with its magic dictionary loaded: relevance scores
   /// the fuzzy words as its lexical fuzzy query does, and a quoted phrase
@@ -1146,6 +1151,7 @@ class SearchOptions {
         if (afterPosition != null) 'after_position': afterPosition,
         if (resumeStamp != null) 'resume_stamp': resumeStamp,
         if (maxExpandedTerms != null) 'max_expanded_terms': maxExpandedTerms,
+        if (regexTermsStamp != null) 'regex_terms_stamp': regexTermsStamp,
         if (lexicalFuzzy) 'lexical_fuzzy': true,
         ..._wordFields(grammarPrefixes, grammarSuffixes, aramaicPrefixes, aramaicSuffixes, ktivMaleHaser,
             partOfWord, advancedPrefixes, advancedSuffixes, ignoreQuotes, exactQuotes, spellingErrors,
@@ -1437,6 +1443,10 @@ class WordSpec {
   /// One word's regex (Otzaria's user regex, word kind), without slashes.
   String? regex;
 
+  /// The index terms [regex] matches ([BookRegex] finds them): searched exactly as
+  /// given, nothing looked up or capped. Null: the search looks them up.
+  List<String>? regexTerms;
+
   /// A negative word: lines holding it are dropped.
   bool? exclude;
 
@@ -1470,6 +1480,7 @@ class WordSpec {
     if (wildcard != null) m['wildcard'] = wildcard;
     if (ftslibGrammar != null) m['ftslib_grammar'] = ftslibGrammar!.toJson();
     if (regex != null) m['regex'] = regex;
+    if (regexTerms != null) m['regex_terms'] = regexTerms;
     if (exclude != null) m['exclude'] = exclude;
     if (phrase != null) m['phrase'] = phrase! < 0 ? 0 : phrase;
     if (gapToNext != null) m['gap_to_next'] = gapToNext! < 0 ? 0 : gapToNext;

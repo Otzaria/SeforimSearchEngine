@@ -2526,7 +2526,7 @@ use std::path::PathBuf;
 use std::ptr;
 
 use seforim_engine::{
-    CancelToken, ExtraKind, ExtraValue, CompletionOptions, CompletionSession, Highlighter, HitLines, LineDoc, LineIndex, LineRef, LineWriter, SearchOptions, SearchRequest, SearchResult, Snippet, WordWindow,
+    BookRegex, CancelToken, ExtraKind, ExtraValue, CompletionOptions, CompletionSession, Highlighter, HitLines, LineDoc, LineIndex, LineRef, LineWriter, SearchOptions, SearchRequest, SearchResult, Snippet, WordWindow,
 };
 
 thread_local! {
@@ -2605,7 +2605,7 @@ pub extern "C" fn se_build_info() -> *const c_char {
 /// value they were built for (`NativeAbi.Expected` / `seforimAbiVersion`) and
 /// refuse to load a library with another value. `dev/release/check_sync.py`
 /// fails CI when the three disagree.
-pub const SE_ABI_VERSION: u32 = 98; // what each version changed: ENGINE-REFERENCE.md, "C ABI version history"
+pub const SE_ABI_VERSION: u32 = 99; // what each version changed: ENGINE-REFERENCE.md, "C ABI version history"
 
 /// The C ABI version of this library (see [`SE_ABI_VERSION`]).
 #[no_mangle]
@@ -4559,6 +4559,136 @@ pub unsafe extern "C" fn se_find_in_texts(
     })
 }
 
+/// What a search request's regex words mean in one book (see `se_book_regex_open`).
+pub struct BookRegexHandle {
+    input: SearchInput,
+    book: BookRegex,
+}
+
+/// The step before a search with regex words (a word's `"regex"`) in ONE book (its book filter, or
+/// catalog positions of one book), where a regex has no expansion cap. `request` as `se_search`
+/// takes it. The words the regexes mean are looked up in the dictionary where that is worth it for
+/// a book of that size; else they are read from the book's texts, which the host gives:
+///
+/// 1. `se_book_regex_open`. Null with an empty `se_last_error`: nothing to do, search the request
+///    as it is (no regex word, more than one book, or a line regex).
+/// 2. `se_book_regex_wanted` until it returns 0 (at once when the dictionary answered), and
+///    `se_book_regex_add_texts` for the lines it names.
+/// 3. `se_book_regex_request`: the request to search, with the terms.
+/// 4. `se_book_regex_free`.
+///
+/// A search of the request without this finds the same: it looks the regexes up in the whole
+/// dictionary, which takes long in a large library. `token` (null = none) cancels every call on
+/// the handle. The handle keeps the index files it reads open: free it before closing the index.
+/// Null on error (`se_last_error`; cancelled: `se_last_error_cancelled`).
+///
+/// # Safety
+/// As `se_search`; `token` null or live.
+#[no_mangle]
+pub unsafe extern "C" fn se_book_regex_open(
+    index: *const LineIndex,
+    request: *const u8,
+    request_len: usize,
+    token: *const CancelToken,
+) -> *mut BookRegexHandle {
+    guard(ptr::null_mut(), || {
+        let index = index.as_ref().ok_or("null index")?;
+        let cancel = token.as_ref().cloned();
+        let input = search_input(request, request_len)?;
+        let book = match &input {
+            SearchInput::Options(options) => index.book_regex_options(options, cancel),
+            SearchInput::Request(request) => index.book_regex(request, cancel),
+        }
+        .map_err(err)?;
+        Ok(book.map_or(ptr::null_mut(), |book| Box::into_raw(Box::new(BookRegexHandle { input, book }))))
+    })
+}
+
+/// Writes the ids of the next lines whose texts are wanted into `out` (at most `max`) and returns
+/// how many: 0 when there are no more (at once when the dictionary answered), -1 on error. The ids
+/// are the index's line ids, as in the hits of `se_search_copy_hits`, in no promised order; the
+/// next lines may be asked for before the texts of these are given.
+///
+/// # Safety
+/// `book` live and not used by another thread during the call; `out` must hold `max` u64.
+#[no_mangle]
+pub unsafe extern "C" fn se_book_regex_wanted(book: *mut BookRegexHandle, out: *mut u64, max: usize) -> i64 {
+    guard(-1, || {
+        let book = book.as_mut().ok_or("null book regex")?;
+        if out.is_null() || max == 0 {
+            return Err("no room for line ids".into());
+        }
+        let ids = book.book.wanted(max).map_err(err)?;
+        ptr::copy_nonoverlapping(ids.as_ptr(), out, ids.len());
+        Ok(ids.len() as i64)
+    })
+}
+
+/// Gives the texts of `count` wanted lines, by their ids, in any order and any portions: each text
+/// as `se_search_locate_batch` takes the line's (a line with its notes: the same parts and part
+/// breaks it was indexed with; a line of a notes book or a user document: its own text). A null
+/// text = the host has no such line any more. 0, or -1 on error.
+///
+/// # Safety
+/// `book` as in `se_book_regex_wanted`; the arrays hold `count` entries, each text VALID UTF-8
+/// (not re-checked).
+#[no_mangle]
+pub unsafe extern "C" fn se_book_regex_add_texts(
+    book: *mut BookRegexHandle,
+    ids: *const u64,
+    texts: *const *const u8,
+    lens: *const usize,
+    count: usize,
+) -> i32 {
+    guard(-1, || {
+        let book = book.as_mut().ok_or("null book regex")?;
+        let strs = text_args(texts, lens, count)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        if ids.is_null() {
+            return Err("null line ids".into());
+        }
+        let ids = std::slice::from_raw_parts(ids, count);
+        let is_there = std::slice::from_raw_parts(texts, count).iter().map(|text| !text.is_null());
+        let lines: Vec<_> = ids.iter().zip(strs).zip(is_there).map(|((&id, text), is_there)| (id, is_there.then_some(text))).collect();
+        book.book.add_texts(&lines).map_err(err)?;
+        Ok(0)
+    })
+}
+
+/// The request with the terms of its regex words, in the form it was given (wire format, free with
+/// `se_string_free` / `se_msgpack_free`): a word gets `"regex_terms"`, a low-level regex group
+/// `"terms"`, and the request `"regex_terms_stamp"`, the state of the index they are of. Search it
+/// with any search call (combined search too), any number of times: its paging, order and context
+/// may be changed, its words and its scope may not. When the index has changed since, the search
+/// sees it by the stamp and looks the regexes up itself, so nothing is missed. Null on error, also
+/// while a line is still wanted or a wanted line's text was not given.
+///
+/// # Safety
+/// `book` as in `se_book_regex_wanted`.
+#[no_mangle]
+pub unsafe extern "C" fn se_book_regex_request(book: *const BookRegexHandle) -> *mut c_char {
+    guard(ptr::null_mut(), || {
+        let BookRegexHandle { input, book } = book.as_ref().ok_or("null book regex")?;
+        match input {
+            SearchInput::Options(options) => out_value(&book.options(options).map_err(err)?),
+            SearchInput::Request(request) => out_value(&book.request(request).map_err(err)?),
+        }
+    })
+}
+
+/// Frees a book regex (null is ignored).
+///
+/// # Safety
+/// `book` must come from `se_book_regex_open` and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn se_book_regex_free(book: *mut BookRegexHandle) {
+    if !book.is_null() {
+        drop(Box::from_raw(book));
+    }
+}
+
 /// Find in an open text, no session or index (issues #14 / #23): every
 /// occurrence of `words` (`word_count` UTF-8 strings as pointer / length
 /// arrays; each is normalized by the line scanner, its words in order) in
@@ -4945,9 +5075,7 @@ pub unsafe extern "C" fn se_search_counts(search: *const SearchResult) -> *mut c
 /// `decline_over_cap` / `substring`, issue G-K1); the host reads the lines itself.
 /// `notices` are not errors: `"relevance_needs_positions"` = relevance order
 /// was asked for a phrase / proximity / multi-word fuzzy query on an index
-/// without positions, so the hits are in catalog order; `"book_regex_catalog_order"` =
-/// it was asked for a regex word in one book whose texts decide the hits: catalog
-/// order too; `"fm_sidecar_unusable"` =
+/// without positions, so the hits are in catalog order; `"fm_sidecar_unusable"` =
 /// the FM sidecar file is corrupt or stale, so leading-`*` words ran
 /// as walks (same hits, slower; rebuild it). `truncated`: a walk
 /// hit its expansion cap (`max_expanded_terms`, default 2000, one cap

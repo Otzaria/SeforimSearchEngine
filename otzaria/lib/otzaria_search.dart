@@ -13,6 +13,7 @@ export 'documents.dart';
 export 'update_lock.dart';
 export 'async_search.dart';
 export 'regex_text.dart';
+export 'book_regex.dart';
 
 export 'lexicon_text.dart';
 export 'translation_lexicon.dart';

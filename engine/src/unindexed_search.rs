@@ -92,7 +92,10 @@ pub fn find_in_texts_request(request: &SearchRequest, texts: &[&str], cancel: Op
 /// given order, and no match crosses from one into the next. A regex is not capped: it finds what
 /// it does on the texts themselves (their dictionary is theirs alone).
 fn own_texts_only(request: &SearchRequest) -> SearchRequest {
-    let request = request.with_whole_regexes();
+    let mut request = request.clone();
+    // (terms it was given are an index's)
+    request.drop_regex_terms();
+    request.uncap_regexes();
     SearchRequest {
         books: None,
         position_ranges: None,

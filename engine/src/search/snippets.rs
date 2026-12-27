@@ -2734,52 +2734,38 @@ impl PreparedQueryGroups {
     }
 
     fn freeze(building: Vec<(MatchedTerm, Vec<usize>)>, group_count: usize) -> PreparedQueryGroups {
-        let mut map = PreparedQueryGroups {
-            ordinals: FxHashMap::default(),
-            len_mask: 0,
-            second_byte: [0; 4],
-            last_byte: [0; 4],
-            has_empty: false,
-            groups_by_ordinal: Vec::with_capacity(building.len()),
-            terms: Vec::with_capacity(building.len()),
+        let mut ordinals = FxHashMap::default();
+        ordinals.reserve(building.len());
+        let mut terms = Vec::with_capacity(building.len());
+        let mut len_mask = 0u64;
+        let mut second_byte = [0u64; 4];
+        let mut last_byte = [0u64; 4];
+        let mut has_empty = false;
+        let mut groups_by_ordinal = Vec::with_capacity(building.len());
+        for (ordinal, (term, groups)) in building.into_iter().enumerate() {
+            len_mask |= 1u64 << term.len().min(63);
+            match Self::probe_bytes(&term) {
+                Some((a, z)) => {
+                    second_byte[a as usize >> 6] |= 1u64 << (a & 63);
+                    last_byte[z as usize >> 6] |= 1u64 << (z & 63);
+                }
+                None => has_empty = true,
+            }
+            terms.push(term.clone());
+            groups_by_ordinal.push(groups);
+            ordinals.insert(term, ordinal as u32);
+        }
+        PreparedQueryGroups {
+            ordinals,
+            len_mask,
+            second_byte,
+            last_byte,
+            has_empty,
+            groups_by_ordinal,
+            terms,
             group_count,
             typed: Vec::new(),
-        };
-        map.ordinals.reserve(building.len());
-        for (term, groups) in building {
-            map.push(term, groups);
         }
-        map
-    }
-
-    /// A new term, with the next ordinal.
-    fn push(&mut self, term: MatchedTerm, groups: Vec<usize>) {
-        self.len_mask |= 1u64 << term.len().min(63);
-        match Self::probe_bytes(&term) {
-            Some((a, z)) => {
-                self.second_byte[a as usize >> 6] |= 1u64 << (a & 63);
-                self.last_byte[z as usize >> 6] |= 1u64 << (z & 63);
-            }
-            None => self.has_empty = true,
-        }
-        self.ordinals.insert(term.clone(), self.terms.len() as u32);
-        self.terms.push(term);
-        self.groups_by_ordinal.push(groups);
-    }
-
-    /// Puts `term` in `groups` too, whether or not the map has it; the ordinals of the others stay.
-    pub(crate) fn add(&mut self, term: &MatchedTerm, groups: impl Iterator<Item = usize>) {
-        let ordinal = match self.ordinals.get(term.as_str()) {
-            Some(&ordinal) => ordinal as usize,
-            None => {
-                self.push(term.clone(), Vec::new());
-                self.terms.len() - 1
-            }
-        };
-        let held = &mut self.groups_by_ordinal[ordinal];
-        held.extend(groups);
-        held.sort_unstable();
-        held.dedup();
     }
 
     /// Tells which terms are the query's words as typed: `words[g]` are group
@@ -2844,21 +2830,13 @@ impl PreparedQueryGroups {
 
     /// [`parts`](Self::parts) read back; None when they are not a map this
     /// type makes (a term twice, a group out of order or range, a group with
-    /// no term, which also bounds `group_count` by the data). `open`: the
-    /// groups whose terms the texts give (they may have none yet).
-    pub(crate) fn from_parts(
-        terms: Vec<PreparedTermParts>,
-        group_count: usize,
-        open: impl ExactSizeIterator<Item = usize>,
-    ) -> Option<PreparedQueryGroups> {
+    /// no term, which also bounds `group_count` by the data).
+    pub(crate) fn from_parts(terms: Vec<PreparedTermParts>, group_count: usize) -> Option<PreparedQueryGroups> {
         let memberships: usize = terms.iter().map(|t| t.groups.len()).sum();
-        if group_count > memberships + open.len() {
+        if group_count > memberships {
             return None;
         }
         let mut held = vec![false; group_count];
-        for group in open {
-            *held.get_mut(group)? = true;
-        }
         let mut typed = Vec::with_capacity(terms.len());
         let mut building = Vec::with_capacity(terms.len());
         for t in terms {
@@ -3079,9 +3057,6 @@ pub struct SnippetSession {
     /// the pattern decides each hit on its text (the hits are candidates)
     /// and marks every match; the matchers are unused.
     pub(crate) line: Option<LineSearch>,
-    /// The regex words the texts decide (`crate::search::_text_words`): each
-    /// locate or count call first adds the words of its texts to the matchers.
-    pub(crate) text_words: Option<crate::search::_text_words::TextWords>,
 }
 
 /// The line pattern of a line-regex search and the term its marks name.
@@ -3576,7 +3551,6 @@ impl SnippetSession {
             word_span: false,
             word_windows: false,
             line: Some(line),
-            text_words: None,
         }
     }
 
@@ -3605,7 +3579,6 @@ impl SnippetSession {
             return self.line_snippets(&[text], None).ok().and_then(|mut v| v.pop().flatten());
         }
         let next = next.filter(|_| self.cross_line);
-        self.read_words(&[(text, next)]).ok()?;
         let (i, s) = locate_with(&self.matchers, &self.negative, &mut self.locator, (text, next))?;
         Some(self.number_marks(i, s))
     }
@@ -3637,7 +3610,6 @@ impl SnippetSession {
         } else {
             texts.iter().map(|&(t, _)| (t, None)).collect()
         };
-        self.read_words(&items)?;
         let located = self.run_many(&items, locate_with)?;
         Ok(located
             .into_iter()
@@ -3660,7 +3632,6 @@ impl SnippetSession {
         }
         // Snippets with marks still holding the query's term ORDINALS.
         let items: Vec<HitText<'_>> = texts.iter().map(|&t| (t, None)).collect();
-        self.read_words(&items)?;
         let located = self.run_many(&items, locate_with)?;
         // Ordinals -> search-wide term ids, in document order (deterministic).
         Ok(located
@@ -4018,7 +3989,6 @@ impl SnippetSession {
         } else {
             texts.iter().map(|&(t, _)| (t, None)).collect()
         };
-        self.read_words(&items)?;
         self.run_many(&items, |m, n, l, t| {
             // only whether it passes: no window's words are gathered
             l.set_window_terms(false);

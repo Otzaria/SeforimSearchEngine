@@ -88,7 +88,7 @@ class StaleResumeException extends SeforimEngineException {
 /// The C ABI version this package was built for: the native library's
 /// `se_abi_version()` must return exactly this (`SE_ABI_VERSION` (engine/src/ffi.rs);
 /// `dev/release/check_sync.py` keeps the two in sync).
-const int seforimAbiVersion = 98;
+const int seforimAbiVersion = 99;
 
 /// Thrown at load when the native library's C ABI version is not the one
 /// this package was built for.
@@ -292,6 +292,19 @@ final class SeforimNative {
         lineRegexFind = lib.lookupFunction<Pointer<Utf8> Function(Pointer<Void>, Pointer<Uint8>, Size),
             Pointer<Utf8> Function(Pointer<Void>, Pointer<Uint8>, int)>('se_line_regex_find'),
         lineRegexFinalizer = NativeFinalizer(lib.lookup<NativeFunction<_CloseC>>('se_line_regex_free').cast()),
+        bookRegexOpen = lib.lookupFunction<
+            Pointer<Void> Function(Pointer<Void>, Pointer<Uint8>, Size, Pointer<Void>),
+            Pointer<Void> Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Void>)>('se_book_regex_open'),
+        bookRegexWanted = lib.lookupFunction<Int64 Function(Pointer<Void>, Pointer<Uint64>, Size),
+            int Function(Pointer<Void>, Pointer<Uint64>, int)>('se_book_regex_wanted'),
+        bookRegexAddTexts = lib.lookupFunction<
+            Int32 Function(Pointer<Void>, Pointer<Uint64>, Pointer<Pointer<Uint8>>, Pointer<Size>, Size),
+            int Function(Pointer<Void>, Pointer<Uint64>, Pointer<Pointer<Uint8>>, Pointer<Size>, int)>(
+            'se_book_regex_add_texts'),
+        bookRegexRequest = lib.lookupFunction<Pointer<Utf8> Function(Pointer<Void>),
+            Pointer<Utf8> Function(Pointer<Void>)>('se_book_regex_request'),
+        bookRegexFree = lib.lookupFunction<_CloseC, _CloseD>('se_book_regex_free'),
+        bookRegexFinalizer = NativeFinalizer(lib.lookup<NativeFunction<_CloseC>>('se_book_regex_free').cast()),
         countNeedsText = lib.lookupFunction<Int32 Function(Pointer<Void>), int Function(Pointer<Void>)>(
             'se_search_count_needs_text'),
         countBatch = lib.lookupFunction<
@@ -393,6 +406,12 @@ final class SeforimNative {
   final Pointer<Void> Function(Pointer<Uint8>, int) lineRegexOpen;
   final Pointer<Utf8> Function(Pointer<Void>, Pointer<Uint8>, int) lineRegexFind;
   final NativeFinalizer lineRegexFinalizer;
+  final Pointer<Void> Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Void>) bookRegexOpen;
+  final int Function(Pointer<Void>, Pointer<Uint64>, int) bookRegexWanted;
+  final int Function(Pointer<Void>, Pointer<Uint64>, Pointer<Pointer<Uint8>>, Pointer<Size>, int) bookRegexAddTexts;
+  final Pointer<Utf8> Function(Pointer<Void>) bookRegexRequest;
+  final void Function(Pointer<Void>) bookRegexFree;
+  final NativeFinalizer bookRegexFinalizer;
   final int Function(Pointer<Void>) countNeedsText;
   final int Function(Pointer<Void>, Pointer<Pointer<Uint8>>, Pointer<Size>, int) countBatch;
   final int Function(Pointer<Void>, Pointer<Pointer<Uint8>>, Pointer<Size>, int, Pointer<Uint8>) countBatchPassing;
