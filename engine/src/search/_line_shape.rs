@@ -50,8 +50,10 @@
 //! ([`Shape::across_parts`]).
 
 use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
+use tantivy::postings::Postings;
+use tantivy::DocSet;
 
-use crate::search::_doc_union::DocUnion;
+use crate::search::_doc_union::{DocUnion, TermLists};
 use crate::tokenizer::character_classifier::{is_quote, is_transparent, is_word_char, is_word_mark};
 use crate::tokenizer::html_tokenizer::LINE_PART_BREAK;
 
@@ -790,28 +792,45 @@ pub struct ShapeQuery {
 
 impl tantivy::query::Query for ShapeQuery {
     fn weight(&self, _: tantivy::query::EnableScoring<'_>) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
-        Ok(Box::new(self.clone()))
+        Ok(Box::new(ShapeWeight { query: self.clone(), lists: tantivy::query::SharedTermLists::default() }))
     }
 }
 
-impl tantivy::query::Weight for ShapeQuery {
-    fn scorer(&self, reader: &tantivy::SegmentReader, _boost: tantivy::Score) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
+struct ShapeWeight {
+    query: ShapeQuery,
+    /// Each atom's, shared by a segment's scorers (one per doc range).
+    lists: tantivy::query::SharedTermLists,
+}
+
+impl ShapeQuery {
+    /// Each atom's posting lists in one segment. None: an atom has no term there.
+    fn open_lists(&self, reader: &tantivy::SegmentReader) -> tantivy::Result<Option<Vec<TermLists>>> {
         let inverted = reader.inverted_index(self.field)?;
-        let mut unions = Vec::with_capacity(self.terms.len());
+        let mut atoms = Vec::with_capacity(self.terms.len());
         for terms in &self.terms {
-            let mut postings = Vec::new();
+            let mut infos = Vec::with_capacity(terms.len());
             for t in terms {
-                if let Some(info) = inverted.terms().get(t)? {
-                    postings.push(inverted.read_postings_from_terminfo(&info, tantivy::schema::IndexRecordOption::WithFreqsAndPositions)?);
-                }
+                infos.extend(inverted.terms().get(t)?);
             }
-            if postings.is_empty() {
-                return Ok(Box::new(tantivy::query::EmptyScorer));
+            if infos.is_empty() {
+                return Ok(None);
             }
-            unions.push(DocUnion::new(postings).expect("postings checked not empty"));
+            let option = tantivy::schema::IndexRecordOption::WithFreqsAndPositions;
+            atoms.push(TermLists::open(&inverted, &infos, option, reader.max_doc())?);
         }
-        let line_last = match &self.line_last {
-            Some(name) if self.shape.end_slack.is_some() => reader.fast_fields().u64(name).ok(),
+        Ok(Some(atoms))
+    }
+}
+
+impl tantivy::query::Weight for ShapeWeight {
+    fn scorer(&self, reader: &tantivy::SegmentReader, _boost: tantivy::Score) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
+        let query = &self.query;
+        let Some(lists) = self.lists.get_or_open(reader.segment_id(), || query.open_lists(reader))? else {
+            return Ok(Box::new(tantivy::query::EmptyScorer));
+        };
+        let unions: Vec<DocUnion> = lists.into_iter().map(DocUnion::new).collect();
+        let line_last = match &query.line_last {
+            Some(name) if query.shape.end_slack.is_some() => reader.fast_fields().u64(name).ok(),
             _ => None,
         };
         // the rarest atom leads the intersection
@@ -820,7 +839,7 @@ impl tantivy::query::Weight for ShapeQuery {
         let mut scorer = ShapeScorer {
             unions,
             lead,
-            shape: self.shape.clone(),
+            shape: query.shape.clone(),
             line_last,
             positions: Vec::new(),
             doc: 0,
@@ -976,7 +995,7 @@ impl ShapeScorer {
     }
 }
 
-impl tantivy::DocSet for ShapeScorer {
+impl DocSet for ShapeScorer {
     fn advance(&mut self) -> tantivy::DocId {
         if self.doc == tantivy::TERMINATED {
             return self.doc;

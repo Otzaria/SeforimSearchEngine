@@ -140,6 +140,10 @@ pub(crate) fn collect_segment(
         Some(scorer) => scorer,
         None => pool.install(|| weight.scorer(segment, 1.0))?,
     };
+    if first.doc() == tantivy::TERMINATED {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let _lists = held_lists(weight, segment, ranges.len())?;
     let first = std::sync::Mutex::new(Some(first));
     let range = |i: usize, (lo, hi, docs): &ScanPart| -> Result<(Vec<PlacedHit>, Vec<DocId>)> {
         let (lo, hi) = (*lo, *hi);
@@ -179,6 +183,13 @@ pub(crate) fn collect_segment(
         docs.extend(d);
     }
     Ok((hits, docs))
+}
+
+/// A scorer that is not read, for a segment read in `parts` parts: the scorers of a segment share
+/// its posting lists as long as one of them holds them, and the parts may run one after the other.
+/// (To be built while the first scorer is there; None: one part.)
+fn held_lists(weight: &dyn tantivy::query::Weight, segment: &SegmentReader, parts: usize) -> Result<Option<Box<dyn tantivy::query::Scorer>>> {
+    Ok(if parts > 1 { Some(weight.scorer(segment, 1.0)?) } else { None })
 }
 
 /// A part of a segment's scan: `[lo, hi)` and, for a search limited to some docs, the ranges of
@@ -1490,6 +1501,69 @@ impl SpanTermSource for AnySource {
         }
         Ok(all)
     }
+
+    fn report_terms(&self, reader: &SegmentReader) -> tantivy::Result<bool> {
+        let mut any = false;
+        for source in &self.0 {
+            any |= source.report_terms(reader)?;
+        }
+        Ok(any)
+    }
+}
+
+/// The lines holding a word of a slot of several alternatives (a ktiv word has up to 40 spellings,
+/// each walked on its own): one union of all their terms, each term's postings opened once. (A
+/// boolean query of the alternatives opens a union for each, on every thread.)
+#[derive(Clone)]
+struct AnyQuery {
+    field: tantivy::schema::Field,
+    source: Arc<dyn SpanTermSource>,
+}
+
+impl std::fmt::Debug for AnyQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyQuery").field("field", &self.field).finish_non_exhaustive()
+    }
+}
+
+impl Query for AnyQuery {
+    fn weight(&self, _: tantivy::query::EnableScoring<'_>) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
+        Ok(Box::new(AnyWeight { query: self.clone(), lists: Default::default() }))
+    }
+}
+
+struct AnyWeight {
+    query: AnyQuery,
+    /// Shared by a segment's scorers (one per doc range).
+    lists: tantivy::query::SharedTermLists,
+}
+
+impl tantivy::query::Weight for AnyWeight {
+    fn collect_matched_terms(&self, reader: &SegmentReader) -> tantivy::Result<()> {
+        self.query.source.report_terms(reader)?;
+        Ok(())
+    }
+
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
+        let AnyQuery { field, source } = &self.query;
+        // every scorer reports the terms (a sink may have been drained since)
+        if !source.report_terms(reader)? {
+            return Ok(Box::new(tantivy::query::EmptyScorer));
+        }
+        let lists = self.lists.get_or_open(reader.segment_id(), || -> tantivy::Result<_> {
+            let infos = source.match_term_infos(reader)?;
+            let option = tantivy::schema::IndexRecordOption::Basic;
+            let inverted = reader.inverted_index(*field)?;
+            Ok(Some(vec![tantivy::query::TermLists::open(&inverted, &infos, option, reader.max_doc())?]))
+        })?;
+        let lists = lists.into_iter().flatten().next().expect("one word's lists");
+        Ok(Box::new(tantivy::query::ConstScorer::new(tantivy::query::DocUnion::scanning(lists), boost)))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<tantivy::query::Explanation> {
+        let found = self.scorer(reader, 1.0)?.seek(doc) == doc;
+        Ok(tantivy::query::Explanation::new("AnyQuery", f32::from(u8::from(found))))
+    }
 }
 
 /// What every walk of one search shares: the FM sidecar (leading `*`,
@@ -1656,7 +1730,7 @@ impl LineIndex {
         } else {
             (OrderGroups::from([self.scope_group(searcher, scope)?]), Vec::new())
         };
-        let scan = streamed_hits::Scan { weight: weight.clone(), segments: segments.to_vec(), collector: collector.clone(), starts, first };
+        let scan = streamed_hits::Scan::new(weight.clone(), segments.to_vec(), collector.clone(), starts, first);
         Ok(streamed_hits::Source::groups(scan, groups, generations, None))
     }
 
@@ -2221,19 +2295,10 @@ impl LineIndex {
                 self.group_query(group, sink, searcher, walk)?
             }
             GroupSpec::Capped { group, cap } => self.group_query(group, sink, searcher, Walk { cap: *cap, ..walk })?,
-            GroupSpec::Any { alternatives } => {
-                let mut parts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-                for a in alternatives {
-                    if let Some(q) = self.group_query(a, sink, searcher, walk)? {
-                        parts.push((Occur::Should, q));
-                    }
-                }
-                match parts.len() {
-                    0 => None,
-                    1 => parts.into_iter().next().map(|(_, q)| q),
-                    _ => Some(Box::new(BooleanQuery::new(parts))),
-                }
-            }
+            // one list of docs for the word, not one per alternative (issue #75)
+            GroupSpec::Any { .. } => self
+                .group_slot(group, sink, searcher, walk)?
+                .map(|source| Box::new(AnyQuery { field: self.fields.text, source }) as Box<dyn Query>),
             _ => self.leaf(group, sink, searcher, walk)?.map(Leaf::query),
         })
     }
@@ -3960,17 +4025,13 @@ impl LineIndex {
                     if timing {
                         eprintln!("  [timing] relevance by groups, every hit {score}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
                     }
-                    let scan = streamed_hits::Scan {
-                        weight: weight.clone(),
-                        segments: vec![segment],
-                        collector: collector.clone(),
-                        starts: vec![start],
-                        first: vec![Some(first_scorer)],
-                    };
+                    let scan = streamed_hits::Scan::new(weight.clone(), vec![segment], collector.clone(), vec![start], vec![Some(first_scorer)]);
                     let source = streamed_hits::Source::groups(scan, groups, Vec::new(), Some(score));
                     return Ok(self.stream_result(session, source, true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
                 }
                 let mut first_scorer = Some(first_scorer);
+                // not read before the collect of every hit: it holds the posting lists until then
+                let mut collect_scorer = None;
                 let main = order::main_weights(&searcher, &plan)?;
                 if let Some((main, bound)) = main.and_then(|w| order::score_bound(&plan, &w).map(|b| (w, b))) {
                     // the first places by a bounded scan of each group's first hits in catalog
@@ -3989,6 +4050,9 @@ impl LineIndex {
                                 Some(s) => s,
                                 None => crate::search::searcher::pool::search_pool().install(|| weight.scorer(&segment, 1.0))?,
                             };
+                            if collect_scorer.is_none() {
+                                collect_scorer = Some(weight.scorer(&segment, 1.0)?);
+                            }
                             let mut source = streamed_hits::Source::scan(child, scorer, &segment, 0, start, group.ranges[0].clone());
                             let (batch, whole) = source.next(budget, cancel.as_ref())?;
                             let keys = batch.docs.iter().map(|&(_, s, d)| (s, d)).collect();
@@ -4019,7 +4083,7 @@ impl LineIndex {
                         };
                         let (weight, collector, docs) = (weight.clone(), collector.clone(), read_docs[0].clone());
                         let rest = move |cancel: Option<&CancelToken>| -> Result<streamed_hits::Source> {
-                            let (hits, docs) = collect_segment(weight.as_ref(), &segment, 0, &collector, start, docs.as_deref(), cancel, None)?;
+                            let (hits, docs) = collect_segment(weight.as_ref(), &segment, 0, &collector, start, docs.as_deref(), cancel, collect_scorer)?;
                             let keys: Vec<(u32, DocId)> = docs.into_iter().map(|d| (0, d)).collect();
                             let docs = hits.iter().zip(&keys).map(|(h, &(s, d))| (h.line_id, s, d)).collect();
                             let (ranks, scores) = order::PendingScores { keys, cancel: cancel.cloned(), ..pending }.run(&hits)?;
@@ -4041,7 +4105,7 @@ impl LineIndex {
                     start,
                     read_docs[0].as_deref(),
                     cancel.as_ref(),
-                    first_scorer,
+                    first_scorer.or(collect_scorer),
                 )?;
                 keys = docs.into_iter().map(|doc| (0, doc)).collect();
                 hits = got;
@@ -4184,7 +4248,12 @@ impl LineIndex {
             }
             let ranges = scan_parts(start, segment.max_doc(), read_docs[ord].as_deref());
             // the first scorer built before the fan-out: a capped walk's term set is computed once
-            let first = std::sync::Mutex::new(Some(pool.install(|| weight.scorer(segment, 1.0))?));
+            let first = pool.install(|| weight.scorer(segment, 1.0))?;
+            if first.doc() == tantivy::TERMINATED {
+                continue;
+            }
+            let _lists = held_lists(weight, segment, ranges.len())?;
+            let first = std::sync::Mutex::new(Some(first));
             let count_range = |i: usize, (lo, hi, docs): &ScanPart| -> Result<std::collections::HashMap<u64, u64>> {
                 let (lo, hi) = (*lo, *hi);
                 let mut child = collector.for_segment(ord as SegmentOrdinal, segment)?;
@@ -4456,7 +4525,7 @@ use std::sync::Arc;
 
 use crate::search::_cross_line::{CrossIndex, CrossInput, CrossMatcher, CrossRule};
 use crate::search::snippets::from_positions::{DocKey, PositionSource};
-use crate::search::searcher::{CancelToken, OrderGroup, PlacedHit, PlacedSegmentCollector};
+use crate::search::searcher::{CancelToken, OrderGroup, OrderGroups, PlacedHit, PlacedSegmentCollector};
 use crate::search::snippets::session::{decide_tokenized, HitWindows, Matcher, NegativeFilter, TermMaps};
 use crate::{Error, Result};
 
@@ -4666,23 +4735,52 @@ pub(crate) struct Scan {
     pub starts: Vec<DocId>,
     /// The scorer the walks ran in, for the first group that reads the segment.
     pub first: Vec<Option<Box<dyn Scorer>>>,
+    /// A scorer that is not read, from the first group that reads the segment until the last one
+    /// that does: it holds the posting lists, which the groups' scorers share.
+    held: Vec<Option<Box<dyn Scorer>>>,
 }
 
 impl Scan {
-    /// The group's scan, in catalog order; a segment it has no doc in is not opened.
-    fn group(&mut self, group: &OrderGroup) -> Result<Source> {
+    pub(crate) fn new(
+        weight: Arc<dyn tantivy::query::Weight>,
+        segments: Vec<SegmentReader>,
+        collector: crate::search::searcher::PlacedCollector,
+        starts: Vec<DocId>,
+        first: Vec<Option<Box<dyn Scorer>>>,
+    ) -> Scan {
+        let held = segments.iter().map(|_| None).collect();
+        Scan { weight, segments, collector, starts, first, held }
+    }
+
+    /// The group's scan, in catalog order; a segment it has no doc in is not opened. `later`: the
+    /// groups after it.
+    fn group(&mut self, group: &OrderGroup, later: &OrderGroups) -> Result<Source> {
+        let reads = |group: &OrderGroup, ord: usize| group.ranges[ord].as_ref().is_none_or(|ranges| !ranges.is_empty());
         let collector = crate::search::searcher::PlacedCollector { scope: group.scan.clone(), ..self.collector.clone() };
         let mut parts = Vec::new();
         for (ord, segment) in self.segments.iter().enumerate() {
-            let ranges = group.ranges[ord].clone();
-            if ranges.as_ref().is_some_and(Vec::is_empty) {
+            let again = later.iter().any(|group| reads(group, ord));
+            if !reads(group, ord) {
+                if !again {
+                    (self.first[ord], self.held[ord]) = (None, None);
+                }
                 continue;
             }
+            // (no hit in the segment)
+            if self.held[ord].as_ref().is_some_and(|scorer| scorer.doc() == TERMINATED) {
+                continue;
+            }
+            let ranges = group.ranges[ord].clone();
             let child = tantivy::collector::Collector::for_segment(&collector, ord as u32, segment)?;
             let scorer = match self.first[ord].take() {
                 Some(scorer) => scorer,
                 None => crate::search::searcher::pool::search_pool().install(|| self.weight.scorer(segment, 1.0))?,
             };
+            if !again {
+                self.held[ord] = None;
+            } else if self.held[ord].is_none() {
+                self.held[ord] = Some(self.weight.scorer(segment, 1.0)?);
+            }
             parts.push(Source::scan(child, scorer, segment, ord as u32, self.starts[ord], ranges));
         }
         if parts.len() == 1 {
@@ -4756,7 +4854,7 @@ impl Source {
                         let scores = score.map(|_| Vec::new());
                         return Ok((Batch { hits: Vec::new(), docs: Vec::new(), scores, windows: None }, true));
                     };
-                    let mut source = scan.group(&group)?;
+                    let mut source = scan.group(&group, groups)?;
                     if let Some(run) = cross.as_mut() {
                         run.enter(&group);
                     }

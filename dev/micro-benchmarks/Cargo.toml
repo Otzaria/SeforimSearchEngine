@@ -22,6 +22,10 @@ name = "search_stages"
 path = "search_stages.rs"
 
 [[example]]
+name = "search_memory"
+path = "search_memory.rs"
+
+[[example]]
 name = "search_cold_start"
 path = "search_cold_start.rs"
 

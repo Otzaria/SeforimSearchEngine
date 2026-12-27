@@ -63,16 +63,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{atomic::AtomicU64, Arc};
 
-use crate::{MatchedTerm, PreparedQueryGroups, Proximity, SlotTerms, SnippetWindowLocator};
+use crate::{PreparedQueryGroups, Proximity, SlotTerms, SnippetWindowLocator};
 use tantivy::columnar::Column;
+use tantivy::postings::Postings;
 use tantivy::query::Weight;
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED};
 
 use crate::index::lines::{LineIndex, PerSegment, LINE_FLAG_LEADING_MARKER, LINE_FLAG_NO_CROSS, LINE_FLAG_TRAILING_MARKER};
 use crate::search::snippets::from_positions::{marked_postings, DocKey, PositionSource, NONE};
+use crate::search::searcher::pool::search_pool;
 use crate::search::searcher::{CancelToken, PlacedHit};
-use crate::search::_doc_union::DocUnion;
+use crate::search::_doc_union::{DocUnion, TermLists};
 use crate::search::_same_section::SectionColumns;
 use crate::{Error, Result};
 
@@ -717,11 +719,6 @@ fn record_option(shape: Shape) -> IndexRecordOption {
     }
 }
 
-/// Opens slot `terms`' union in a segment, shared.
-fn open_shared(inverted: &tantivy::InvertedIndexReader, field: tantivy::schema::Field, terms: &[MatchedTerm], option: IndexRecordOption) -> Result<Option<Shared>> {
-    Ok(DocUnion::open(inverted, field, terms, option)?.map(|u| std::sync::Arc::new(std::sync::Mutex::new(u))))
-}
-
 impl Way {
     fn open(pass: &Pass<'_, '_>, terms: &[SlotTerms], shape: Shape) -> Result<Way> {
         let k = shape.k;
@@ -736,13 +733,15 @@ impl Way {
                 opened.push(None);
                 continue;
             }
-            let inverted = segment.inverted_index(pass.ix.text)?;
             let mut left = Vec::with_capacity(k);
             let mut right = Vec::with_capacity(k);
             for (s, t) in terms.iter().enumerate() {
+                // both sides read the slot's one set of posting lists
+                let lists = search_pool().install(|| TermLists::of_terms(segment, pass.ix.text, t, option))?.map(Arc::new);
+                let side = || lists.clone().map(|lists| -> Shared { Arc::new(std::sync::Mutex::new(DocUnion::new(lists))) });
                 // in order slot 0 is never on L + 1 and the last slot never on L
-                left.push(if shape.ordered && s == k - 1 { None } else { open_shared(&inverted, pass.ix.text, t, option)? });
-                right.push(if shape.ordered && s == 0 { None } else { open_shared(&inverted, pass.ix.text, t, option)? });
+                left.push(if shape.ordered && s == k - 1 { None } else { side() });
+                right.push(if shape.ordered && s == 0 { None } else { side() });
                 size[s] += left[s].as_ref().or(right[s].as_ref()).map_or(0, |u| u64::from(lock(u).docs()));
             }
             opened.push(Some((left, right)));
@@ -1064,10 +1063,9 @@ fn boundary_pairs(pass: &Pass<'_, '_>, boundary: &Boundary, terms: &[SlotTerms],
             None => None,
         };
         let marked_docs: Vec<bool> = docs.iter().map(|&d| marked_at(&mut marked, d)).collect();
-        let inverted = segment.inverted_index(pass.ix.text)?;
         for (s, t) in terms.iter().enumerate() {
             check(pass.input.cancel)?;
-            let Some(mut u) = DocUnion::open(&inverted, pass.ix.text, t, option)? else { continue };
+            let Some(mut u) = search_pool().install(|| DocUnion::open(segment, pass.ix.text, t, option))? else { continue };
             for (i, &d) in docs.iter().enumerate() {
                 if !marked_docs[i] || u.seek(d) != d {
                     continue;

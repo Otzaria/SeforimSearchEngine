@@ -637,7 +637,7 @@ most in `src/query/` and `src/termdict/`; the indexer (re-ordered merges
 `merge_with`, low-priority worker and merge threads, `skip_identity_remap`),
 the reader (page warmers) and the directory are changed too (`engine/tantivy/CHANGELOG.md`
 lists every change). Opt-in, except three that are on by default: every
-`AutomatonWeight` scorer reads its terms' postings as a windowed union (`WindowedTermUnion`,
+`AutomatonWeight` scorer reads its terms' postings as a windowed union (`DocUnion`,
 the same docs, less work), an index writer skips the doc id remap of a segment whose
 documents arrived in sort order (`skip_identity_remap`, default true; same segment), and
 `wait_merging_threads` returns the error of a merge the merge policy started that failed.
@@ -733,15 +733,40 @@ is clean, and CHANGELOG.md has the entry.
      position can fill several slots (a repeated word, overlapping walks).
    - The ordered check is a linear forward sweep per slot (every position
      where a valid chain can end), no backtracking.
-   - *Reads as far as asked* (`query/union/positioned_union.rs`,
-     `PositionedTermUnion`, also behind `RegexPhraseQuery`): a slot's docs
-     come from the walks' `WindowedTermUnion`, with a window that holds about
-     one 128-doc block of each longer posting list (2^10 to 2^20 docs), so a
-     seek past the window reads about one block per list and nothing in
-     between, and a full pass reads each list once. Terms in fewer than 128
-     docs are one block, read when the scorer is built. Which terms hold a doc, and
-     their positions, is asked only for docs that hold every slot, through a
-     `DocUnion` (min-heap: only the terms behind the doc move).
+   - *Reads as far as asked, opens once* (`query/union/`: `TermLists`,
+     `DocUnion`; also behind the walks' scorers, `RegexPhraseQuery` and the
+     engine's relevance order, cross-line pass and line regex shapes). A
+     search reads a segment on several threads, each with its own cursors
+     (issue #75), so what does not depend on the cursor is held once:
+     - `TermLists`, one per word and segment, shared (`Arc`): the docs of the
+       terms in fewer than 4,096 docs (more in a segment above 8M docs) are
+       decoded when it is opened, each block once, into one set of docs in
+       chunks of 65,536: 2 bytes a doc, or one bit per doc of a chunk that
+       holds more than 4,096. So a word's docs take at most the segment's docs
+       / 8 bytes, and a rare word's next to nothing. Of a term in fewer than
+       128 docs (one block) also which docs it holds, when positions or
+       frequencies are asked, and its positions when first asked. A
+       longer term has only its bytes there (a memory-mapped index: no copy).
+     - `DocUnion`, a cursor: a place of 20 bytes per longer term, no decode
+       buffer per term. Docs are read a window at a time into one bit each; a
+       window holds about one 128-doc block of each longer list (2^10 to 2^18
+       docs; at least 2^16 for a walk's scorer), so a seek past the window reads
+       about one block per list and nothing in between, and a full pass reads
+       each list once. The 32 sparsest lists keep the block they are in; the
+       others share one buffer. Which terms hold a doc, and their positions, is
+       asked only for docs that hold every slot: the longer lists' postings are
+       read a span of docs at a time (about 16 per list, at least 256 in all;
+       128 in all when the docs asked are far apart) and put in doc order.
+     - The scorers hold the lists and the weight only knows them
+       (`SharedTermLists`, weak references): the segment's other scorers take
+       them, and with the last one they are freed. Where a segment is read in
+       parts one after the other (doc ranges, a generation order's or the base
+       books' groups, the relevance order's first places and then all hits),
+       the reader keeps one scorer it does not read until the last part, so
+       each word's lists are opened once.
+     - A slot of several alternatives (`GroupSpec::Any`: a wildcard's ktiv
+       spellings, a host's alternatives) is one union of all their terms, in a
+       plain search too (`searcher.rs`, `AnyQuery`), not one per alternative.
 
 6. **Indexing in the OS background mode, live memory budget** (issue #19;
    `indexer/thread_priority.rs`, `indexer/index_writer.rs`,
@@ -789,8 +814,8 @@ is clean, and CHANGELOG.md has the entry.
      `merge_columnar_replacing`), never held at once. So a reordering merge needs no more
      memory than a plain merge. Other merges are unchanged.
 
-Also small: `get_match_term_infos` honours the cap and the sink. `DocUnion` is public (the engine's
-`search/_doc_union.rs` re-exports it). `PhraseScorer` is public (its constructor already was), so
+Also small: `get_match_term_infos` honours the cap and the sink. `DocUnion` and `TermLists` are public (the engine's
+`search/_doc_union.rs` re-exports them), so is `SharedTermLists`. `PhraseScorer` is public (its constructor already was), so
 the relevance order scores a phrase with tantivy's own BM25 over a union of
 the matched terms per position. `FuzzyTermQuery`'s Debug text is unchanged (the new fields
 are not printed), so upstream's query-parser tests stay as they are.
@@ -1091,9 +1116,7 @@ way: every query, collector and statistic sees one index with more segments.
     within as many of the line's last content word (`line_last`, already in the index);
     alternation is an OR, a repetition's further copies and optional parts widen gaps, an
     atom naming too much is dropped and the gaps around it add up. `ShapeQuery` checks a
-    chain on the atoms' positional postings (an atom's terms as a union: the spellings holding at
-    least an eighth of its docs asked directly, the rest a min-heap, so an open atom of hundreds of
-    terms moves only the postings behind each step; `$` read first on the last
+    chain on the atoms' positional postings (an atom's terms as one `DocUnion`; `$` read first on the last
     atom, then each atom's positions only when the chain gets to it); a stretch that can hold no
     separator or quote (`[א-ת]+`) counts as one word at most; a lone atom with no edge bound
     reads no positions (the word clauses already ask for it); a word clause the chains imply
@@ -2670,6 +2693,15 @@ stay available):
 - Search pool (`engine/src/search/searcher.rs`, section `pool`): one normal-priority
   thread per core for a search batch's text work (issue #24). No indexing-side code
   is parallel (the FM sidecar build is single-threaded and runs at normal priority, above).
+- Memory of a search that expands words (issue #75): every range of a segment reads with
+  its own cursors over posting lists opened once per word and segment (`TermLists`), in the
+  scan, the count, the section scope and the relevance scores (`search/order.rs`, `PartLists`),
+  so a thread adds no decoder per matched term and nothing of the segment's size: about 20 bytes per
+  term in 4,096 lines or more, and, where positions are read, about 400 per term in 128 or more. A phrase's words keep the size hint of their most frequent term (`PhraseWord`): with a
+  slop, the order it gives them decides the count of occurrences, i.e. the score. Checked by
+  `dev/engine-tests/search_memory.rs` (what one cursor holds, on any machine; the heap with one
+  thread against several; many words of many spellings); measured on an
+  index by `cargo run --release -p micro-benchmarks --example search_memory -- <index> [threads]`.
 - Micro benchmark: `cargo run --release -p micro-benchmarks --example
   throttle -- [lines] [rounds]` (auto vs fixed, watcher
   overhead, simulated pressure).

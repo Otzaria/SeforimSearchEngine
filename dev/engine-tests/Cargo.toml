@@ -52,6 +52,11 @@ path = "all_matches.rs"
 name = "book_update_atomicity"
 path = "book_update_atomicity.rs"
 
+# In its own program: it counts the heap with an allocator of its own.
+[[test]]
+name = "search_memory"
+path = "search_memory.rs"
+
 [[test]]
 name = "otzaria_cases"
 path = "otzaria_cases.rs"

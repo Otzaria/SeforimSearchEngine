@@ -40,6 +40,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use tantivy::columnar::Column;
@@ -355,12 +356,20 @@ impl SectionWalk<'_> {
         let pool = search_pool();
         let threads = pool.current_num_threads().max(1);
         // the first part of a segment takes the scorer already built
-        let mut tasks: Vec<(usize, DocRanges, Option<Box<dyn Scorer>>)> = Vec::new();
+        type Task = (usize, DocRanges, Option<Box<dyn Scorer>>, Option<Arc<Mutex<Box<dyn Scorer>>>>);
+        let mut tasks: Vec<Task> = Vec::new();
         for (s, scorer) in scorers.into_iter().enumerate() {
+            let parts = parts_of(&self.ranges[s], threads * 2);
+            // a scorer that is not read: it holds the posting lists the parts' scorers share until
+            // the last of the parts is done
+            let held = match parts.len() {
+                0 | 1 => None,
+                _ => Some(Arc::new(Mutex::new(weight.scorer(&segments[s], 1.0)?))),
+            };
             let mut scorer = Some(scorer);
-            tasks.extend(parts_of(&self.ranges[s], threads * 2).into_iter().map(|ranges| (s, ranges, scorer.take())));
+            tasks.extend(parts.into_iter().map(|ranges| (s, ranges, scorer.take(), held.clone())));
         }
-        let one = |(s, ranges, scorer): (usize, DocRanges, Option<Box<dyn Scorer>>)| -> Result<Part> {
+        let one = |(s, ranges, scorer, _held): Task| -> Result<Part> {
             check(self.cancel)?;
             let segment = &segments[s];
             let column = SectionColumns::open(segment, self.field)?;
