@@ -1875,6 +1875,77 @@
    ]
   },
   {
+   "id": "regex-book",
+   "name": "Regex in one book: the largest, and a small one",
+   "queries": [
+    {
+     "id": "regex-book-word-big",
+     "tier": "common",
+     "dart": [
+      "--mode",
+      "exact",
+      "--books",
+      "top:1",
+      "/[א-ת]{5}/"
+     ],
+     "cs": null,
+     "otz": null
+    },
+    {
+     "id": "regex-book-word-small",
+     "tier": "common",
+     "dart": [
+      "--mode",
+      "exact",
+      "--books",
+      "1",
+      "/[א-ת]{5}/"
+     ],
+     "cs": null,
+     "otz": null
+    },
+    {
+     "id": "regex-book-words-small",
+     "tier": "medium",
+     "dart": [
+      "--mode",
+      "exact",
+      "--books",
+      "1",
+      "/[א-ת]+ש [א-ת]{4}/"
+     ],
+     "cs": null,
+     "otz": null
+    },
+    {
+     "id": "regex-book-line-big",
+     "tier": "common",
+     "dart": [
+      "--mode",
+      "exact",
+      "--books",
+      "top:1",
+      "/[א-ת]+ש אמר/"
+     ],
+     "cs": null,
+     "otz": null
+    },
+    {
+     "id": "regex-book-line-small",
+     "tier": "common",
+     "dart": [
+      "--mode",
+      "exact",
+      "--books",
+      "1",
+      "/^[א-ת]{4} [א-ת]+ש/"
+     ],
+     "cs": null,
+     "otz": null
+    }
+   ]
+  },
+  {
    "id": "relevance",
    "name": "Relevance order",
    "queries": [
