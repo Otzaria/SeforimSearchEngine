@@ -82,6 +82,11 @@ class LineRead {
   final Object? error;
 }
 
+/// The most line ids one statement of [SeforimSqlDb] asks for (SQLite's
+/// bound-parameter limit may be 999). A read of many lines asks for a multiple
+/// of it, so no statement is left with a few.
+const int linesPerStatement = 500;
+
 /// Read-only access to seforim.db over a host connection: schema probe,
 /// content decoding, catalog order and the line feed.
 ///
@@ -335,10 +340,10 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
     }
   }
 
-  /// [ids] in chunks of at most 900 (under SQLite's bound-parameter limit).
+  /// [ids] in chunks of at most [linesPerStatement].
   static Iterable<List<int>> _chunks(List<int> ids) sync* {
-    for (var i = 0; i < ids.length; i += 900) {
-      yield ids.sublist(i, i + 900 > ids.length ? ids.length : i + 900);
+    for (var i = 0; i < ids.length; i += linesPerStatement) {
+      yield ids.sublist(i, i + linesPerStatement > ids.length ? ids.length : i + linesPerStatement);
     }
   }
 
@@ -832,8 +837,7 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
     final out = _noteTexts(all.where(isVirtualId), strict);
     final list = [for (final id in all) if (!isVirtualId(id)) id];
     final table = splitContent ? 'line_content' : 'line';
-    for (var i = 0; i < list.length; i += 500) {
-      final chunk = list.sublist(i, i + 500 > list.length ? list.length : i + 500);
+    for (final chunk in _chunks(list)) {
       final rs = _select(
           'SELECT id, ${_textCols('content')} FROM $table WHERE id IN (${List.filled(chunk.length, '?').join(',')})',
           chunk);
@@ -857,8 +861,7 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
   Map<int, Uint8List> lineBytes(List<int> ids, Set<int> fallback) {
     final out = <int, Uint8List>{};
     final table = splitContent ? 'line_content' : 'line';
-    for (var i = 0; i < ids.length; i += 500) {
-      final chunk = ids.sublist(i, i + 500 > ids.length ? ids.length : i + 500);
+    for (final chunk in _chunks(ids)) {
       final rs = _select(
           'SELECT id, ${_textCols('content')} FROM $table WHERE id IN (${List.filled(chunk.length, '?').join(',')})', chunk);
       for (final r in rs) {
@@ -1016,7 +1019,7 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
     return out;
   }
 
-  /// heRef of line ids, read in chunks of at most 900 ids inside one read
+  /// heRef of line ids, read in chunks of at most [linesPerStatement] ids inside one read
   /// transaction (one snapshot for every chunk). One that cannot be decoded is empty.
   @override
   Map<int, String> heRefs(Iterable<int> ids) {

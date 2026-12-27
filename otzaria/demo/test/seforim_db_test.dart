@@ -392,7 +392,7 @@ void main() {
     w.execute('CREATE TABLE line (id INTEGER PRIMARY KEY, bookId INTEGER, lineIndex INTEGER, heRef TEXT, tocEntryId INTEGER, content)');
     w.execute('CREATE TABLE line_note (lineId INTEGER NOT NULL, noteIndex INTEGER NOT NULL, charPos INTEGER, '
         'hasMarker INTEGER, body, PRIMARY KEY (lineId, noteIndex)) WITHOUT ROWID');
-    const lines = 2000; // > 2 chunks of 900 source lines
+    const lines = 2000; // four statements of 500 source lines
     w.execute('BEGIN');
     for (var i = 1; i <= lines; i++) {
       w.execute("INSERT INTO line VALUES (?, 1, ?, '', 0, 'x')", [i, i]);

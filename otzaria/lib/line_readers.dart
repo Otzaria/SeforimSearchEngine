@@ -19,8 +19,10 @@ import 'seforim_sql_db.dart';
 import 'session.dart' show LineBatch;
 import 'user_documents.dart';
 
-/// The most lines a reader reads between two looks at whether it is closed.
-const int _linesPerRead = 1024;
+/// The lines of one job of keys: as many as a search asks for in one read (two
+/// statements), so a search's read waits behind another's job no longer than
+/// behind one of its own.
+const int _linesPerRead = 2 * linesPerStatement;
 
 /// The hits whose texts the engine checks next: each hit's line and, for a hit
 /// over two lines, the next one (-1: none). [given]: the texts the caller holds
@@ -176,14 +178,26 @@ final class LineReads {
   Future<LineBatch> lines(LineCheck check) => _ask(_running.turn++ % LineReaders.most, check);
 
   /// The key of each of these library lines (0: no text, or too short), in
-  /// their order. Shared out so that no reader gets less than one read.
-  Future<List<Int64List>> ofLines(Int64List ids) {
-    final parts = (ids.length / _linesPerRead).ceil().clamp(1, LineReaders.most);
-    final size = (ids.length / parts).ceil();
-    return Future.wait([
-      for (var p = 0; p < parts; p++)
-        _ask<Int64List>(p, Int64List.sublistView(ids, min(p * size, ids.length), min((p + 1) * size, ids.length))),
-    ]);
+  /// their order. In jobs of [_linesPerRead], at most two per reader at a time
+  /// (one read, one ready for it): a search's read asked for meanwhile waits
+  /// behind those, not behind all of [ids].
+  Future<List<Int64List>> ofLines(Int64List ids) async {
+    final keys = List.filled((ids.length / _linesPerRead).ceil(), Int64List(0));
+    var next = 0;
+    Future<void> feed(int reader) async {
+      try {
+        while (next < keys.length) {
+          final job = next++, from = job * _linesPerRead;
+          keys[job] = await _ask(reader, ids.sublist(from, min(from + _linesPerRead, ids.length)));
+        }
+      } catch (_) {
+        next = keys.length; // nothing more is asked for
+        rethrow;
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < min(keys.length, 2 * LineReaders.most); i++) feed(i % LineReaders.most)]);
+    return keys;
   }
 
   /// The key of each of these texts (null: 0).
@@ -202,9 +216,9 @@ final class LineReads {
     }
   }
 
-  /// Ends its reads, one underway at its next [_linesPerRead] lines (those
-  /// waiting behind it never start), and the readers when no other search uses
-  /// them; completes when nothing of it runs.
+  /// Ends its reads after the one underway (those waiting behind it never
+  /// start), and the readers when no other search uses them; completes when
+  /// nothing of it runs.
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() {
@@ -291,7 +305,7 @@ void _read((SendPort, SeforimDataSourceOpener) args) {
   final ended = <int>{};
   var last = Future<void>.value();
 
-  Future<Int64List> keys(int reads, Object job) async {
+  Future<Int64List> keys(Object job) async {
     if (job is List<String?>) {
       return Int64List.fromList([for (final t in job) t == null ? 0 : lineDedupHash(t)]);
     }
@@ -306,19 +320,14 @@ void _read((SendPort, SeforimDataSourceOpener) args) {
         break;
       }
     }
-    for (var from = 0; from < at.length && !closed && !ended.contains(reads); from += _linesPerRead) {
-      final part = at.sublist(from, min(from + _linesPerRead, at.length));
-      final texts = await db.lineTexts([for (final i in part) ids[i]]);
-      for (final i in part) {
-        if (texts[ids[i]] case final text?) keys[i] = lineDedupHash(text);
-      }
-      // a turn of the event loop: a close is seen
-      await Future<void>.delayed(Duration.zero);
+    final texts = await db.lineTexts([for (final i in at) ids[i]]);
+    for (final i in at) {
+      if (texts[ids[i]] case final text?) keys[i] = lineDedupHash(text);
     }
     return keys;
   }
 
-  Future<Object> answer(int reads, Object job) async {
+  Future<Object> answer(Object job) async {
     switch (job) {
       case true:
         final db = source ??= open();
@@ -330,7 +339,7 @@ void _read((SendPort, SeforimDataSourceOpener) args) {
       case final LineCheck check:
         return readLines(source!, check);
       default:
-        return keys(reads, job);
+        return keys(job);
     }
   }
 
@@ -367,7 +376,7 @@ void _read((SendPort, SeforimDataSourceOpener) args) {
       if (closed) return;
       final (reads, job) = message as (int, Object);
       try {
-        final value = ended.contains(reads) ? false : await answer(reads, job);
+        final value = ended.contains(reads) ? false : await answer(job);
         tellUnreadable();
         out.send(value);
       } catch (e, st) {

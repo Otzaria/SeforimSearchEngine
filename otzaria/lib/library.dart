@@ -19,7 +19,7 @@ import 'index_builder.dart';
 import 'line_readers.dart';
 import 'note_ids.dart' show isVirtualId;
 import 'note_layout.dart' show LineNote, otzariaNoteLayout;
-import 'seforim_sql_db.dart' show SeforimSqlDb;
+import 'seforim_sql_db.dart' show SeforimSqlDb, linesPerStatement;
 import 'user_documents.dart';
 import 'user_index.dart';
 
@@ -107,7 +107,7 @@ const int _firstChunk = 50;
 
 /// The most hits asked of the engine at once, the most taken over from it at
 /// once, and the most lines whose texts or sections are read at once.
-const int _maxPull = 65536, _maxHitsRead = 8192, _maxTextsRead = 1024;
+const int _maxPull = 65536, _maxHitsRead = 8192, _maxTextsRead = 2 * linesPerStatement;
 
 typedef _HitLines = ({Int64List lines, Int64List? next});
 
@@ -115,8 +115,8 @@ typedef _HitLines = ({Int64List lines, Int64List? next});
 /// so the first screen waits for no other; past these, the [LineReaders] start.
 const int _readHere = 350;
 
-/// The most lines whose texts are read at once for [Grouping.identicalText], off
-/// this isolate: read in the order they are stored, the more the better.
+/// The most lines handed at once to the readers for [Grouping.identicalText]
+/// (they take them in jobs of their own).
 const int _maxKeysRead = 262144;
 
 /// The longest a grouping holds this isolate before it lets others run.
@@ -148,7 +148,7 @@ final class SeforimLibrary {
   /// The index reads lines of parts ([IndexOptions.textParts]): a library
   /// line's text is the line with its notes laid out as Otzaria's
   /// ([withNotes]).
-  bool _textParts = false, _positions = true;
+  bool _textParts = false;
   Map<int, String>? _titles, _allTitles;
   Map<int, String>? _userTitles;
   UserIndex? _user;
@@ -210,7 +210,6 @@ final class SeforimLibrary {
       // lines of parts: every text given back is the line joined with its notes
       final info = await worker.info();
       lib._textParts = info.textParts;
-      lib._positions = info.positions;
       if (info.oldNoteLayout) {
         throw StateError('the index was built with the old appended footnote layout: rebuild it '
             '(needsBuild / buildOrUpdateIndex)');
@@ -1113,13 +1112,16 @@ final class SeforimLibrary {
   /// Exact totals of [options]: all lines and per book id. Those of the same
   /// search ([search]) when it is held or running. Else counted without
   /// collecting the hits ([count]) when the query alone decides them; where the
-  /// texts may (a line regex, two lines, an index without positions), [search]
-  /// runs, once, and is held as any other. Not [HitCounts.exact], and empty, for
-  /// a search the engine declines ([SearchOptions.declineOverCap]).
+  /// texts do (a line regex, two lines, a distance or order on an index without
+  /// positions), [search] runs and is held as any other, so it may take the
+  /// place of the least recently used one ([maxHeldSearches], [maxHeldBytes]),
+  /// and it ends with [SearchEndedError] when the user index or the library
+  /// closes. Not [HitCounts.exact], and empty, for a search the engine declines
+  /// ([SearchOptions.declineOverCap]).
   Future<HitCounts> counts(SearchOptions options, {SearchCancelToken? cancel}) async {
     final request = _requestKey(options);
     final known = _recent.stampOf(request) != null || _running.keys.any((k) => k.$1 == request);
-    if (!known && _positions && !options.crossLine && options.lineRegex == null) {
+    if (!known && !options.crossLine && options.lineRegex == null) {
       final c = await worker.count(options, cancel: cancel);
       if (c.declined) return const HitCounts(0, {}, 0, false);
       if (c.exact) return HitCounts(c.total, c.byBook, c.total, true);

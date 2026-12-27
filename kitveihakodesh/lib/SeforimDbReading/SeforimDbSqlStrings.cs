@@ -21,8 +21,6 @@ namespace KitveiHakodesh.SeforimDbReading
         // ZayitDb queries, kept semantically identical so an index built through Core is
         // byte-for-byte the index the built-in reader would have built.
 
-        internal const string FtsCountLines = "SELECT COUNT(*) FROM line";
-
         internal const string FtsCountLinesUpTo = "SELECT COUNT(*) FROM line WHERE id <= @id";
         internal static string FtsGetLineContent(SeforimDbSchema schema) =>
             "SELECT " + C_ContentExpression(schema, "l") +
@@ -136,9 +134,6 @@ namespace KitveiHakodesh.SeforimDbReading
         // A database with line_note gets a virtual notes book after each book with notes:
         // one line per note, in source order (source lineIndex, source id, noteIndex). A note
         // whose line row is gone is left out everywhere (every read JOINs line). (Core 02236a02.)
-
-        internal const string FtsCountNotes =
-            "SELECT COUNT(*) FROM line_note n JOIN line l ON l.id = n.lineId";
 
         /// <summary>Notes per SOURCE book: the notes book's line count. The notes lead (CROSS JOIN): without
         /// statistics SQLite would look every line of the library up in <c>line_note</c>.</summary>

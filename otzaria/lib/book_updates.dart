@@ -82,7 +82,7 @@ String bookOrderStamp(List<int> order) => _orderStamp(order);
 /// Whether [updateChangedBooks] would have anything to do on [index]: a book
 /// whose content hash changed, was added or removed, an unfinished update or
 /// background merge, no per-book record yet, or positions in another book
-/// order than the host's ([bookOrder], [indexBookOrder]: an index built
+/// order than the host's ([bookOrder], [fedBookOrder]: an index built
 /// before it was given, or a catalog order changed with no content change).
 /// False also when the database has no content hashes and is the one the
 /// index was built from. Reads only the payload, `book.contentHash` and the
@@ -131,7 +131,7 @@ String _orderStamp(List<int> order) {
 /// next call redoes what is left. Counts stay "exact" meanwhile (Otzaria's
 /// behaviour, no stale flag).
 ///
-/// [bookOrder]: the host's own book order ([indexBookOrder]): the written
+/// [bookOrder]: the host's own book order ([fedBookOrder]): the written
 /// books' positions and a repack follow it, so the host needs no re-sort
 /// after an update. Null: seforim.db's catalog order. [threads] /
 /// [lowPriority]: the update writer's resources (2 threads, normal priority

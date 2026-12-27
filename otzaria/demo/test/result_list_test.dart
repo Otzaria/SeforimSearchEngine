@@ -1392,6 +1392,48 @@ void main() {
       }
     });
 
+    // Catches: a grouping handed to the readers as a few long jobs, which a
+    // search's read then waits behind; keys put with other lines.
+    test("a search's read is not held by a grouping of many lines", () async {
+      final events = ReceivePort();
+      final readers = LineReaders(_noted(db, events.sendPort, delay: const Duration(milliseconds: 20)), (_) {});
+      try {
+        const times = 5; // 60 jobs of 1,000 lines
+        final ids = Int64List.fromList([for (var t = 0; t < times; t++) for (var i = lines; i > 0; i--) i]);
+        var grouped = false;
+        final keys = readers.open().ofLines(ids).whenComplete(() => grouped = true);
+        final search = readers.open()..start();
+        while (!search.ready) {
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+        await Future.wait([
+          for (var r = 0; r < LineReaders.most; r++)
+            search.lines((lines: Int64List.fromList([1, 2]), next: null, given: const {}, textParts: false)),
+        ]);
+        expect(grouped, isFalse);
+        final want = [for (var i = lines; i > 0; i--) lineDedupHash(texts[i - 1])];
+        expect([for (final part in await keys) ...part], [for (var t = 0; t < times; t++) ...want]);
+      } finally {
+        await readers.close();
+        events.close();
+      }
+    });
+
+    // Catches: the hits collected where the engine counts them alone.
+    test('a count the query decides runs no search, also without positions', () async {
+      final lib = await SeforimLibrary.open(pairsIdx,
+          source: SeforimDb.open(pairs), opener: SeforimDb.opener(pairs), closeSource: true, nativePath: native);
+      try {
+        final counts = await lib.counts(words());
+        expect((lib.engineSearches, lib.heldSearches), (0, 0));
+        final list = await lib.search(words()).last;
+        expect((counts.total, counts.exact), (list.hitCount, true));
+        expect(counts.byBook, list.counts!.byBook);
+      } finally {
+        await lib.close();
+      }
+    });
+
     // Catches: a count that searches again what is held or running, and a
     // declined search counted as an exact 0.
     test('a count takes the totals of the same search, held or running', () async {

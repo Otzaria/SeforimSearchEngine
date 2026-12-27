@@ -50,16 +50,13 @@ final class SkippedLine {
   String toString() => 'book $bookId line $lineId: $error';
 }
 
-/// [db]'s books in the order an index build feeds them (and a per-book
-/// update numbers and repacks them): [bookOrder], the host's own order (book
-/// ids, first first), when given - each notes book right after its book,
-/// books it leaves out after the listed ones in catalog order, ids not in
-/// the database ignored - else the catalog order.
-List<int> indexBookOrder(SeforimDataSource db, List<int>? bookOrder) => _hostOrder(db.catalogBookOrder(), bookOrder);
-
-/// The books of [indexBookOrder] that feed lines ([feedsBook]): the order the
-/// positions follow and the payload's `"order"` stamps. With [textParts] no
-/// notes book is asked for ([OwnBooksSource]).
+/// [db]'s books that feed lines ([feedsBook]), in the order an index build
+/// feeds them (and a per-book update numbers and repacks them): [bookOrder],
+/// the host's own order (book ids, first first), when given - each notes book
+/// right after its book, books it leaves out after the listed ones in catalog
+/// order, ids not in the database ignored - else the catalog order. The
+/// positions follow it and the payload's `"order"` stamps it. With [textParts]
+/// no notes book is asked for ([OwnBooksSource]).
 List<int> fedBookOrder(SeforimDataSource db, List<int>? bookOrder, bool textParts) => _hostOrder(
     !textParts
         ? db.catalogBookOrder()
@@ -227,7 +224,7 @@ class IndexBuildCancelled implements Exception {
 }
 
 /// Builds a fresh index at [dir] from [db] in catalog order (or the host's
-/// [bookOrder], [indexBookOrder]): every line (and
+/// [bookOrder], [fedBookOrder]): every line (and
 /// every footnote as its virtual notes book, issue #13; with
 /// [IndexOptions.textParts], each line with its footnotes as its parts
 /// instead, [bookLineDocuments]) with its section and no-cross flag, then
@@ -636,7 +633,7 @@ abstract final class SeforimIndexBuilder {
   /// [ensure] resumes it.
   ///
   /// [bookOrder]: the host's book order for the build, the written books and
-  /// a repack ([indexBookOrder]). [threads] / [lowPriority]: the writers'
+  /// a repack ([fedBookOrder]). [threads] / [lowPriority]: the writers'
   /// resources (an app's economy mode).
   static Stream<IndexBuildProgress> ensure(SeforimDataSourceOpener open, String dir,
           {IndexOptions options = const IndexOptions(),

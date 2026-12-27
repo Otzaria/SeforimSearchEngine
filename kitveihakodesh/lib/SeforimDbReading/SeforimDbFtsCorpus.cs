@@ -76,7 +76,6 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             }
         }
 
-        public long CountDocuments() => C.CountDocuments();
         public long CountDocumentsUpTo(long upToId) => C.CountDocumentsUpTo(upToId);
         public string? GetDocumentText(long id) => C.GetDocumentText(id);
         public IEnumerable<(long Id, string Text)> ReadDocuments(int limit, CancellationToken ct = default) =>
@@ -220,17 +219,6 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
 
         /// <summary>For the selftest: how many times the whole library's lines and notes were counted.</summary>
         internal static int LibraryCounts;
-
-        public long CountDocuments()
-        {
-            Interlocked.Increment(ref LibraryCounts);
-            using var command = _connection.CreateCommand();
-            command.CommandText = SeforimDbSqlStrings.FtsCountLines;
-            long lines = (long)command.ExecuteScalar()!;
-            if (!_hasNotes) return lines;
-            command.CommandText = SeforimDbSqlStrings.FtsCountNotes;
-            return lines + (long)command.ExecuteScalar()!;
-        }
 
         public long CountDocumentsUpTo(long upToId)
         {
