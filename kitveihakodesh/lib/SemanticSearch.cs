@@ -728,10 +728,10 @@ namespace KitveiHakodesh.Search.Semantic
 
         /// <summary>Opens the set installed in <paramref name="vectorsDir"/>; <paramref name="onnxRuntime"/>
         /// is the host's ONNX Runtime library (null: the engine's own lookup).</summary>
-        public static SemanticEngine Open(string vectorsDir, string? onnxRuntime = null, int? scanThreads = null)
+        public static SemanticEngine Open(string vectorsDir, string? onnxRuntime = null)
         {
             var w = new WireWriter();
-            Sss.Write(w, new Dictionary<string, object?> { ["vectors_dir"] = vectorsDir, ["onnx_runtime"] = onnxRuntime, ["scan_threads"] = scanThreads });
+            Sss.Write(w, new Dictionary<string, object?> { ["vectors_dir"] = vectorsDir, ["onnx_runtime"] = onnxRuntime });
             byte[] bytes = w.ToBytes();
             SssEngineHandle h;
             fixed (byte* p = bytes) h = SssNative.se_sss_open(p, (UIntPtr)bytes.Length);

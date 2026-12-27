@@ -35,13 +35,13 @@ final class AsyncSemanticEngine {
 
   /// [SemanticEngine.open] on [worker].
   static Future<AsyncSemanticEngine> open(SearchWorker worker, String vectorsDir,
-      {String? onnxRuntime, int? scanThreads}) async {
-    final id = await worker.run<int>(_open(vectorsDir, onnxRuntime, scanThreads));
+      {String? onnxRuntime}) async {
+    final id = await worker.run<int>(_open(vectorsDir, onnxRuntime));
     return AsyncSemanticEngine._(worker, id);
   }
 
-  static Object? Function(WorkerObjects) _open(String dir, String? onnx, int? threads) =>
-      (o) => o.put(SemanticEngine.open(dir, onnxRuntime: onnx, scanThreads: threads));
+  static Object? Function(WorkerObjects) _open(String dir, String? onnx) =>
+      (o) => o.put(SemanticEngine.open(dir, onnxRuntime: onnx));
 
   // -- the static calls on the worker (a scan of a set can take a while) --
 

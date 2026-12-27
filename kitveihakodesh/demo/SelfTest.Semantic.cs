@@ -247,6 +247,18 @@ namespace SeforimSearch.Demo
                    "hybrid: semantic lines group by their section in the index");
                 ok(members.Count > 0 && System.Linq.Enumerable.All(members, m => m.SemanticScore.HasValue && m.Window.HasValue),
                    "hybrid: grouped lines carry their own vector score and window");
+                KitveiHakodesh.Search.HybridSearchResult Best(KitveiHakodesh.Search.RankingBooks? favoured) =>
+                    index.HybridSearch(new KitveiHakodesh.Search.HybridSearchRequest
+                    {
+                        Query = query, K = 300, Mode = KitveiHakodesh.Search.HybridMode.Semantic, Books = new long[] { 2, 3 },
+                        Profile = "Best", RankingBooks = favoured,
+                    }, engine);
+                static double Top(KitveiHakodesh.Search.HybridSearchResult list, long book) =>
+                    System.Linq.Enumerable.Max(System.Linq.Enumerable.Where(list.Hits, h => h.BookId == book), h => h.Score);
+                var plainBest = Best(null);
+                var favouring = Best(new KitveiHakodesh.Search.RankingBooks { Primary = new long[] { 3 } });
+                ok(Math.Abs(Top(favouring, 3) - Top(plainBest, 3) - 0.03) < 1e-5 && Math.Abs(Top(favouring, 2) - Top(plainBest, 2)) < 1e-5,
+                   "hybrid: the books a request names get the ranking's bonus");
                 var ordered = Request(); ordered.Order = KitveiHakodesh.Search.HybridOrder.Books; ordered.BookOrder = new long[] { 3, 2 };
                 var o = index.HybridSearch(ordered, engine);
                 ok(o.Hits.Count > 0 && o.Hits[0].BookId == 3, "hybrid: books order");
@@ -317,7 +329,7 @@ namespace SeforimSearch.Demo
                 using (var b = new KitveiHakodesh.Search.HybridSession(texted, Texts))
                 {
                     var p = a.Page(index, 0, 7, engine);
-                    ok(p.Hits.Count == 7 && asked.Count > 0 && asked.Count <= 200, "host texts: the page ranks after the window's texts (" + asked.Count + " asked)");
+                    ok(p.Hits.Count == 7 && asked.Count > 0 && new HashSet<long>(asked).Count == asked.Count, "host texts: the page ranks after the window's texts (" + asked.Count + " asked)");
                     var q = b.PageAsync(index, 0, 7, engine).GetAwaiter().GetResult();
                     bool same = p.Hits.Count == q.Hits.Count;
                     for (int i = 0; same && i < p.Hits.Count; i++)

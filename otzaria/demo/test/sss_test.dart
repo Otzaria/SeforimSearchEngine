@@ -216,6 +216,17 @@ void main() {
           isTrue);
       expect(members.every((m) => m.semanticScore != null && m.window != null), isTrue);
 
+      // The books a request names get the ranking's bonus.
+      HybridSearchResult best(RankingBooks? books) => index.hybridSearch(
+          HybridSearchRequest(
+              query: query, k: 300, mode: HybridMode.semantic, books: [2, 3], profile: 'Best', rankingBooks: books),
+          vectors: engine);
+      double top(HybridSearchResult r, int book) =>
+          [for (final h in r.hits) if (h.bookId == book) h.score].reduce((a, b) => a > b ? a : b);
+      final (plain, favoured) = (best(null), best(const RankingBooks(primary: [3])));
+      expect(top(favoured, 3) - top(plain, 3), closeTo(0.03, 1e-5));
+      expect(top(favoured, 2), closeTo(top(plain, 2), 1e-5));
+
       final ordered = index.hybridSearch(request(order: HybridOrder.books, bookOrder: [3, 2]), vectors: engine);
       expect(ordered.hits[0].bookId, 3);
 
@@ -290,7 +301,8 @@ void main() {
       } finally {
         untexted.close();
       }
-      // the Best preset reads them (phrase / rare-word bonuses)
+      // the Best preset reads them (phrase / rare-word bonuses, the identical-text key): the
+      // full-text lines', then those of the lines the semantic side found, each once
       final texted = HybridSession(request(profile: 'Best').withHostTexts());
       try {
         final bare = texted.page(index, 0, 7, vectors: engine);
@@ -299,8 +311,9 @@ void main() {
         final p = texted.page(index, 0, 7, vectors: engine, texts: source);
         expect(p.needTexts, isEmpty);
         expect(p.hits, isNotEmpty);
-        expect(asked.toSet(), bare.needTexts.toSet());
-        expect(asked.length, lessThanOrEqualTo(200));
+        expect(asked.toSet().containsAll(bare.needTexts), isTrue);
+        expect(asked.length, greaterThan(bare.needTexts.length));
+        expect(asked.toSet().length, asked.length);
       } finally {
         texted.close();
       }

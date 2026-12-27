@@ -377,6 +377,104 @@ fn a_semantic_line_reads_the_named_columns() {
     }
 }
 
+/// With the lines' texts both sides' lines group by their letters (issue #55 item 149), the host
+/// giving the texts or a stored field holding them: copies of 12 letters or more come as one hit
+/// whatever their neighbours are, shorter lines stay apart. The host is asked for each line once,
+/// and the vector set is not asked again for the texts' sake.
+#[test]
+fn lines_group_by_their_texts_when_the_search_has_them() {
+    use seforim_engine::index::schema::{FieldSpec, FieldType};
+    use seforim_engine::search::_hybrid::HybridGrouping;
+    use seforim_engine::ExtraValue;
+    let lib = library();
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = sample_line_spec(true, false);
+    spec.fields.push(FieldSpec {
+        name: "shown".into(),
+        field_type: FieldType::Text,
+        indexed: false,
+        fast: false,
+        stored: true,
+        positions: false,
+        tokenizer: None,
+    });
+    // By the line's index: three texts under 20 letters, one of them written two ways, and one
+    // under 12.
+    let shown = |line: u64| match line % 8 {
+        0 => "אמר רבי יהושע בן לוי",
+        4 => "<b>אמר</b> רבי יהושע, בן לוי",
+        1 | 5 => "שנו חכמים בלשון המשנה",
+        2 | 6 => "הדרן עלך מאימתי קורין",
+        _ => "פרק ראשון",
+    };
+    let index = LineIndex::create(dir.path(), &spec).unwrap();
+    let field = index.field("shown").unwrap();
+    let mut line_of = std::collections::HashMap::new();
+    let mut w = index.writer(50_000_000, 1).unwrap();
+    for (i, (book, line, text)) in lib.lines.iter().enumerate() {
+        let id = 1000 + i as u64;
+        line_of.insert(id, *line);
+        w.add(&LineDoc {
+            line_id: id,
+            position: id,
+            book_id: *book,
+            text: text.clone(),
+            scope_key: None,
+            no_cross: false,
+            extra: vec![(field, ExtraValue::Text(shown(*line).into()))],
+        })
+        .unwrap();
+    }
+    w.commit(None).unwrap();
+    drop(w);
+    index.reload().unwrap();
+    let engine =
+        seforim_semantic::Engine::open(seforim_semantic::OpenRequest::new(&lib.vectors)).unwrap();
+    let query = &lib.lines.iter().find(|(b, l, _)| (*b, *l) == (2, 0)).unwrap().2;
+    let request = |mode: &str, extra: serde_json::Value| -> HybridSearchRequest {
+        let mut r = json!({
+            "full_text": {"terms": [{"text": "קורין"}], "books": [2, 3]},
+            "semantic": {"query": query, "k": 100, "mode": mode, "grouping": "identical_text"},
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        serde_json::from_value(r).unwrap()
+    };
+    let grouped = |hits: &[seforim_engine::search::_hybrid::HybridHit], what: &str| {
+        let mut of_text = [0usize; 4];
+        for h in hits {
+            of_text[(h.line_index % 4) as usize] += 1;
+            assert!(h.merged.iter().all(|m| m.line_index % 4 == h.line_index % 4), "{what}: {h:?}");
+            assert_eq!(h.merged_count > 1, h.line_index % 4 != 3, "{what}: {h:?}");
+        }
+        assert_eq!(of_text[..3], [1, 1, 1], "{what}");
+        assert!(of_text[3] > 1, "{what}");
+    };
+    for mode in ["semantic", "hybrid"] {
+        let host = request(mode, json!({"host_texts": true}));
+        assert_eq!(host.semantic.grouping, Some(HybridGrouping::IdenticalText));
+        let mut session = seforim_engine::HybridSession::new(host);
+        let mut asked = std::collections::HashSet::new();
+        let page = loop {
+            let page = index.hybrid_page(&mut session, 0, 100, Some(&engine), None).unwrap();
+            if page.need_texts.is_empty() {
+                break page;
+            }
+            assert!(page.hits.is_empty());
+            for &id in &page.need_texts {
+                assert!(asked.insert(id), "{mode}: line {id} asked for twice");
+            }
+            session.add_texts(page.need_texts.iter().map(|id| (*id, shown(line_of[id]).to_string())));
+        };
+        assert!(asked.len() > 4, "{mode}: {}", asked.len());
+        grouped(&page.hits, mode);
+        let stored = request(mode, json!({"columns": {"text": "shown"}}));
+        let one = index.hybrid_search(&stored, Some(&engine), None).unwrap();
+        grouped(&one.hits, &format!("{mode}, stored texts"));
+    }
+}
+
 /// The section bonus goes to the lines of one section only (issue #55 item 148): each line of a
 /// section with another line in the list gains it, a line alone in its section does not.
 #[test]
