@@ -117,7 +117,7 @@ Future<List<String>> _expected(SeforimLibrary lib, SearchOptions options, Groupi
     final sources = await lib.lineSources(user);
     final library = [for (final id in ids) if (!isUserId(id)) id];
     final texts = <int, String>{
-      ...await lib.source.lineTexts(library),
+      ...await lib.withNotes({...await lib.source.lineTexts(library)}),
       for (var i = 0; i < user.length; i++) user[i]: userTexts[i]!,
     };
     final sections = _sections(lib.source);
@@ -1081,10 +1081,282 @@ void main() {
       }
     });
   });
+
+  group('hits the texts decide, read on other isolates', () {
+    late String db, plainIdx, partsIdx, pairs, pairsIdx;
+    late List<String> texts;
+    const lines = 12000;
+    SearchOptions regex({int? maxHits}) => SearchOptions(lineRegex: r'/alpha, beta$/', maxHits: maxHits);
+
+    setUpAll(() async {
+      db = '${tmp.path}/regex.db';
+      plainIdx = '${tmp.path}/regex-idx';
+      partsIdx = '${tmp.path}/regex-parts';
+      pairs = '${tmp.path}/pairs.db';
+      pairsIdx = '${tmp.path}/pairs-idx';
+      final random = Random(5);
+      // the comma is in no index: every line is a candidate, about half pass
+      texts = [
+        for (var i = 0; i < lines; i++)
+          switch (random.nextInt(6)) {
+            0 => 'w$i FOOTNOTE alpha, beta',
+            1 => 'w$i alpha, beta<sup class="footnote-marker">1</sup>',
+            2 => '<b>w$i</b> $_said alpha, beta',
+            _ => 'w$i alpha beta',
+          }
+      ];
+      _createDb(db, (w) {
+        _fillLines(w, texts);
+        for (var i = 1; i <= lines; i += 13) {
+          w.execute('INSERT INTO line_note VALUES (?, 0, 3, 1, ?)', [i, i.isEven ? 'alpha, beta' : 'alpha beta']);
+        }
+      });
+      _createDb(
+          pairs,
+          (w) => _fillLines(w, [
+                for (var i = 0; i < lines; i++)
+                  const ['w1 alpha', 'beta w2', 'alpha beta', 'beta w1 alpha'][random.nextInt(4)]
+              ]));
+      Future<void> build(String path, String idx, IndexOptions options) =>
+          SeforimLibrary.buildOrUpdateIndex(SeforimDb.opener(path), idx, options: options, nativePath: native).toList();
+      await build(db, plainIdx, const IndexOptions());
+      await build(db, partsIdx, const IndexOptions(textParts: true));
+      await build(pairs, pairsIdx, const IndexOptions(positions: false));
+    });
+
+    /// Each read of [source] takes a while, so the readers start before this
+    /// isolate has read everything itself.
+    void slow(RecordingSource source) =>
+        source.onTexts = (_) => source.hold = Future<void>.delayed(const Duration(milliseconds: 100));
+    void fast(RecordingSource source) => source
+      ..onTexts = null
+      ..hold = null;
+
+    /// The rows of [options] equal those of one plain engine search given all
+    /// the texts at once; also cut by a cap, and counted.
+    Future<void> equalsWhole(SeforimLibrary lib, RecordingSource source, SearchOptions Function({int? maxHits}) options) async {
+      final want = await _expected(lib, options(), null);
+      final candidates = await lib.worker.search(options());
+      expect(want.length, inExclusiveRange(3000, candidates.hitCount));
+      await candidates.close();
+
+      slow(source);
+      final list = await lib.search(options()).last;
+      fast(source);
+      expect((list.length, list.hitCount, list.truncated), (want.length, want.length, false));
+      final rows = [for (var at = 0; at < list.length; at += 500) ...await lib.rows(list, at, 500)];
+      expect([for (final h in rows) _card(h)], want);
+
+      slow(source);
+      final counts = await lib.counts(options());
+      fast(source);
+      expect((counts.total, counts.exact), (want.length, true));
+      expect(counts.byBook.values.fold<int>(0, (a, b) => a + b), want.length);
+
+      // the cap is met while later reads are underway
+      slow(source);
+      final cut = await lib.search(options(maxHits: 2500)).last;
+      fast(source);
+      expect((cut.length, cut.truncated), (2500, true));
+      expect([for (final h in await lib.rows(cut, 0, 2500)) _card(h)], want.take(2500));
+    }
+
+    // Catches: a hit lost, doubled or out of order between two reads or two
+    // readers; a line checked without its notes or with another line's text; a
+    // user line or a notes line without its text; hits past the cap kept.
+    for (final parts in [false, true]) {
+      for (final bytes in [true, false]) {
+        test('the hits of one whole check, in order: ${parts ? 'lines of parts' : 'notes books'}, '
+            '${bytes ? 'seforim.db' : 'a source of strings'}', () async {
+          final events = ReceivePort();
+          var opens = 0;
+          events.listen((e) => opens += e == 'open' ? 1 : 0);
+          final source = _TextSource(SeforimDb.open(db));
+          final lib = await SeforimLibrary.open(parts ? partsIdx : plainIdx,
+              source: source,
+              opener: bytes ? SeforimDb.opener(db) : _noted(db, events.sendPort),
+              closeSource: true,
+              nativePath: native);
+          try {
+            await lib.openUserIndex('${tmp.path}/regex-user-$parts-$bytes', create: true);
+            await lib.updateUserDocuments(put: [UserDocuments.fromText('c:/r.txt', texts.take(1500).join('\n'))]);
+            await equalsWhole(lib, source, regex);
+            if (!bytes) expect(opens, greaterThan(0), reason: 'the readers read');
+          } finally {
+            await lib.close();
+            events.close();
+          }
+        });
+      }
+    }
+
+    // Catches: a part's line ids given back as another part's, or the lines of
+    // a part without bytes left out.
+    test('the hits of one whole check: two databases, one of them read as strings', () async {
+      final idx = '${tmp.path}/regex-two';
+      final both = CompositeSeforimDataSource.opener([
+        (slot: 0, open: SeforimDb.opener(db)),
+        (slot: 2, open: SeforimDb.opener(db)),
+      ]);
+      await SeforimLibrary.buildOrUpdateIndex(both, idx, nativePath: native).toList();
+      final source = RecordingSource(both());
+      final lib = await SeforimLibrary.open(idx,
+          source: source,
+          opener: CompositeSeforimDataSource.opener([
+            (slot: 0, open: SeforimDb.opener(db)),
+            (slot: 2, open: _strings(db)),
+          ]),
+          closeSource: true,
+          nativePath: native);
+      try {
+        await equalsWhole(lib, source, regex);
+      } finally {
+        await lib.close();
+      }
+    });
+
+    // Catches: a hit over two lines checked without its next line, or with
+    // another hit's.
+    test('hits over two lines on an index without positions', () async {
+      final source = RecordingSource(SeforimDb.open(pairs));
+      final lib = await SeforimLibrary.open(pairsIdx,
+          source: source, opener: SeforimDb.opener(pairs), closeSource: true, nativePath: native);
+      try {
+        SearchOptions options() => SearchOptions(terms: ftsTerms('"alpha beta"'), crossLine: true);
+        final want = await _expected(lib, options(), null);
+        expect(want.where((c) => !c.contains('>null ')).length, greaterThan(1000));
+        slow(source);
+        final list = await lib.search(options()).last;
+        fast(source);
+        expect(list.length, want.length);
+        expect([
+          for (var at = 0; at < list.length; at += 500)
+            for (final h in await lib.rows(list, at, 500)) _card(h)
+        ], want);
+        expect((await lib.counts(options())).total, want.length);
+      } finally {
+        await lib.close();
+      }
+    });
+
+    // Catches: isolates started for a search the first reads decide.
+    test('a short search starts no reader', () async {
+      final events = ReceivePort();
+      final opens = <Object?>[];
+      events.listen(opens.add);
+      final lib = await SeforimLibrary.open(smallIdx,
+          source: SeforimDb.open(small), opener: _noted(small, events.sendPort), closeSource: true, nativePath: native);
+      try {
+        expect((await lib.search(SearchOptions(lineRegex: r'/^w1 alpha/')).last).length, greaterThan(0));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(opens, isEmpty);
+      } finally {
+        await lib.close();
+        events.close();
+      }
+    });
+
+    // Catches: a reader (its data source) left open by a search that ended, was
+    // left or cancelled, or whose library closed; a stopped search held as whole.
+    test('its data sources are closed with it: at its end, cancelled, left, on close', () async {
+      final events = ReceivePort();
+      var open = 0;
+      Completer<void>? first;
+      events.listen((e) {
+        open += e == 'open' ? 1 : -1;
+        if (first case final f? when !f.isCompleted) f.complete();
+      });
+      Future<void> allClosed() async {
+        final waited = Stopwatch()..start();
+        do {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        } while (open != 0 && waited.elapsedMilliseconds < 5000);
+        expect(open, 0);
+      }
+
+      final source = RecordingSource(SeforimDb.open(db));
+      final lib = await SeforimLibrary.open(plainIdx,
+          source: source,
+          opener: _noted(db, events.sendPort, delay: const Duration(milliseconds: 50)),
+          closeSource: true,
+          nativePath: native);
+      try {
+        slow(source);
+        final whole = (await lib.search(regex()).last).length;
+        await allClosed();
+
+        await lib.releaseMemory();
+        final token = SearchCancelToken();
+        final cancelAt = first = Completer<void>();
+        final cancelled = lib.search(regex(), cancel: token).last;
+        unawaited(cancelAt.future.then((_) => token.cancel()));
+        await expectLater(cancelled, throwsA(isA<SearchCancelledException>()));
+        await allClosed();
+        expect(lib.heldSearches, 0);
+
+        final leaveAt = first = Completer<void>();
+        final left = lib.search(regex()).listen((_) {});
+        await leaveAt.future;
+        await left.cancel();
+        await allClosed();
+        expect(lib.heldSearches, 0);
+
+        expect((await lib.search(regex()).last).length, whole, reason: 'the next search runs whole');
+        await allClosed();
+
+        await lib.releaseMemory();
+        final closeAt = first = Completer<void>();
+        final ended = expectLater(lib.search(regex()).last, throwsA(isA<SearchEndedError>()));
+        await closeAt.future;
+        await lib.close();
+        await ended;
+        await allClosed();
+      } finally {
+        await lib.close();
+        events.close();
+      }
+    });
+
+    // Catches: a search that hangs, or is held without the hits of a read that
+    // failed.
+    for (final (name, opener, error) in [
+      ('of its opening', () => SeforimDb.opener('${tmp.path}/none.db'), isA<SqliteException>()),
+      ('of a later read', () => _failing(db), isA<StateError>().having((e) => e.message, 'message', 'no texts')),
+    ]) {
+      test('an error on another isolate ends the search with it: $name', () async {
+        final source = RecordingSource(SeforimDb.open(db));
+        final lib =
+            await SeforimLibrary.open(plainIdx, source: source, opener: opener(), closeSource: true, nativePath: native);
+        try {
+          slow(source);
+          await expectLater(lib.search(regex()).last, throwsA(error));
+          expect(lib.heldSearches, 0);
+          await expectLater(lib.counts(regex()), throwsA(error));
+          fast(source);
+          expect((await lib.search(words()).last).length, greaterThanOrEqualTo(lines));
+        } finally {
+          await lib.close();
+        }
+      });
+    }
+  });
 }
 
 /// Opens [path] and tells [events] of each open and close.
-SeforimDataSourceOpener _noted(String path, SendPort events) => () => _NotedSource(SeforimDb.open(path), events);
+SeforimDataSourceOpener _noted(String path, SendPort events, {Duration delay = Duration.zero}) =>
+    () => _NotedSource(SeforimDb.open(path), events, delay);
+
+/// Opens [path] as a source that gives its lines as strings only.
+SeforimDataSourceOpener _strings(String path) => () => _TextSource(SeforimDb.open(path));
+
+/// Opens [path] as a source whose second read of line texts fails.
+SeforimDataSourceOpener _failing(String path) => () {
+      final source = _TextSource(SeforimDb.open(path));
+      return source
+        ..onTexts = (_) {
+          if (source.textReads >= 2) throw StateError('no texts');
+        };
+    };
 
 /// Counts the reads of the book titles; [onTitles] runs during one.
 class _Titles extends RecordingSource {
@@ -1100,9 +1372,17 @@ class _Titles extends RecordingSource {
   }
 }
 
-class _NotedSource extends RecordingSource {
-  _NotedSource(super.inner, this.events) {
+/// Line texts as strings, and the notes per line.
+class _TextSource extends RecordingSource implements LineNotesSource {
+  _TextSource(super.inner);
+  @override
+  FutureOr<Map<int, List<LineNote>>> lineNoteRows(Iterable<int> lineIds) => (inner as LineNotesSource).lineNoteRows(lineIds);
+}
+
+class _NotedSource extends _TextSource {
+  _NotedSource(super.inner, this.events, Duration delay) {
     events.send('open');
+    if (delay > Duration.zero) onTexts = (_) => hold = Future<void>.delayed(delay);
   }
   final SendPort events;
   @override

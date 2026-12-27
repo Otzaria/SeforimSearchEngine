@@ -4,6 +4,7 @@
 // layer (one connection, its own sqlite library) by implementing
 // [SeforimDataSource]; package:otzaria_search/seforim_db_sqlite.dart is the ready-made one.
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'note_layout.dart' show LineNote;
 
@@ -127,4 +128,16 @@ abstract interface class LineNotesSource {
   /// An unreadable body is left out (and recorded as the source records
   /// unreadable rows).
   FutureOr<Map<int, List<LineNote>>> lineNoteRows(Iterable<int> lineIds);
+}
+
+/// A [SeforimDataSource] that also gives lines' texts as UTF-8 bytes, for a
+/// search whose hits the texts decide (`SearchOptions.lineRegex`): no Dart
+/// string is made of a line that does not match. `SeforimSqlDb` and
+/// `CompositeSeforimDataSource` implement it; another source's lines are read
+/// with [SeforimDataSource.lineTexts].
+abstract interface class LineBytesSource {
+  /// The texts [SeforimDataSource.lineTexts] gives these real lines (no notes
+  /// line), as well-formed UTF-8; an absent line has none. The ids of the lines
+  /// to read with [SeforimDataSource.lineTexts] instead are added to [fallback].
+  FutureOr<Map<int, Uint8List>> lineBytes(List<int> ids, Set<int> fallback);
 }

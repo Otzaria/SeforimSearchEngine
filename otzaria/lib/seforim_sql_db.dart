@@ -94,7 +94,7 @@ class LineRead {
 /// leaves the old one working). No cursor stays open between calls
 /// ([bookLines] reads in chunks), so a reopen never closes the DB under a
 /// live cursor. [close] is idempotent. Single-isolate use.
-class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource {
+class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSource, TocPathSource {
   SeforimSqlDb(String path, SeforimSqlOpener opener) : this._(path, opener, _open(path, opener));
 
   SeforimSqlDb._(this.path, this._opener, _Open o)
@@ -832,6 +832,7 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
   /// well-formed UTF-8 is left out of the map and its id put in [fallback]
   /// (read it with [lineTexts], which decides it as before). A line with no
   /// text row, or an unreadable one, is absent (recorded as by [lineTexts]).
+  @override
   Map<int, Uint8List> lineBytes(List<int> ids, Set<int> fallback) {
     final out = <int, Uint8List>{};
     final table = splitContent ? 'line_content' : 'line';

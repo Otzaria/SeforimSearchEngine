@@ -130,9 +130,12 @@ is the `package:sqlite3` one.
 `bookLineCounts`, `bookLines`, `hasNotes`, `checkNoteIds`, `fingerprint`,
 `bookContentHashes`; `close`. A build gets a `SeforimDataSourceOpener` (a
 sendable function that opens the source on the build isolate, e.g.
-`SeforimDb.opener(path)`). `SeforimLibrary.open` takes the same opener: `Grouping.identicalText` reads
-the hits' `lineTexts` on background isolates, each through a source of its own (at most four), closed
-when the grouping ends and before `close()` completes.
+`SeforimDb.opener(path)`). `SeforimLibrary.open` takes the same opener: `Grouping.identicalText`, and
+a search whose hits the texts decide (`lineRegex`) once it goes on past its first 350 candidates, read the
+hits' texts on background isolates, each through a source of its own (at most four), closed when the
+grouping or the search ends and before `close()` completes. For that check a source may also implement
+`LineBytesSource` (`lineBytes`: UTF-8 as stored, no string per line; `SeforimSqlDb` and
+`CompositeSeforimDataSource` do); any other is read with `lineTexts`.
 
 ```dart
 if (SeforimLibrary.needsBuild(indexDir)) {
@@ -275,7 +278,7 @@ await lib.close();
 | `page.groupCount` (null until known) | `list.groupCount` (so far; final when `complete`) |
 | `hit.position` (the index's position) | `hit.hitIndex` (the hit's place in the results) |
 | cancel after the first page | keep listening until `complete`; the search never waits for the host |
-| `open(source:)` | also `opener:`, the function given to `buildOrUpdateIndex` (identical-text grouping reads through it on other isolates) |
+| `open(source:)` | also `opener:`, the function given to `buildOrUpdateIndex` (identical-text grouping and long line-regex searches read through it on other isolates) |
 | `lib.worker.releaseMemory()` | `lib.releaseMemory()` (drops the held searches too) |
 | `worker.firstValues('position', ids)`, then `positionRanges` | `SearchOptions.lineRanges`: `(bookId, firstLineIndex, lastLineIndex)`, a single line `(bookId, line, line)`; no position needed |
 | a session's `groupTerms()` | `list.wordTerms` (a list per word, on the last list) |

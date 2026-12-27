@@ -309,7 +309,7 @@ final class _SearchRun {
   Object? _ended;
 
   /// What reads the texts of its grouping, closed with it.
-  TextKeyReaders? readers;
+  LineReaders? readers;
 
   /// Groups and lists the hits held by now.
   Future<void> Function()? _show;

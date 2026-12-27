@@ -1429,10 +1429,12 @@ way: every query, collector and statistic sees one index with more segments.
   `book_id`. Rust `SearchResult::counts` / `count_batch`, C ABI
   `se_search_count_needs_text` / `se_search_count_batch` /
   `se_search_count_batch_passing` (ABI 80: also which texts passed and were counted, so the
-  host locates only those; Dart `countBatchPassing`, used by the library's line regex pages, and
-  `countBatchPassingBytes`: the same over UTF-8 bytes, which the library uses straight from seforim.db
-  on an index without text parts, so only the lines that pass become Dart strings; a footnote's or a
-  user document's line in the batch is read as a string, alone) /
+  host locates only those; Dart `countBatchPassing`, and `countLines` over a `LineBatch`: the texts as
+  one block of UTF-8, also for hits over two lines. The Dart library's line regex search uses it: past
+  the first 350 candidates `LineReaders` (line_readers.dart) read the texts from seforim.db as bytes on
+  up to four isolates, at most two reads of 1,024 lines each ahead of the check, which goes in hit order
+  and is itself on every processor; only a line with notes or footnote markers to lay out, a footnote's
+  or a user document's line is made a Dart string first) /
   `se_search_counts` (JSON `{total, books:[[book_id,lines]], validated,
   exact}`), C# `SearchSession.CountNeedsText` / `CountBatch` / `GetCounts`
   (demo: `LineIndexAdapter.CountByBook`, command `count`), Dart

@@ -4,6 +4,7 @@
 // line / book / section ids are shifted into the slot's id range, so one index holds
 // the books of every part, and every read goes to the part an id belongs to.
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'data_source.dart';
 import 'note_ids.dart';
@@ -92,7 +93,7 @@ typedef CompositePartOpener = ({int slot, SeforimDataSourceOpener open});
 /// A part's id that does not fit its slot's range (2^30 and over) throws a
 /// [StateError] naming the slot and id when it is read (an index build reads every
 /// one). Single-isolate use, as its parts.
-class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, TocPathSource {
+class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, LineBytesSource, TocPathSource {
   /// [parts]: at least one, slots distinct. [closeParts]: [close] closes them.
   CompositeSeforimDataSource(List<CompositePart> parts, {this.closeParts = true}) : parts = List.unmodifiable(parts) {
     if (parts.isEmpty) throw ArgumentError.value(parts, 'parts', 'at least one part');
@@ -164,6 +165,31 @@ class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, 
 
   @override
   FutureOr<Map<int, String>> lineTexts(Iterable<int> ids) => _lineMap(ids, (s, local) => s.lineTexts(local));
+
+  /// Each part's [LineBytesSource.lineBytes]; the lines of a part that gives
+  /// none are read with [lineTexts].
+  @override
+  FutureOr<Map<int, Uint8List>> lineBytes(List<int> ids, Set<int> fallback) {
+    final bySlot = _bySlotIds(ids, splitCompositeLineId);
+    final asText = {for (final slot in bySlot.keys) slot: <int>{}};
+    FutureOr<Map<int, Uint8List>> read(SeforimDataSource part, int slot) {
+      if (part is LineBytesSource) return (part as LineBytesSource).lineBytes(bySlot[slot]!, asText[slot]!);
+      asText[slot]!.addAll(bySlot[slot]!);
+      return const {};
+    }
+
+    return _join<Map<int, Uint8List>, Map<int, Uint8List>>([
+      for (final slot in bySlot.keys) (slot, read(_bySlot[slot]!, slot)),
+    ], (all) {
+      for (final e in asText.entries) {
+        fallback.addAll([for (final id in e.value) compositeLineId(e.key, id)]);
+      }
+      return {
+        for (final (slot, m) in all)
+          for (final e in m.entries) compositeLineId(slot, e.key): e.value,
+      };
+    });
+  }
 
   /// Each part's [LineNotesSource.lineNoteRows]; a part that holds notes but
   /// cannot read them per line throws (its lines' texts would not be the

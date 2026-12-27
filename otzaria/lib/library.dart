@@ -5,7 +5,8 @@
 // SeforimDataSource. Everything below it stays public for hosts that need the
 // low-level calls.
 import 'dart:async';
-import 'dart:convert' show jsonEncode, utf8;
+import 'dart:collection' show Queue;
+import 'dart:convert' show jsonEncode;
 import 'dart:io' show Platform, stderr;
 import 'dart:typed_data' show Int32List, Int64List, Uint8List;
 
@@ -15,10 +16,9 @@ import 'semantic_search.dart';
 import 'data_source.dart';
 import 'grouping.dart';
 import 'index_builder.dart';
+import 'line_readers.dart';
 import 'note_ids.dart' show isVirtualId;
 import 'note_layout.dart' show LineNote, otzariaNoteLayout;
-import 'seforim_sql_db.dart' show SeforimSqlDb;
-import 'text_keys.dart';
 import 'user_documents.dart';
 import 'user_index.dart';
 
@@ -108,6 +108,10 @@ const int _firstChunk = 50;
 /// once, and the most lines whose texts or sections are read at once.
 const int _maxPull = 65536, _maxHitsRead = 8192, _maxTextsRead = 1024;
 
+/// The first candidates of a search the texts decide are read on this isolate,
+/// so the first screen waits for no other; past these, the [LineReaders] start.
+const int _readHere = 350;
+
 /// The most lines whose texts are read at once for [Grouping.identicalText], off
 /// this isolate: read in the order they are stored, the more the better.
 const int _maxKeysRead = 262144;
@@ -119,8 +123,9 @@ const int _holdMs = 4;
 const int _listEveryMs = 100;
 
 /// `SEFORIM_LIBRARY_TIMING=1`: [SeforimLibrary.search] writes, per read of
-/// hits the texts decide, the candidates read, how many passed and its
-/// milliseconds to stderr, as the engine's `SEFORIM_ENGINE_TIMING`.
+/// hits the texts decide, the candidates read, how many passed, and the
+/// milliseconds it waited for the texts and for the check, to stderr, as the
+/// engine's `SEFORIM_ENGINE_TIMING`.
 final bool _timing = Platform.environment['SEFORIM_LIBRARY_TIMING'] == '1';
 
 /// seforim.db + its index, ready to search; optionally a user index of host
@@ -180,8 +185,9 @@ final class SeforimLibrary {
   /// through [source] (the host's own data layer), and reads the book titles
   /// once (the result pages need them). [opener] opens the same database again
   /// on another isolate (as for [buildOrUpdateIndex]): [Grouping.identicalText]
-  /// reads the hits' texts there, through at most four data sources of its own,
-  /// and closes them when the grouping ends. [closeSource]: [close]
+  /// and a long search whose hits the texts decide ([SearchOptions.lineRegex])
+  /// read the hits' texts there, each through at most four data sources of its
+  /// own, closed when it ends. [closeSource]: [close]
   /// also closes [source]. [userIndexDir]: also opens (with
   /// [createUserIndex], creates) that user index and attaches it
   /// ([openUserIndex]). [warm]: the worker's index warms the pages a first
@@ -558,7 +564,7 @@ final class SeforimLibrary {
         return ResultList._(held, groups, show, maxRows > 0 && rows > maxRows ? maxRows : rows, complete);
       }
 
-      final readers = grouping == Grouping.identicalText ? run.readers = TextKeyReaders(_opener) : null;
+      final readers = grouping == Grouping.identicalText ? run.readers = LineReaders(_opener) : null;
       final sinceList = Stopwatch()..start();
       var shown = 0;
       // each read until a screen of rows is shown, then from time to time
@@ -643,32 +649,30 @@ final class SeforimLibrary {
         unawaited(s.info().then((i) => search.stamped(i.orderStamp), onError: (_) => search.stamped(null)));
         if (matchMode != SnippetMatchMode.bestWindow) await s.setMatchMode(matchMode);
         held.session = s;
-        final decided = options.lineRegex != null || await s.countNeedsText;
-        final most = decided ? _maxTextsRead : _maxPull;
-        var at = 0, chunk = _firstChunk;
-        while (true) {
-          // the rows on the screen first: the worker serves one call at a time
-          if (_rowsRead case final reading?) await reading.future;
-          search.check();
-          final clock = _timing && decided ? (Stopwatch()..start()) : null;
-          if (!s.isComplete && at + chunk > s.hitCount) await s.pull(at + chunk);
-          search.check();
-          if (at >= s.hitCount) break;
-          final hits = await s.hits(at, chunk < _maxHitsRead ? chunk : _maxHitsRead);
-          if (hits.isEmpty) break;
-          final passing = decided ? await _passing(s, hits, at) : hits;
-          search.check();
-          passing.forEach(held.add);
-          if (clock != null) {
-            stderr.writeln('  [library] read ${hits.length} at $at (hits in ${s.hitCount}${s.isComplete ? ', complete' : ''}): '
-                '${passing.length} passed; ${(clock.elapsedMicroseconds / 1000).toStringAsFixed(1)} ms');
+        if (options.lineRegex != null || await s.countNeedsText) {
+          await _decide(s, search.check, (passing) async {
+            passing.forEach(held.add);
+            held.hitCount = held.lines.length;
+            await Future.wait([for (final l in search.listeners) l.show()]);
+          });
+        } else {
+          var at = 0, chunk = _firstChunk;
+          while (true) {
+            // the rows on the screen first: the worker serves one call at a time
+            if (_rowsRead case final reading?) await reading.future;
+            search.check();
+            if (!s.isComplete && at + chunk > s.hitCount) await s.pull(at + chunk);
+            search.check();
+            if (at >= s.hitCount) break;
+            final hits = await s.hits(at, chunk < _maxHitsRead ? chunk : _maxHitsRead);
+            if (hits.isEmpty) break;
+            search.check();
+            hits.forEach(held.add);
+            at += hits.length;
+            held.hitCount = s.hitCount;
+            await Future.wait([for (final l in search.listeners) l.show()]);
+            if (chunk < _maxPull) chunk = chunk * 8 < _maxPull ? chunk * 8 : _maxPull;
           }
-          at += hits.length;
-          held.hitCount = decided ? held.lines.length : s.hitCount;
-          await Future.wait([for (final l in search.listeners) l.show()]);
-          // few candidates pass a text's check, and each text read is slow: the
-          // reads grow slowly there
-          if (chunk < most) chunk = chunk * (decided ? 2 : 8) < most ? chunk * (decided ? 2 : 8) : most;
         }
         search.check();
         held.setCounts(await s.counts());
@@ -698,46 +702,114 @@ final class SeforimLibrary {
     }
   }
 
-  /// The hits of [hits] (the search's from [first] on, the next ones to count)
-  /// whose texts pass, counted: the totals follow, and a line regex's cap ends
-  /// the search where it is met (the hits past it are left out).
-  Future<List<PlacedHit>> _passing(AsyncSearchSession s, List<PlacedHit> hits, int first) async {
-    int kept() => (s.hitCount - first).clamp(0, hits.length);
-    final pairs = hits.any((h) => h.nextLineId != null);
-    // hits of one line each from seforim.db on an index without text parts (a
-    // line of parts is laid out with its notes as a Dart string first): the
-    // engine reads each library line's UTF-8 as the database holds it (a
-    // footnote's or a user document's line is read as a string, then encoded)
-    final db = source is SeforimSqlDb ? source as SeforimSqlDb : null;
-    List<bool> passed;
-    if (db != null && !_textParts && !pairs) {
-      final asText = {for (final h in hits) if (_isUser(h.lineId) || isVirtualId(h.lineId)) h.lineId};
-      // a row whose bytes are not well-formed joins the lines read as strings
-      final bytes = db.lineBytes([for (final h in hits) if (!asText.contains(h.lineId)) h.lineId], asText);
-      final texts = asText.isEmpty ? const <int, String>{} : await _texts(asText);
-      (_, passed) = await s.countBatchPassingBytes(
-          [for (final h in hits) bytes[h.lineId] ?? utf8.encode(texts[h.lineId] ?? '')]);
-    } else {
-      final texts = await _texts({for (final h in hits) h.lineId, for (final h in hits) ?h.nextLineId});
-      final lines = [for (final h in hits) texts[h.lineId] ?? ''];
-      if (pairs) {
-        // a count of pairs does not say which passed: they are located
-        final next = [for (final h in hits) h.nextLineId == null ? null : texts[h.nextLineId]];
-        await s.countBatchPairs(lines, next);
-        final located = await s.locatePairs(lines.sublist(0, kept()), next.sublist(0, kept()));
-        passed = [for (final x in located) x != null];
-      } else {
-        (_, passed) = await s.countBatchPassing(lines);
+  /// Reads the texts of [s]'s hits, which decide them, in hit order: each
+  /// read's hits that pass, counted, go to [passed], one read after the other.
+  /// The totals follow, and a line regex's cap ends the search where it is met
+  /// (the hits past it are left out). [check] throws when the search ended.
+  ///
+  /// The first screens are read on this isolate; a search that goes on is read
+  /// by [LineReaders], several reads ahead of the engine's check (itself on
+  /// every processor), at most two per reader: what is held follows that, not
+  /// the search. Until the readers have opened the database, this isolate reads
+  /// on.
+  Future<void> _decide(
+      AsyncSearchSession s, void Function() check, Future<void> Function(List<PlacedHit> passing) passed) async {
+    final asked = Queue<({List<PlacedHit> hits, int first, Future<LineBatch> texts})>();
+    LineReaders? readers;
+    var at = 0, chunk = _firstChunk, whole = false;
+    try {
+      while (true) {
+        // the rows on the screen first: the worker serves one call at a time
+        if (_rowsRead case final reading?) await reading.future;
+        check();
+        if (readers == null && at >= _readHere && (!s.isComplete || s.hitCount - at > _maxTextsRead)) {
+          readers = LineReaders(_opener)..start();
+        }
+        final off = readers != null && readers.ready ? readers : null;
+        while (asked.length < (off == null ? 1 : 2 * LineReaders.most)) {
+          // with reads underway only what the engine has found is taken
+          if (!s.isComplete && at + chunk > s.hitCount) await s.pull(at + chunk, timeoutMs: asked.isEmpty ? -1 : 0);
+          check();
+          if (at >= s.hitCount || asked.isNotEmpty && !s.isComplete && at + chunk > s.hitCount) break;
+          final hits = await s.hits(at, chunk);
+          check();
+          if (hits.isEmpty) break;
+          asked.add((hits: hits, first: at, texts: _linesOf(hits, off)..ignore()));
+          at += hits.length;
+          // few candidates pass a text's check, and each text read is slow: the
+          // reads grow slowly
+          if (chunk < _maxTextsRead) chunk = chunk * 2 < _maxTextsRead ? chunk * 2 : _maxTextsRead;
+        }
+        if (asked.isEmpty) break;
+        final (:hits, :first, :texts) = asked.removeFirst();
+        final clock = _timing ? (Stopwatch()..start()) : null;
+        final batch = await texts;
+        final waited = clock?.elapsedMicroseconds;
+        check();
+        final flags = await s.countLines(batch, first);
+        check();
+        final passing = [for (var i = 0; i < hits.length; i++) if (flags[i]) hits[i]];
+        if (clock != null) {
+          stderr.writeln('  [library] read ${hits.length} at $first (hits in ${s.hitCount}${s.isComplete ? ', complete' : ''}): '
+              '${passing.length} passed; texts waited for ${(waited! / 1000).toStringAsFixed(1)} ms'
+              '${off == null ? '' : ' (readers)'}, checked ${((clock.elapsedMicroseconds - waited) / 1000).toStringAsFixed(1)} ms');
+        }
+        // the cap was met in this read: the hits asked for after it are gone
+        if (s.hitCount < at) {
+          asked.clear();
+          at = s.hitCount;
+        }
+        await passed(passing);
+      }
+      whole = true;
+    } finally {
+      if (readers != null) {
+        final closing = readers.close();
+        _closingReaders.add(closing);
+        final closed = closing.whenComplete(() => _closingReaders.remove(closing));
+        // a search that found everything does not wait for its isolates' end
+        // ([close] does); one that was ended or failed leaves nothing running
+        if (whole) {
+          closed.ignore();
+        } else {
+          await closed;
+        }
       }
     }
-    return [for (var i = 0; i < kept() && i < passed.length; i++) if (passed[i]) hits[i]];
+  }
+
+  /// The ends of [LineReaders] not awaited by their search.
+  final _closingReaders = <Future<void>>{};
+
+  /// The texts of [hits] for the engine's check, read by [readers], or here
+  /// (null). User lines come from the user index, on the worker.
+  Future<LineBatch> _linesOf(List<PlacedHit> hits, LineReaders? readers) async {
+    final next = hits.any((h) => h.nextLineId != null) ? [for (final h in hits) h.nextLineId] : null;
+    final user = {
+      for (final h in hits) if (_isUser(h.lineId)) h.lineId,
+      for (final id in next ?? const <int?>[]) if (id != null && _isUser(id)) id,
+    }.toList();
+    final given = <int, String>{};
+    if (user.isNotEmpty) {
+      final texts = await userLineTexts(user);
+      for (var i = 0; i < user.length; i++) {
+        given[user[i]] = texts[i] ?? '';
+      }
+    }
+    final check = (
+      lines: Int64List.fromList([for (final h in hits) h.lineId]),
+      next: next,
+      given: given,
+      textParts: _textParts,
+    );
+    return readers == null ? readLines(source, check) : readers.lines(check);
   }
 
   /// Groups the hits of [held] not in [groups] yet (Otzaria's grouping, by the
   /// host: grouping.dart), reading only their section keys from the index, or
   /// with [readers] their texts' keys: a screen of hits first, then ever more at
   /// once.
-  Future<void> _group(_SearchRun run, _Held held, _Groups groups, TextKeyReaders? readers,
+  Future<void> _group(_SearchRun run, _Held held, _Groups groups, LineReaders? readers,
       Future<void> Function() arrived) async {
     final sinceTurn = Stopwatch()..start();
     while (groups.grouped < held.lines.length) {
@@ -905,7 +977,7 @@ final class SeforimLibrary {
   /// [ids], in one part or more: its text as the source holds it (as Otzaria
   /// 7.6.2 hashed the line it indexed; a user line's stored text), 0 for none.
   /// Only the keys come to this isolate, and the user lines' texts on their way.
-  Future<List<Int64List>> _textKeys(TextKeyReaders readers, Int64List ids) async {
+  Future<List<Int64List>> _textKeys(LineReaders readers, Int64List ids) async {
     final user = [for (var i = 0; i < ids.length; i++) if (_isUser(ids[i])) i];
     if (user.isEmpty) return readers.ofLines(ids);
     final lib = [for (var i = 0; i < ids.length; i++) if (!_isUser(ids[i])) i];
@@ -1024,7 +1096,7 @@ final class SeforimLibrary {
     if (c.exact && !c.declined) return HitCounts(c.total, c.byBook, c.total, true);
     final s = await worker.searchStreaming(options, cancel: cancel);
     try {
-      return await _exactCounts(s);
+      return await _exactCounts(s, cancel);
     } finally {
       await s.close();
     }
@@ -1036,28 +1108,16 @@ final class SeforimLibrary {
   Future<SearchCount> count(SearchOptions options, {SearchCancelToken? cancel}) =>
       worker.count(options, cancel: cancel);
 
-  Future<HitCounts> _exactCounts(AsyncSearchSession s) async {
-    if (!await s.countNeedsText) {
-      while (!s.isComplete) {
-        await s.pull(s.hitCount + 65536);
-      }
+  Future<HitCounts> _exactCounts(AsyncSearchSession s, SearchCancelToken? cancel) async {
+    if (await s.countNeedsText) {
+      await _decide(s, () {
+        if (_closed) throw SearchEndedError('the library is closed');
+        if (cancel?.isCancelled ?? false) throw SearchCancelledException('search cancelled');
+      }, (_) async {});
       return s.counts();
     }
-    // the texts decide: count as the hits stream in (a line regex's stream
-    // waits for this; its cap ends the search here), from where the counts
-    // stand
-    for (var offset = (await s.counts()).validated;;) {
-      if (!s.isComplete && offset + 2048 > s.hitCount) await s.pull(offset + 2048);
-      if (offset >= s.hitCount) break;
-      final page = await s.hits(offset, 2048);
-      final texts = await _texts({for (final h in page) h.lineId, for (final h in page) ?h.nextLineId});
-      final lines = [for (final h in page) texts[h.lineId] ?? ''];
-      if (page.any((h) => h.nextLineId != null)) {
-        await s.countBatchPairs(lines, [for (final h in page) h.nextLineId == null ? null : texts[h.nextLineId]]);
-      } else {
-        await s.countBatch(lines);
-      }
-      offset += page.length;
+    while (!s.isComplete) {
+      await s.pull(s.hitCount + 65536);
     }
     return s.counts();
   }
@@ -1205,6 +1265,7 @@ final class SeforimLibrary {
     }
     await _endSearches('the library is closed');
     if (_rowsRead case final reading?) await reading.future;
+    await Future.wait(_closingReaders.toList());
     _recent.clear();
     _semantic = null;
     await worker.close();

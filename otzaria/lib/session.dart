@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io' show Platform, stderr;
+import 'dart:isolate' show TransferableTypedData;
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -395,32 +396,44 @@ final class SearchSession implements Finalizable {
     }
   }
 
-  /// [countBatchPassing] for texts given as well-formed UTF-8 bytes (no
-  /// Dart string made of a line that does not pass): one native buffer.
-  (int, List<bool>) countBatchPassingBytes(List<Uint8List> texts) {
-    final n = texts.length;
-    var total = 0;
-    for (final t in texts) {
-      total += t.length;
-    }
+  /// Counts the next hits, from hit [first] on, as [countBatch], from their
+  /// texts in one block: whether each passed and was counted (false past a
+  /// line regex's cap).
+  List<bool> countLines(LineBatch batch, int first) {
+    final (lengths, pairs) = (batch.lengths, batch.pairs);
+    final n = pairs ? lengths.length ~/ 2 : lengths.length;
+    final bytes = batch._bytes.materialize().asUint8List();
     return using((a) {
-      final flags = a<Uint8>(n == 0 ? 1 : n);
-      final ptrs = a<Pointer<Uint8>>(n == 0 ? 1 : n);
-      final lens = a<Size>(n == 0 ? 1 : n);
-      final buf = a<Uint8>(total == 0 ? 1 : total);
-      final view = buf.asTypedList(total == 0 ? 1 : total);
+      final buf = a<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+      buf.asTypedList(bytes.length).setAll(0, bytes);
+      final ptrs = a<Pointer<Uint8>>(n == 0 ? 1 : n), nextPtrs = a<Pointer<Uint8>>(n == 0 ? 1 : n);
+      final lens = a<Size>(n == 0 ? 1 : n), nextLens = a<Size>(n == 0 ? 1 : n);
       var at = 0;
       for (var i = 0; i < n; i++) {
-        final t = texts[i];
-        view.setRange(at, at + t.length, t);
+        final length = lengths[pairs ? 2 * i : i];
         ptrs[i] = buf + at;
-        lens[i] = t.length;
-        at += t.length;
+        lens[i] = length;
+        at += length;
+        if (!pairs) continue;
+        final next = lengths[2 * i + 1];
+        nextPtrs[i] = next < 0 ? nullptr : buf + at;
+        nextLens[i] = next < 0 ? 0 : next;
+        if (next > 0) at += next;
       }
-      final passed = _n.countBatchPassing(_h, ptrs, lens, n, flags);
-      if (passed < 0) throw _n.error();
+      if (!pairs) {
+        final flags = a<Uint8>(n == 0 ? 1 : n);
+        if (_n.countBatchPassing(_h, ptrs, lens, n, flags) < 0) throw _n.error();
+        _afterCount();
+        return [for (var i = 0; i < n; i++) flags[i] != 0];
+      }
+      if (_n.countBatchPairs(_h, ptrs, lens, nextPtrs, nextLens, n) < 0) throw _n.error();
       _afterCount();
-      return (passed, [for (var i = 0; i < n; i++) flags[i] != 0]);
+      // a count of pairs does not say which passed: they are located
+      final kept = (hitCount - first).clamp(0, n);
+      final located = kept == 0
+          ? const <Snippet?>[]
+          : _readPairs(_n.takeBuffer(_n.locatePairs(_h, ptrs, lens, nextPtrs, nextLens, kept)), kept);
+      return [for (var i = 0; i < n; i++) i < kept && located[i] != null];
     });
   }
 
@@ -691,3 +704,36 @@ TextFindResult findInTexts(SearchOptions options, List<String> texts, {SearchCan
 
 List<TextMatch> _triples(List<int> marks) =>
     [for (var i = 0; i + 2 < marks.length; i += 3) TextMatch(marks[i], marks[i + 1], marks[i + 2])];
+
+/// The texts of a run of hits as UTF-8, one after the other in one block:
+/// crosses isolates without a copy, and is read once ([SearchSession.countLines]).
+final class LineBatch {
+  /// [lines]: each hit's text; [next]: its next line's, or null for a hit of one
+  /// line (null altogether: every hit is).
+  factory LineBatch(List<Uint8List> lines, [List<Uint8List?>? next]) {
+    if (next != null && next.length != lines.length) throw ArgumentError('one next text (or null) per text');
+    final lengths = Int32List(next == null ? lines.length : 2 * lines.length);
+    final parts = <Uint8List>[];
+    for (var i = 0; i < lines.length; i++) {
+      parts.add(lines[i]);
+      if (next == null) {
+        lengths[i] = lines[i].length;
+        continue;
+      }
+      lengths[2 * i] = lines[i].length;
+      lengths[2 * i + 1] = next[i]?.length ?? -1;
+      if (next[i] case final text?) parts.add(text);
+    }
+    // never a block of no bytes, which could read as one already taken
+    if (parts.every((p) => p.isEmpty)) parts.add(Uint8List(1));
+    return LineBatch._(TransferableTypedData.fromList(parts), lengths, next != null);
+  }
+
+  LineBatch._(this._bytes, this.lengths, this.pairs);
+  final TransferableTypedData _bytes;
+
+  /// Each text's bytes; with [pairs], each hit's line's and its next line's
+  /// (-1: a hit of one line).
+  final Int32List lengths;
+  final bool pairs;
+}
