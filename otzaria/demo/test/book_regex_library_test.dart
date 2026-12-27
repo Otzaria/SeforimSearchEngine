@@ -1,6 +1,7 @@
 // Regex words in one book through SeforimLibrary: what they mean is found from
 // the book's texts before the search. The same hits as the engine's own uncapped
 // search, the caller's request unchanged, and nothing read when there is no need.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -124,6 +125,8 @@ void main() {
           WordSpec('אמר', alternatives: [WordSpec(six, regex: six)]),
         ], books: [2]),
     'a book and its notes book': () => one([2, notesBookId(2)]),
+    'lines of a book and of its notes book': () => SearchOptions(
+        terms: [WordSpec(six, regex: six)], lineRanges: [(2, 10, 39), (notesBookId(2), 0, 3)]),
     'lines of a book': () => SearchOptions(terms: [WordSpec(six, regex: six)], lineRanges: [(2, 10, 39)]),
   };
   for (final parts in [false, true]) {
@@ -288,36 +291,138 @@ void main() {
     }
   });
 
-  // Catches: Otzaria's 100,000 lines, or the cap of forms, kept in one book.
-  test('a line regex in one book is sent without a cap', () {
-    Map<String, Object?> sent(void Function(SearchOptions o) scope) {
-      final options = userRegexOptions(r'/אמר רבי$/');
-      scope(options);
-      return options.toJson();
+  // Catches: `one_book` said of two books, or left out for a book with its notes book.
+  test('the engine is told that a book and its notes book are one', () {
+    Object? sent({List<int>? books, List<(int, int, int)>? ranges}) =>
+        SearchOptions(terms: [WordSpec('x')], books: books, lineRanges: ranges).toJson()['one_book'];
+    final notes = notesBookId(2);
+    expect(sent(books: [2, notes]), isTrue);
+    expect(sent(books: [notes, 2, 2]), isTrue);
+    expect(sent(ranges: [(2, 0, 5), (notes, 0, 5), (2, 9, 9)]), isTrue);
+    for (final books in [null, <int>[], [2], [2, 3], [2, notesBookId(3)], [2, 3, notes]]) {
+      expect(sent(books: books), isNull, reason: '$books');
     }
+  });
 
-    for (final scope in <void Function(SearchOptions)>[
-      (o) => o.books = [2],
-      (o) => o.books = [notesBookId(2), 2],
-      (o) => o.lineRanges = [(2, 0, 5), (2, 9, 9)],
-      (o) => o
-        ..books = [2, 3]
-        ..lineRanges = [(2, 0, 5), (4, 0, 5)],
-    ]) {
-      final json = sent(scope);
-      expect((json['max_hits'], json['max_expanded_terms']), (null, 0));
+  // Catches: the 2,000 forms or the most hits of a wider search kept for a line regex in a
+  // book with its notes book, by the library or by a host's own call.
+  test('a line regex in a book and its notes book is not capped', () async {
+    final (lib, _) = await open();
+    try {
+      final scope = [2, notesBookId(2)];
+      SearchOptions line() => userRegexOptions('/^רבי $six/')
+        ..books = scope
+        ..maxHits = 1
+        ..maxExpandedTerms = 1;
+      final pattern = RegExp('^רבי $six');
+      final want = [
+        for (final book in scope)
+          for (final l in lib.source.bookLines(book))
+            if (pattern.hasMatch(l.text.replaceAll('<h2>', ''))) l.id
+      ];
+      expect(want.where(isVirtualId), isNotEmpty);
+      expect(want.length, greaterThan(lines ~/ 3));
+      final (list, rows) = await searchRows(lib, line());
+      expect([for (final h in rows) h.lineId], unorderedEquals(want));
+      expect(list.truncated, isFalse);
+      expect((await lib.counts(line())).total, want.length);
+    } finally {
+      await lib.close();
     }
-    for (final scope in <void Function(SearchOptions)>[
-      (_) {},
-      (o) => o.books = [2, 3],
-      (o) => o.books = [2, notesBookId(3)],
-      (o) => o.lineRanges = [(2, 0, 5), (3, 0, 5)],
-    ]) {
-      final json = sent(scope);
-      expect((json['max_hits'], json['max_expanded_terms']), (otzariaMaxLineHits, null));
+  });
+
+  // Catches: two steps for the pair, or words of one of them alone; a word of the pair's
+  // texts missing from the request.
+  test('a book and its notes book: one step, the words of both', () async {
+    final index = SeforimIndex.open(notesIdx);
+    final source = SeforimDb.open(db);
+    try {
+      final scope = [2, notesBookId(2)];
+      final texts = {for (final book in scope) for (final l in source.bookLines(book)) l.id: l.text};
+      final options = one(scope)..maxExpandedTerms = 1;
+      final regex = BookRegex.open(index, options)!;
+      final asked = <int>{};
+      for (var ids = regex.wanted(30); ids.isNotEmpty; ids = regex.wanted(30)) {
+        asked.addAll(ids);
+        regex.addTexts(ids, [for (final id in ids) texts[id]]);
+      }
+      regex.fillTerms(options);
+      regex.close();
+      expect(asked, texts.keys.toSet());
+      final word = RegExp('(?<![א-ת])$six(?![א-ת])');
+      expect(options.terms.single.regexTerms!.toSet(),
+          {for (final text in texts.values) for (final m in word.allMatches(text)) m[0]});
+      final s = index.search(options);
+      expect((s.hitCount, s.info().truncated), (texts.length, false));
+      s.close();
+    } finally {
+      index.close();
+      source.close();
     }
-    // a search of words keeps the host's own
-    expect((one()..maxHits = 5).toJson()['max_hits'], 5);
+  });
+
+  // Catches: a book regex whose lines were cut short by a cancel taken as whole.
+  test('a cancelled step gives no request', () async {
+    final (lib, _) = await open();
+    try {
+      final token = SearchCancelToken();
+      final regex = (await AsyncBookRegex.open(lib.worker, one(), cancel: token))!;
+      token.cancel();
+      await expectLater(regex.wanted(1000), throwsA(isA<SearchCancelledException>()));
+      await expectLater(regex.wanted(1000), throwsA(isA<SearchCancelledException>()));
+      await expectLater(regex.filled(), throwsA(isA<SearchCancelledException>()));
+      await regex.close();
+    } finally {
+      await lib.close();
+    }
+  });
+
+  // Catches: a close of the user index (or the library) that completes while one of these
+  // still reads, or leaves it running.
+  test('closing the user index, or the library, ends each call and waits for it', () async {
+    final calls = <String, Future<Object?> Function(SeforimLibrary)>{
+      'counts': (lib) => lib.counts(one()),
+      'count': (lib) => lib.count(one()),
+      'the request': (lib) => lib.withBookRegexes(one()),
+      'combined': (lib) => lib.hybridSearch(HybridSearchRequest(query: 'רבי', fullText: one())),
+      'a combined session': (lib) => lib.hybridSession(HybridSearchRequest(query: 'רבי', fullText: one())),
+    };
+    for (final whole in [false, true]) {
+      final (lib, source) = await open();
+      try {
+        await lib.openUserIndex('${tmp.path}/user-$whole', create: true);
+        // (the library closes once)
+        for (final MapEntry(key: name, value: call) in whole ? calls.entries.take(1) : calls.entries) {
+          final reached = Completer<void>(), hold = Completer<void>();
+          source
+            ..hold = hold.future
+            ..onTexts = (_) {
+              if (!reached.isCompleted) reached.complete();
+            };
+          var over = false;
+          final ended = expectLater(call(lib), throwsA(isA<SearchEndedError>()), reason: name).then((_) => over = true);
+          await reached.future;
+          var closed = false;
+          final closing = (whole ? lib.close() : lib.closeUserIndex()).then((_) => closed = true);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(closed, isFalse, reason: '$name: its read is still underway');
+          source
+            ..hold = null
+            ..onTexts = null;
+          hold.complete();
+          await closing;
+          await ended;
+          expect(over, isTrue);
+        }
+        if (whole) {
+          await expectLater(lib.count(one()), throwsA(isA<SearchEndedError>()));
+        } else {
+          expect((await lib.count(one())).total, lines, reason: 'the library goes on');
+        }
+      } finally {
+        await lib.close();
+      }
+    }
   });
 }
 

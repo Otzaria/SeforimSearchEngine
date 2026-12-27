@@ -52,7 +52,7 @@ s.countNeedsText; s.countBatch(texts); s.counts();       // exact totals: HitCou
 index.search(options, cancel: t);                       // t = SearchCancelToken(); t.cancel() -> SearchCancelledException
 s.takeNewTerms();                                        // term table, indexed by SnippetMark.termId
 // regex words in ONE book: BookRegex.open(index, options) first (AsyncBookRegex on a SearchWorker), from the book's texts;
-// without it the search looks them up in the whole dictionary. SeforimLibrary does it itself.
+// without it the search looks them up in the whole dictionary (slow). SeforimLibrary does it itself.
 s.close(); index.close();
 ```
 

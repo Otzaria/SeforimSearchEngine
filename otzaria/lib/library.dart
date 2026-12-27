@@ -678,15 +678,39 @@ final class SeforimLibrary {
   /// Every search of this library does it by itself. For a host that searches
   /// through [worker]: the request given back also serves the further pages
   /// (its paging, order and context may be changed, its words and scope not).
-  /// [cancel] stops it ([SearchCancelledException]).
-  Future<SearchOptions> withBookRegexes(SearchOptions options, {SearchCancelToken? cancel}) async {
-    // a Finalizable local of this async function: alive until it ends
-    final SearchCancelToken? token = cancel;
+  /// [cancel] stops it ([SearchCancelledException]); [closeUserIndex] and [close]
+  /// end it as a search ([SearchEndedError]).
+  Future<SearchOptions> withBookRegexes(SearchOptions options, {SearchCancelToken? cancel}) async =>
+      AsyncBookRegex.isFor(options) ? _asRun(cancel, (token) => _bookRegexes(options, token)) : options;
+
+  /// Runs [call] as a running search: with a token cancelled when [cancel] is, or
+  /// when [closeUserIndex] or [close] ends the searches; they wait for its end.
+  Future<T> _asRun<T>(SearchCancelToken? cancel, Future<T> Function(SearchCancelToken token) call) async {
+    while (_userClosing != null) {
+      await _userClosing!.future;
+    }
+    if (_closed) throw SearchEndedError('the library is closed');
+    final run = _SearchRun(cancel);
+    final SearchCancelToken token = run.join(_EngineSearch()).token;
+    _runs.add(run);
+    try {
+      run.check();
+      return await call(token);
+    } catch (_) {
+      run.check(); // why it was ended
+      rethrow;
+    } finally {
+      _runs.remove(run);
+      run._finished.complete();
+    }
+  }
+
+  /// [withBookRegexes] inside a running search, whose [token] ends it.
+  Future<SearchOptions> _bookRegexes(SearchOptions options, SearchCancelToken token) async {
     void check() {
-      if (token?.isCancelled ?? false) throw SearchCancelledException('search cancelled');
+      if (token.isCancelled) throw SearchCancelledException('search cancelled');
     }
 
-    check();
     final regex = await AsyncBookRegex.open(worker, options, cancel: token);
     if (regex == null) return options;
     // as [_decide]: the first lines are read here, the others by the readers, a
@@ -713,7 +737,7 @@ final class SeforimLibrary {
         final (:lines, :texts) = asked.removeFirst();
         final batch = await texts;
         check();
-        await regex.addLines(lines, batch);
+        await regex.addLines(lines.ids, batch);
       }
       check();
       final filled = await regex.filled();
@@ -753,7 +777,7 @@ final class SeforimLibrary {
     _engineSearches++;
     try {
       // (no await without a regex: the options are sent as [request] was made)
-      final sent = AsyncBookRegex.isFor(options) ? await withBookRegexes(options, cancel: search.token) : options;
+      final sent = AsyncBookRegex.isFor(options) ? await _bookRegexes(options, search.token) : options;
       final s = await worker.searchStreaming(sent, cancel: search.token);
       try {
         // sent before the first read, so it does not wait behind one
@@ -1202,8 +1226,10 @@ final class SeforimLibrary {
     final known = _recent.stampOf(request) != null || _running.keys.any((k) => k.$1 == request);
     var sent = options;
     if (!known && !options.crossLine && options.lineRegex == null) {
-      if (AsyncBookRegex.isFor(options)) sent = await withBookRegexes(options, cancel: cancel);
-      final c = await worker.count(sent, cancel: cancel);
+      final c = await _asRun(cancel, (token) async {
+        if (AsyncBookRegex.isFor(options)) sent = await _bookRegexes(options, token);
+        return worker.count(sent, cancel: token);
+      });
       if (c.declined) return const HitCounts(0, {}, 0, false);
       if (c.exact) return HitCounts(c.total, c.byBook, c.total, true);
     }
@@ -1213,10 +1239,11 @@ final class SeforimLibrary {
 
   /// The totals of [options] without its hits (Otzaria's count with the
   /// first page): [SearchCount.exact] false means the texts decide (use
-  /// [counts]).
-  Future<SearchCount> count(SearchOptions options, {SearchCancelToken? cancel}) async =>
-      worker.count(AsyncBookRegex.isFor(options) ? await withBookRegexes(options, cancel: cancel) : options,
-          cancel: cancel);
+  /// [counts]). Ends with [SearchEndedError] as [counts] does.
+  Future<SearchCount> count(SearchOptions options, {SearchCancelToken? cancel}) => _asRun(
+      cancel,
+      (token) async => worker.count(AsyncBookRegex.isFor(options) ? await _bookRegexes(options, token) : options,
+          cancel: token));
 
   /// Every occurrence of [words] in the book [bookId] (find in an open book),
   /// with the engine's word rules: the index picks the lines, the text gives
@@ -1326,22 +1353,27 @@ final class SeforimLibrary {
   /// One page of a combined search: the full-text search on the library and the semantic
   /// search in the open set (none: the full-text lines alone, ranked the same way). The texts
   /// the ranking reads come from [source] (only the lines a window ranks). For more than one
-  /// page use [hybridSession] (separate calls rank different windows).
-  Future<HybridSearchResult> hybridSearch(HybridSearchRequest request, {SearchCancelToken? cancel}) async =>
-      worker.hybridSearch(await _hybridRequest(request, cancel), vectors: _semantic, cancel: cancel, texts: _lineTexts);
+  /// page use [hybridSession] (separate calls rank different windows). [closeUserIndex] and
+  /// [close] end it as a search ([SearchEndedError]).
+  Future<HybridSearchResult> hybridSearch(HybridSearchRequest request, {SearchCancelToken? cancel}) => _asRun(
+      cancel,
+      (token) async => worker.hybridSearch(await _hybridRequest(request, token),
+          vectors: _semantic, cancel: token, texts: _lineTexts));
 
   /// A combined result list paged in order ([AsyncHybridSession.page]), ranked with the open
   /// semantic set, the texts read from [source]. [AsyncHybridSession.close] when the list
   /// closes. [cancel] stops the opening: a regex in one book reads the book there, for every
   /// page ([withBookRegexes]).
-  Future<AsyncHybridSession> hybridSession(HybridSearchRequest request, {SearchCancelToken? cancel}) async =>
-      AsyncHybridSession.open(worker, await _hybridRequest(request, cancel), vectors: _semantic, texts: _lineTexts);
+  Future<AsyncHybridSession> hybridSession(HybridSearchRequest request, {SearchCancelToken? cancel}) => _asRun(
+      cancel,
+      (token) async => AsyncHybridSession.open(worker, await _hybridRequest(request, token),
+          vectors: _semantic, texts: _lineTexts));
 
-  Future<HybridSearchRequest> _hybridRequest(HybridSearchRequest r, SearchCancelToken? cancel) async {
+  Future<HybridSearchRequest> _hybridRequest(HybridSearchRequest r, SearchCancelToken token) async {
     final own = r.hostTexts || r.textColumn != null ? r : r.withHostTexts();
     final fullText = own.fullText;
     if (fullText == null || own.mode == HybridMode.semantic || !AsyncBookRegex.isFor(fullText)) return own;
-    return own.withFullText(await withBookRegexes(fullText, cancel: cancel));
+    return own.withFullText(await _bookRegexes(fullText, token));
   }
 
   Future<List<String?>> _lineTexts(List<int> ids) async {

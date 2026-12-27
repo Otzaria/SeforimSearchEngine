@@ -1,6 +1,6 @@
 /// Lines' texts read off the calling isolate: for the hits the texts decide
 /// (a [LineBatch] for the engine's check) and for identical-text grouping (only
-/// their keys, [lineDedupHash]); used by library.dart only.
+/// their keys, [lineDedupHash]); for library.dart ([readLines]: the demo too).
 library;
 
 import 'dart:async';

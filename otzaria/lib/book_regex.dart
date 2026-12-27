@@ -13,7 +13,8 @@ import 'session.dart' show LineBatch;
 SeforimNative get _n => SeforimNative.instance;
 
 /// The step before a search with regex words ([WordSpec.regex]) in ONE book (its book
-/// filter, or positions or lines of one book), where a regex has no expansion cap. The
+/// filter, or positions or lines of one book; its notes book with it,
+/// [SearchOptions.oneBook]), where a regex has no expansion cap. The
 /// words they mean are looked up in the index's dictionary where that is worth it for a
 /// book of that size; else they are read from the book's texts, which the host gives:
 ///
@@ -29,8 +30,10 @@ SeforimNative get _n => SeforimNative.instance;
 /// index.searchStreaming(options);
 /// ```
 ///
-/// A search without this finds the same: it looks the regexes up in the whole dictionary,
-/// which takes long in a large library.
+/// A search without this is not capped either: it looks the regexes up in the whole
+/// dictionary, which takes long in a large library. It finds the same lines as long as the
+/// texts given are those the index was built from (a line changed since: this finds the words
+/// its text has now, that one the words it had).
 final class BookRegex implements Finalizable {
   BookRegex._(this._handle, this._cancel) {
     _n.bookRegexFinalizer.attach(this, _handle, detach: this);
@@ -41,7 +44,15 @@ final class BookRegex implements Finalizable {
   // ignore: unused_field
   final SearchCancelToken? _cancel;
 
-  Pointer<Void> get _h => _handle == nullptr ? throw StateError('the book regex is closed') : _handle;
+  /// The error that ended it: lines asked for or given then are lost, so it is never whole.
+  Object? _failed;
+
+  Pointer<Void> get _h {
+    if (_failed case final error?) throw error;
+    return _handle == nullptr ? throw StateError('the book regex is closed') : _handle;
+  }
+
+  Never _fail() => throw _failed = _n.error();
 
   /// Null when there is nothing to do (no regex word, more than one book, or a line regex):
   /// search [options] as they are. [cancel] stops every call on it ([SearchCancelledException]).
@@ -55,11 +66,11 @@ final class BookRegex implements Finalizable {
 
   /// The ids of the next lines (at most [max]) whose texts are wanted; empty when there are no
   /// more, at once when the dictionary answered. The next lines may be asked for before the
-  /// texts of these are given.
+  /// texts of these are given. An error, a cancel too, ends it: every later call throws it.
   List<int> wanted(int max) => using((a) {
         final out = a<Uint64>(max < 1 ? 1 : max);
         final n = _n.bookRegexWanted(_h, out, max);
-        if (n < 0) throw _n.error();
+        if (n < 0) _fail();
         return [for (var i = 0; i < n; i++) out[i]];
       });
 
@@ -80,7 +91,7 @@ final class BookRegex implements Finalizable {
         ptrs[i] = p;
         lens[i] = l;
       }
-      if (_n.bookRegexAddTexts(_h, lines, ptrs, lens, n) < 0) throw _n.error();
+      if (_n.bookRegexAddTexts(_h, lines, ptrs, lens, n) < 0) _fail();
     });
   }
 
@@ -94,7 +105,7 @@ final class BookRegex implements Finalizable {
       for (var i = 0; i < ids.length; i++) {
         lines[i] = ids[i];
       }
-      if (_n.bookRegexAddTexts(_h, lines, native.texts, native.lengths, ids.length) < 0) throw _n.error();
+      if (_n.bookRegexAddTexts(_h, lines, native.texts, native.lengths, ids.length) < 0) _fail();
     });
   }
 

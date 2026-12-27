@@ -8,12 +8,11 @@ import 'models.dart';
 import 'session.dart' show LineBatch;
 
 /// Lines of a book whose texts an [AsyncBookRegex] wants. [more]: there may be others.
-typedef BookRegexLines = ({int part, Int64List ids, bool more});
+typedef BookRegexLines = ({Int64List ids, bool more});
 
 /// [BookRegex] on a [SearchWorker]'s index, for a host that searches through the worker's own
 /// calls (`SeforimLibrary` does this itself, and gives the filled request:
-/// `SeforimLibrary.withBookRegexes`). A book and its notes book searched together
-/// ([SearchOptions.oneBook]) are one book here.
+/// `SeforimLibrary.withBookRegexes`).
 ///
 /// ```dart
 /// final regex = await AsyncBookRegex.open(worker, options, cancel: token);
@@ -22,7 +21,7 @@ typedef BookRegexLines = ({int part, Int64List ids, bool more});
 ///     for (var more = true; more;) {
 ///       final lines = await regex.wanted(1000);
 ///       more = lines.more;
-///       if (lines.ids.isNotEmpty) await regex.addLines(lines, await textsOf(lines.ids));
+///       if (lines.ids.isNotEmpty) await regex.addLines(lines.ids, await textsOf(lines.ids));
 ///     }
 ///     options = await regex.filled();
 ///   } finally {
@@ -57,19 +56,23 @@ final class AsyncBookRegex {
 
   // (static: their closures hold nothing but their arguments)
   static Object? Function(WorkerObjects) _open(SearchOptions options, int cancel) =>
-      (o) => o.put(_BookRegexes.open(o.index, options, cancel == 0 ? null : SearchCancelToken.at(cancel)));
+      (o) => o.put(_Opened(
+          options, BookRegex.open(o.index, options, cancel: cancel == 0 ? null : SearchCancelToken.at(cancel))));
 
   /// The next lines (at most [max]) whose texts are wanted. None when the index's dictionary
   /// answered. The next may be asked for before the texts of these are given.
   Future<BookRegexLines> wanted(int max) => _worker.run(_wanted(_id, max));
 
-  static Object? Function(WorkerObjects) _wanted(int id, int max) => (o) => o.get<_BookRegexes>(id).wanted(max);
+  static Object? Function(WorkerObjects) _wanted(int id, int max) => (o) {
+        final ids = o.get<_Opened>(id).regex?.wanted(max) ?? const <int>[];
+        return (ids: Int64List.fromList(ids), more: ids.isNotEmpty && ids.length >= max);
+      };
 
-  /// [BookRegex.addLines] of [lines]' texts.
-  Future<void> addLines(BookRegexLines lines, LineBatch texts) => _worker.run(_add(_id, lines.part, lines.ids, texts));
+  /// [BookRegex.addLines].
+  Future<void> addLines(Int64List ids, LineBatch texts) => _worker.run(_add(_id, ids, texts));
 
-  static Object? Function(WorkerObjects) _add(int id, int part, Int64List ids, LineBatch texts) => (o) {
-        o.get<_BookRegexes>(id).parts[part].addLines(ids, texts);
+  static Object? Function(WorkerObjects) _add(int id, Int64List ids, LineBatch texts) => (o) {
+        o.get<_Opened>(id).regex!.addLines(ids, texts);
         return null;
       };
 
@@ -78,7 +81,11 @@ final class AsyncBookRegex {
   /// its words and its scope may not.
   Future<SearchOptions> filled() => _worker.run(_filled(_id));
 
-  static Object? Function(WorkerObjects) _filled(int id) => (o) => o.get<_BookRegexes>(id).filled();
+  static Object? Function(WorkerObjects) _filled(int id) => (o) {
+        final opened = o.get<_Opened>(id);
+        opened.regex?.fillTerms(opened.options);
+        return opened.options;
+      };
 
   /// Frees it on the worker (which frees it too when it closes). Idempotent.
   Future<void> close() async {
@@ -88,7 +95,7 @@ final class AsyncBookRegex {
   }
 
   static Object? Function(WorkerObjects) _close(int id) => (o) {
-        (o.remove(id) as _BookRegexes?)?.close();
+        (o.remove(id) as _Opened?)?.close();
         return null;
       };
 }
@@ -106,81 +113,11 @@ Iterable<WordSpec> _regexWords(SearchOptions options) sync* {
   }
 }
 
-/// On the worker: a [BookRegex] of the book, and one of its notes book when that is searched
-/// with it (the engine takes them for two).
-final class _BookRegexes {
-  _BookRegexes._(this._options, this.parts);
-  final SearchOptions _options;
+/// On the worker: the copy of the options, and what is to be found out for them (null: nothing).
+final class _Opened {
+  _Opened(this.options, this.regex);
+  final SearchOptions options;
+  final BookRegex? regex;
 
-  /// None: nothing to find out ([BookRegex.open]).
-  final List<BookRegex> parts;
-
-  /// The part whose lines are asked for now.
-  var _at = 0;
-
-  static _BookRegexes open(SeforimIndex index, SearchOptions options, SearchCancelToken? cancel) {
-    final books = options.books;
-    final parts = <BookRegex>[];
-    void add() {
-      if (BookRegex.open(index, options, cancel: cancel) case final regex?) parts.add(regex);
-    }
-
-    try {
-      switch (options.oneBook) {
-        case [final book, final notes]:
-          for (final id in [book, notes]) {
-            options.books = [id];
-            add();
-          }
-        default:
-          add();
-      }
-    } catch (_) {
-      for (final regex in parts) {
-        regex.close();
-      }
-      rethrow;
-    } finally {
-      options.books = books;
-    }
-    return _BookRegexes._(options, parts);
-  }
-
-  BookRegexLines wanted(int max) {
-    while (_at < parts.length) {
-      final part = _at;
-      final ids = parts[part].wanted(max);
-      if (ids.length < max) _at++;
-      if (ids.isNotEmpty) return (part: part, ids: Int64List.fromList(ids), more: _at < parts.length);
-    }
-    return (part: 0, ids: Int64List(0), more: false);
-  }
-
-  SearchOptions filled() {
-    if (parts.length < 2) {
-      for (final regex in parts) {
-        regex.fillTerms(_options);
-      }
-      return _options;
-    }
-    // what a regex means in the two books together
-    final words = _regexWords(_options).toList();
-    final terms = [for (final _ in words) <String>{}];
-    for (final regex in parts) {
-      regex.fillTerms(_options);
-      for (final (i, word) in words.indexed) {
-        terms[i].addAll(word.regexTerms ?? const []);
-      }
-    }
-    for (final (i, word) in words.indexed) {
-      word.regexTerms = terms[i].toList()..sort();
-    }
-    return _options;
-  }
-
-  void close() {
-    for (final regex in parts) {
-      regex.close();
-    }
-  }
+  void close() => regex?.close();
 }
