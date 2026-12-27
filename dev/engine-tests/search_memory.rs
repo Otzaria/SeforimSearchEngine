@@ -54,7 +54,8 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static HEAP: Counted = Counted;
 
-/// Enough for a search to read them in parts (from 256 * 1024 docs of one segment on).
+/// Enough for a search to read them in parts (from 256 * 1024 docs of one segment on, when the word
+/// that drives it is in enough of them: `parts_worth`).
 const LINES: u64 = 300_000;
 /// Forms with a list of more than one block (128 docs), and rare ones. Under the 2,000 terms a
 /// word may match.
@@ -437,7 +438,7 @@ fn a_search_opens_each_words_lists_once(dir: &std::path::Path) {
             };
             assert_eq!(opened(&in_sections).0, words, "{name}: sections");
         }
-        // by relevance the scores open lists too: as many with base books, a group of their own
+        // by relevance the scores open lists too: no more with base books, a group of their own
         let plain = SearchRequest {
             order: ResultsOrder::Relevance,
             ..request.clone()
@@ -446,7 +447,15 @@ fn a_search_opens_each_words_lists_once(dir: &std::path::Path) {
             base_books: vec![1],
             ..plain.clone()
         };
-        assert_eq!(opened(&based), opened(&plain), "{name}: base books");
+        // (fewer where one scan of both groups was the complete order)
+        let (plain, based) = (opened(&plain), opened(&based));
+        assert_eq!(based.1, plain.1, "{name}: base books");
+        assert!(
+            based.0 <= plain.0,
+            "{name}: base books opened {} lists, {} without",
+            based.0,
+            plain.0
+        );
     }
     // one word: its hits all score alike, or each group's in turn
     let one_word = |base_books: Vec<u64>| SearchRequest {

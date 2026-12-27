@@ -74,3 +74,6 @@ jobs:
       - name: this commit on one thread (what the doc ranges side by side gain)
         timeout-minutes: 35
         run: '"$RUNNER_TEMP/new.exe" C:/bench/indexes/ours-pos 1'
+      - name: where the time goes (this commit, the engine's own stage timings)
+        timeout-minutes: 35
+        run: 'SEFORIM_ENGINE_TIMING=1 "$RUNNER_TEMP/new.exe" C:/bench/indexes/ours-pos 2>&1'
