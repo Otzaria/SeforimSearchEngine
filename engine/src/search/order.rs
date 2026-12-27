@@ -1454,6 +1454,10 @@ impl PendingScores {
 /// Relevance hits at or above this count are scored in parallel ranges.
 const PARALLEL_SCORE_MIN: usize = 32 * 1024;
 
+/// A range of hits scored on its own has at least this many: it has a cursor of its own for every
+/// word of every part. (That and a hit's score both grow with the words.)
+const SCORE_RANGE_MIN: usize = 8 * 1024;
+
 /// The parts a [`ScorePlan`]'s hits score with.
 struct PlanSpecs<'a> {
     field: Field,
@@ -2052,11 +2056,12 @@ fn scored_in_ranges<T: Send>(
 ) -> Result<Vec<T>> {
     let pool = crate::search::searcher::pool::search_pool();
     let threads = pool.current_num_threads();
-    if keys.len() < PARALLEL_SCORE_MIN || threads < 2 {
+    let ranges = (keys.len() / SCORE_RANGE_MIN).min(threads * 2);
+    if ranges < 2 || threads < 2 {
         return range(keys);
     }
     use rayon::prelude::*;
-    let size = keys.len().div_ceil(threads * 2);
+    let size = keys.len().div_ceil(ranges);
     let parts: Vec<Result<Vec<T>>> = pool.install(|| keys.par_chunks(size).map(&range).collect());
     let mut out = Vec::with_capacity(keys.len());
     for part in parts {

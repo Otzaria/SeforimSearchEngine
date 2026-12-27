@@ -50,7 +50,7 @@ use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, COLLECT_BLOCK_BUFFE
 
 use crate::index::lines::LineIndex;
 use crate::search::searcher::pool::search_pool;
-use crate::search::searcher::{merge_ranges, CancelToken, HitScope};
+use crate::search::searcher::{merge_ranges, parts_for, CancelToken, HitScope};
 use crate::{Error, Result};
 
 /// A section: the line id of its opening line.
@@ -245,9 +245,6 @@ pub(crate) struct Found {
     segments: usize,
 }
 
-/// A part of a segment holds at least half this many docs of the ranges read.
-const RANGE_MIN_DOCS: usize = 256 * 1024;
-
 impl SectionWalk<'_> {
     /// The sections holding at least `min` of the words (`weights`), the word
     /// with the fewest lines read first. Each word is one walk, in parts of the
@@ -354,12 +351,13 @@ impl SectionWalk<'_> {
     ) -> Result<Vec<Part>> {
         let segments = self.searcher.segment_readers();
         let pool = search_pool();
-        let threads = pool.current_num_threads().max(1);
         // the first part of a segment takes the scorer already built
         type Task = (usize, DocRanges, Option<Box<dyn Scorer>>, Option<Arc<Mutex<Box<dyn Scorer>>>>);
         let mut tasks: Vec<Task> = Vec::new();
         for (s, scorer) in scorers.into_iter().enumerate() {
-            let parts = parts_of(&self.ranges[s], threads * 2);
+            let ranges = &self.ranges[s];
+            let reads = ranges.iter().map(|&(lo, hi)| u64::from(hi - lo) + 1).sum();
+            let parts = parts_of(ranges, parts_for(scorer.as_ref(), reads, segments[s].max_doc()));
             // a scorer that is not read: it holds the posting lists the parts' scorers share until
             // the last of the parts is done
             let held = match parts.len() {
@@ -475,15 +473,14 @@ fn merge_docs(a: Vec<DocId>, b: Vec<DocId>) -> Vec<DocId> {
     out
 }
 
-/// `ranges` in at most `max` parts of about as many docs each, in order; few
-/// docs are one part, none is none.
-pub(crate) fn parts_of(ranges: &DocRanges, max: usize) -> Vec<DocRanges> {
+/// `ranges` in at most `parts` parts of about as many docs each, in order (no
+/// doc: none).
+pub(crate) fn parts_of(ranges: &DocRanges, parts: usize) -> Vec<DocRanges> {
     let docs: usize = ranges.iter().map(|&(lo, hi)| (hi - lo) as usize + 1).sum();
     if docs == 0 {
         return Vec::new();
     }
-    let parts = if docs < RANGE_MIN_DOCS { 1 } else { max.clamp(1, docs / (RANGE_MIN_DOCS / 2)) };
-    let size = docs.div_ceil(parts);
+    let size = docs.div_ceil(parts.max(1));
     let mut out = vec![DocRanges::new()];
     let mut room = size;
     for &(mut lo, hi) in ranges {

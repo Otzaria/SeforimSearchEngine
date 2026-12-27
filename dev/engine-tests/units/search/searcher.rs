@@ -4123,7 +4123,8 @@ fn a_search_in_one_book_reads_that_book_alone() {
 /// the start.
 #[test]
 fn scan_parts_hold_each_doc_once() {
-    use seforim_engine::search::searcher::{pool::search_pool, scan_parts};
+    use seforim_engine::search::searcher::scan_parts;
+    const PARTS: usize = 8;
     const MAX: u32 = 3_000_000;
     let long: Vec<(u32, u32)> = vec![(5, 5), (10, 400_000), (400_002, 900_000), (2_000_000, MAX - 1)];
     let many: Vec<(u32, u32)> = (0..MAX / 3).map(|i| (i * 3, i * 3 + 1)).collect();
@@ -4132,7 +4133,7 @@ fn scan_parts_hold_each_doc_once() {
         for start in [0, 8, 400_001, 500_000, MAX - 1] {
             let left: Vec<(u32, u32)> =
                 docs.iter().filter(|r| r.1 >= start).map(|r| (r.0.max(start), r.1)).collect();
-            let parts = scan_parts(start, MAX, Some(&docs));
+            let parts = scan_parts(start, MAX, Some(&docs), PARTS);
             let mut joined: Vec<(u32, u32)> = Vec::new();
             let mut end = start;
             for (lo, hi, own) in &parts {
@@ -4150,15 +4151,40 @@ fn scan_parts_hold_each_doc_once() {
             }
             assert!(joined == left, "from {start}: {} ranges, {} wanted", joined.len(), left.len());
             let wanted: u32 = left.iter().map(|r| r.1 - r.0 + 1).sum();
-            if wanted >= 1_000_000 && search_pool().current_num_threads() > 1 {
-                assert!(parts.len() > 1, "from {start}: {wanted} docs in one part");
-            }
+            assert_eq!(parts.len(), PARTS.min(wanted.div_ceil(wanted.div_ceil(PARTS as u32).max(1)) as usize), "from {start}");
         }
     }
     // every doc: the parts meet
-    let parts = scan_parts(8, MAX, None);
+    let parts = scan_parts(8, MAX, None, PARTS);
+    assert_eq!(parts.len(), PARTS);
     assert_eq!((parts[0].0, parts[parts.len() - 1].1), (8, MAX));
     assert!(parts.windows(2).all(|w| w[0].1 == w[1].0) && parts.iter().all(|p| p.2.is_none()));
+}
+
+/// A scan is split by what it costs, the docs of the clause that drives it, not by the segment.
+///
+/// Catches: a rare word's scan split over every thread (issue #72: slower with 4 threads than with
+/// one), parts whose scorers each read again up to a first hit far away, a common word read by one
+/// thread.
+#[test]
+fn a_scan_is_split_by_the_docs_that_drive_it() {
+    use seforim_engine::search::searcher::parts_worth;
+    const MAX: u32 = 8_000_000;
+    let all = u64::from(MAX);
+    // a rare word, whatever the threads; a common one: 2 parts a thread; one thread: one part
+    assert_eq!(parts_worth(20_000, 0, all, MAX, 16), 1);
+    assert_eq!(parts_worth(3_000_000, 0, all, MAX, 4), 8);
+    assert_eq!(parts_worth(3_000_000, 0, all, MAX, 1), 1);
+    // between them, by its docs
+    let some = parts_worth(130_000, 0, all, MAX, 16);
+    assert!((2..=4).contains(&some), "{some}");
+    // a common word in few of its docs
+    assert_eq!(parts_worth(3_000_000, 0, 50_000, MAX, 4), 1);
+    // the first hit in the middle: every part would read half the docs again
+    assert_eq!(parts_worth(3_000_000, MAX / 2, all / 2, MAX, 4), 1);
+    // a cost above the segment's docs (a phrase's) counts as all of them; an empty segment
+    assert_eq!(parts_worth(u64::MAX, 0, all, MAX, 4), 8);
+    assert_eq!(parts_worth(0, 0, 0, 0, 4), 1);
 }
 
 /// An index with positions whose segment lost its positions file is refused

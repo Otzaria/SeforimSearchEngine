@@ -54,7 +54,8 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static HEAP: Counted = Counted;
 
-/// Enough for a search to read them in parts (from 256 * 1024 docs of one segment on).
+/// Enough for a search to read them in parts (from 256 * 1024 docs of one segment on, when the word
+/// that drives it is in enough of them: `parts_worth`).
 const LINES: u64 = 300_000;
 /// Forms with a list of more than one block (128 docs), and rare ones. Under the 2,000 terms a
 /// word may match.

@@ -83,7 +83,7 @@ impl Drop for CancelLink<'_> {
 /// the doc it stopped at (`TERMINATED` when spent). The one alive-checked
 /// drain every hand-walked scorer goes through.
 /// A segment of at least this many docs (past the resume point) is
-/// collected in doc ranges on the search pool.
+/// collected by [`collect_segment`], in parts when its hits are worth it.
 const PARALLEL_COLLECT_MIN_DOCS: usize = 256 * 1024;
 
 /// A streamed relevance order of any-order words scans at most this many
@@ -116,9 +116,9 @@ pub(crate) struct OrderGroup {
 pub(crate) type OrderGroups = std::collections::VecDeque<OrderGroup>;
 
 /// Every hit of `weight` in `segment` (its ordinal `ord`) from doc `start` on, with its doc, in
-/// doc order. A large segment is collected in doc ranges on the search pool, each with its own
-/// scorer and collector, joined in doc order; `first`, a scorer the walks already ran in, takes
-/// the first range (else it is built here, before the fan-out: a walk's capped term set,
+/// doc order. Many docs to read are collected in doc ranges on the search pool
+/// ([`parts_worth`]), each with its own scorer and collector, joined in doc order; `first`, a scorer
+/// just built (the walks already ran in it), takes the first range (else it is built here, before the fan-out: a walk's capped term set,
 /// computed by the weight's first scorer, is then computed once, not by every range at once).
 /// `docs`: the segment's docs that can hold a hit ([`LineIndex::scope_doc_ranges`]; None: all):
 /// no other is read.
@@ -135,7 +135,6 @@ pub(crate) fn collect_segment(
 ) -> Result<(Vec<PlacedHit>, Vec<DocId>)> {
     use rayon::prelude::*;
     let pool = crate::search::searcher::pool::search_pool();
-    let ranges = scan_parts(start, segment.max_doc(), docs);
     let first = match first {
         Some(scorer) => scorer,
         None => pool.install(|| weight.scorer(segment, 1.0))?,
@@ -143,6 +142,7 @@ pub(crate) fn collect_segment(
     if first.doc() == tantivy::TERMINATED {
         return Ok((Vec::new(), Vec::new()));
     }
+    let ranges = scan_ranges(first.as_ref(), start, segment.max_doc(), docs);
     let _lists = held_lists(weight, segment, ranges.len())?;
     let first = std::sync::Mutex::new(Some(first));
     let range = |i: usize, (lo, hi, docs): &ScanPart| -> Result<(Vec<PlacedHit>, Vec<DocId>)> {
@@ -196,25 +196,57 @@ fn held_lists(weight: &dyn tantivy::query::Weight, segment: &SegmentReader, part
 /// them in it (inclusive, sorted, disjoint; the docs between them are jumped over).
 pub type ScanPart = (DocId, DocId, Option<Vec<(DocId, DocId)>>);
 
-/// The parts a segment's docs from `start` on are collected or counted in: 2 per search-pool
-/// thread when there are many docs to read and several threads, else one. `docs`: the only ones
-/// to read (none: no part). (Public for the tests.)
+/// A part of a scan reads at least this many docs of the clause that drives the scorer: a part
+/// has a scorer of its own, every word's cursor in it, which fewer docs do not pay for.
+const SCAN_PART_MIN_DOCS: u64 = 32 * 1024;
+
+/// In how many parts a scan of `reads` docs of a segment is worth reading on `threads` threads (at
+/// most 2 each). What it costs follows the docs of the clause that drives the scorer (its `cost`:
+/// of an AND the rarest word's), not the segment's: they are taken to be spread evenly over it.
+/// `first`: the scorer's first hit. Building a scorer reads up to there, so every part does, and
+/// so does the scorer that holds the lists ([`held_lists`]). (Public for the tests.)
 #[doc(hidden)]
-pub fn scan_parts(start: DocId, max_doc: DocId, docs: Option<&[(DocId, DocId)]>) -> Vec<ScanPart> {
-    let threads = crate::search::searcher::pool::search_pool().current_num_threads() as u32;
-    let parts = if threads > 1 { threads * 2 } else { 1 };
+pub fn parts_worth(cost: u64, first: DocId, reads: u64, max_doc: DocId, threads: usize) -> usize {
+    let max_doc = u64::from(max_doc.max(1));
+    let driving = |docs: u64| cost.min(max_doc) * docs.min(max_doc) / max_doc;
+    let part = SCAN_PART_MIN_DOCS + 2 * driving(u64::from(first));
+    let most = if threads > 1 { threads * 2 } else { 1 };
+    ((driving(reads) / part) as usize).clamp(1, most)
+}
+
+/// [`parts_worth`] on the search pool, for a scorer just built.
+pub(crate) fn parts_for(scorer: &dyn tantivy::query::Scorer, reads: u64, max_doc: DocId) -> usize {
+    let threads = crate::search::searcher::pool::search_pool().current_num_threads();
+    parts_worth(scorer.cost(), scorer.doc(), reads, max_doc, threads)
+}
+
+/// The parts a segment's docs from `start` on are collected or counted in by `first`, a scorer just
+/// built with a hit (there is none before it). `docs`: as in [`scan_parts`].
+fn scan_ranges(first: &dyn tantivy::query::Scorer, start: DocId, max_doc: DocId, docs: Option<&[(DocId, DocId)]>) -> Vec<ScanPart> {
+    let start = start.max(first.doc());
+    let reads = match docs {
+        Some(docs) => docs.iter().filter(|r| r.1 >= start).map(|&(lo, hi)| u64::from(hi - lo.max(start)) + 1).sum(),
+        None => u64::from(max_doc.saturating_sub(start)),
+    };
+    scan_parts(start, max_doc, docs, parts_for(first, reads, max_doc))
+}
+
+/// A segment's docs from `start` on in at most `parts` parts of about as many docs each. `docs`: the
+/// only ones to read (none: no part). (Public for the tests.)
+#[doc(hidden)]
+pub fn scan_parts(start: DocId, max_doc: DocId, docs: Option<&[(DocId, DocId)]>, parts: usize) -> Vec<ScanPart> {
     if let Some(docs) = docs {
         let left: Vec<(DocId, DocId)> = docs.iter().filter(|r| r.1 >= start).map(|&(lo, hi)| (lo.max(start), hi)).collect();
-        return same_section::parts_of(&left, parts as usize)
+        return same_section::parts_of(&left, parts)
             .into_iter()
             .filter_map(|part| Some((part.first()?.0, part.last()?.1 + 1, Some(part))))
             .collect();
     }
-    if parts > 1 && max_doc.saturating_sub(start) as usize >= PARALLEL_COLLECT_MIN_DOCS {
-        let span = (max_doc - start).div_ceil(parts);
-        (0..parts)
+    if parts > 1 && start < max_doc {
+        let span = (max_doc - start).div_ceil(parts as u32);
+        (0..parts as u32)
+            .take_while(|i| i * span < max_doc - start)
             .map(|i| (start + i * span, (start + (i + 1) * span).min(max_doc), None))
-            .filter(|(lo, hi, _)| lo < hi)
             .collect()
     } else {
         vec![(start, max_doc, None)]
@@ -4246,12 +4278,12 @@ impl LineIndex {
             if start >= segment.max_doc() {
                 continue;
             }
-            let ranges = scan_parts(start, segment.max_doc(), read_docs[ord].as_deref());
             // the first scorer built before the fan-out: a capped walk's term set is computed once
             let first = pool.install(|| weight.scorer(segment, 1.0))?;
             if first.doc() == tantivy::TERMINATED {
                 continue;
             }
+            let ranges = scan_ranges(first.as_ref(), start, segment.max_doc(), read_docs[ord].as_deref());
             let _lists = held_lists(weight, segment, ranges.len())?;
             let first = std::sync::Mutex::new(Some(first));
             let count_range = |i: usize, (lo, hi, docs): &ScanPart| -> Result<std::collections::HashMap<u64, u64>> {

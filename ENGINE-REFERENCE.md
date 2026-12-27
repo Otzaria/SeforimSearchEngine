@@ -2693,6 +2693,11 @@ stay available):
 - Search pool (`engine/src/search/searcher.rs`, section `pool`): one normal-priority
   thread per core for a search batch's text work (issue #24). No indexing-side code
   is parallel (the FM sidecar build is single-threaded and runs at normal priority, above).
+- A collected or counted segment, and a word read for the section scope, is split over the search
+  pool by the docs of the clause that drives the scorer (its `cost`: of an AND the rarest word's
+  postings), at least 32K a part and at most 2 parts a thread (`searcher.rs`, `parts_worth`): each
+  part has its own cursor per word, and building its scorer reads up to the query's first hit.
+  Hits are scored in ranges of at least 8K (`order.rs`, `scored_in_ranges`).
 - Memory of a search that expands words (issue #75): every range of a segment reads with
   its own cursors over posting lists opened once per word and segment (`TermLists`), in the
   scan, the count, the section scope and the relevance scores (`search/order.rs`, `PartLists`),
