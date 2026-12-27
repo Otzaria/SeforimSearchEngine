@@ -4565,8 +4565,8 @@ pub struct BookRegexHandle {
     book: BookRegex,
 }
 
-/// The step before a search with regex words (a word's `"regex"`) in ONE book (its book filter, or
-/// catalog positions of one book), where a regex has no expansion cap. `request` as `se_search`
+/// The step before a search with regex words (a word's `"regex"`) in ONE book (its book filter,
+/// catalog positions of one book, or a scope with `"one_book": true`: a book and its notes book), where a regex has no expansion cap. `request` as `se_search`
 /// takes it. The words the regexes mean are looked up in the dictionary where that is worth it for
 /// a book of that size; else they are read from the book's texts, which the host gives:
 ///
@@ -4577,8 +4577,9 @@ pub struct BookRegexHandle {
 /// 3. `se_book_regex_request`: the request to search, with the terms.
 /// 4. `se_book_regex_free`.
 ///
-/// A search of the request without this finds the same: it looks the regexes up in the whole
-/// dictionary, which takes long in a large library. `token` (null = none) cancels every call on
+/// A search of the same request without this finds the same lines (a BM25 score may differ a little:
+/// it counts over the terms known): it looks the regexes up in the whole dictionary, which takes
+/// long in a large library. `token` (null = none) cancels every call on
 /// the handle. The handle keeps the index files it reads open: free it before closing the index.
 /// Null on error (`se_last_error`; cancelled: `se_last_error_cancelled`).
 ///
@@ -4659,10 +4660,11 @@ pub unsafe extern "C" fn se_book_regex_add_texts(
 
 /// The request with the terms of its regex words, in the form it was given (wire format, free with
 /// `se_string_free` / `se_msgpack_free`): a word gets `"regex_terms"`, a low-level regex group
-/// `"terms"`, and the request `"regex_terms_stamp"`, the state of the index they are of. Search it
+/// `"terms"`, and the request `"regex_terms_stamp"`, what they are of. Search it
 /// with any search call (combined search too), any number of times: its paging, order and context
-/// may be changed, its words and its scope may not. When the index has changed since, the search
-/// sees it by the stamp and looks the regexes up itself, so nothing is missed. Null on error, also
+/// may be changed, its words and its scope may not. When the index has changed since, or the scope
+/// or the plain words are others, the search sees it by the stamp and looks the regexes up itself,
+/// so nothing is missed. Null on error, also
 /// while a line is still wanted or a wanted line's text was not given.
 ///
 /// # Safety

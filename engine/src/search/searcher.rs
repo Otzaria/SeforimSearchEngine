@@ -510,6 +510,8 @@ pub struct SearchResult {
     counted: Option<HitCounts>,
     /// `SearchRequest::max_hits`: the most hits kept (None = every hit).
     max_hits: Option<u64>,
+    /// `max_hits` does not cut it: a line regex in one book.
+    keeps_every_hit: bool,
     /// The stream ended with this error (None: it did not fail): every
     /// later pull returns it again and the result never reads as complete.
     failed: Option<Error>,
@@ -596,6 +598,7 @@ impl SearchResult {
             out_of_key: 0,
             counted: None,
             max_hits: None,
+            keeps_every_hit: false,
             failed: None,
         }
     }
@@ -785,9 +788,9 @@ impl SearchResult {
     }
 
     /// `SearchRequest::max_hits`: keeps at most `max` hits from here on
-    /// (the hits already in included).
+    /// (the hits already in included), save for a result that keeps them all.
     pub(crate) fn set_max_hits(&mut self, max: Option<u64>) {
-        self.max_hits = max;
+        self.max_hits = max.filter(|_| !self.keeps_every_hit);
         self.cut_to_max_hits();
     }
 
@@ -841,6 +844,12 @@ impl SearchResult {
     /// FM sidecar. The host answers by reading the lines itself.
     pub fn declined(&self) -> bool {
         self.declined
+    }
+
+    /// `every`: `max_hits` is not to cut it.
+    pub(crate) fn keeping_every_hit(mut self, every: bool) -> SearchResult {
+        self.keeps_every_hit = every;
+        self
     }
 
     pub(crate) fn with_truncated(mut self, truncated: bool) -> SearchResult {
@@ -1250,6 +1259,11 @@ impl HitScope {
             Positions::OfBooks(by) => Positions::OfBooks(Arc::new(by.iter().map(|(&book, own)| (book, longer(own))).collect())),
         };
         HitScope { books: self.books.clone(), skip: None, positions }
+    }
+
+    /// The books it is limited to (None: by positions alone).
+    pub(crate) fn books(&self) -> Option<&std::collections::HashSet<u64>> {
+        self.books.as_ref()
     }
 
     /// The position ranges, each with the book it is of (None: any book's lines).
@@ -1700,12 +1714,15 @@ struct Walk<'a> {
 pub(crate) type CapScope =
     (tantivy::query::TermScope, Arc<std::collections::HashMap<tantivy::index::SegmentId, Vec<(DocId, DocId)>>>);
 
-/// The one book a request is limited to ([`LineIndex::one_book`]).
-pub(crate) struct OneBook {
-    /// None: the scope has no line.
-    pub(crate) id: Option<u64>,
-    /// The scope's lines (a deleted one counts).
-    pub(crate) lines: u64,
+/// The plain words of `request` (no user regex among their forms) that every line it matches, or
+/// looks for its excluded words in, holds; none when a match may do without one in its line.
+pub(crate) fn plain_words(request: &SearchRequest) -> Vec<&GroupSpec> {
+    let is_one_line = !request.cross_line && !request.same_section && request.exclude.as_ref().is_none_or(|e| !e.same_section);
+    let needs_all = request.phrase_alternatives.is_empty() && request.min_groups.is_none_or(|min| min >= request.groups.len());
+    if !is_one_line || !needs_all {
+        return Vec::new();
+    }
+    request.groups.iter().filter(|group| group.regexes().is_empty()).collect()
 }
 
 /// What a search reads (see [`LineIndex::plan`]).
@@ -2589,15 +2606,21 @@ impl LineIndex {
         found
     }
 
-    /// The book `request` is limited to: by its book filter, or by catalog positions that hold one
-    /// book's lines alone (None: it is not). It reads the scope's `book_id`s up to the first of
-    /// another book.
-    pub(crate) fn one_book(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<OneBook>> {
+    /// The lines (a deleted one counts) of the one book `request` is limited to: by its scope (what
+    /// `books`, line and position ranges leave together) naming one book, by catalog positions that
+    /// hold one book's lines alone, or by its word that the scope is one book
+    /// ([`SearchRequest::one_book`]). None: it is not. Only positions without that word cost a read:
+    /// of their lines' `book_id`s, up to the first of another book.
+    pub(crate) fn one_book(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<u64>> {
         let Some(scope) = HitScope::of(request) else {
             return Ok(None);
         };
-        let named = scope.books.as_ref().filter(|books| books.len() <= 1);
-        if named.is_none() && matches!(scope.positions, Positions::Any) {
+        let has_no_place = matches!(scope.positions, Positions::Any);
+        if scope.books.is_none() && has_no_place {
+            return Ok(None);
+        }
+        let is_named = request.one_book || scope.books.as_ref().is_some_and(|books| books.len() <= 1);
+        if !is_named && has_no_place {
             return Ok(None);
         }
         let mut lines = 0;
@@ -2605,7 +2628,7 @@ impl LineIndex {
         for segment in searcher.segment_readers() {
             let ranges = self.scope_doc_ranges(searcher, segment, &scope)?;
             lines += ranges.iter().map(|&(first, last)| u64::from(last - first) + 1).sum::<u64>();
-            if named.is_some() {
+            if is_named {
                 continue;
             }
             let book_ids = crate::index::lines::fast_u64(segment, self.fields.book_id)?;
@@ -2621,17 +2644,15 @@ impl LineIndex {
                 }
             }
         }
-        let id = named.map_or(only.flatten(), |books| books.iter().next().copied());
-        Ok(Some(OneBook { id, lines }))
+        Ok(Some(lines))
     }
 
-    /// `request` as its user regexes are searched (None: as it is). Terms given for another state
-    /// of the index than `stamp` are not used (`SearchRequest::regex_terms_stamp`). In one book a
-    /// regex has no cap: with no terms given ([`BookRegex`](crate::BookRegex)) it is looked up in
-    /// the whole dictionary, whatever that costs.
-    fn with_book_regexes(&self, request: &SearchRequest, searcher: &tantivy::Searcher, stamp: &str) -> Result<Option<SearchRequest>> {
+    /// `request` as its user regexes are searched (None: as it is). `is_stale`: the terms it was
+    /// given are not used (`SearchRequest::regex_terms_stamp`). In one book a regex has no cap: with
+    /// no terms given ([`BookRegex`](crate::BookRegex)) it is looked up in the whole dictionary,
+    /// whatever that costs.
+    fn with_book_regexes(&self, request: &SearchRequest, searcher: &tantivy::Searcher, is_stale: bool) -> Result<Option<SearchRequest>> {
         let regexes = request.regexes();
-        let is_stale = request.regex_terms_stamp.as_ref().is_some_and(|of| of != stamp);
         let is_walked = |regex: &&GroupSpec| is_stale || matches!(regex, GroupSpec::Regex { terms: None, .. });
         if !regexes.iter().any(is_walked) {
             return Ok(None);
@@ -2650,9 +2671,9 @@ impl LineIndex {
         Ok(Some(own))
     }
 
-    /// The lines that hold every plain word (no user regex among its forms) `request` cannot match
-    /// without; None when it has no such word. The hits, and the lines its excluded words are
-    /// looked for in, are among them.
+    /// The lines that hold every one of `request`'s [`plain_words`]; None when it has no such word.
+    /// (The search expands these words again: it needs each one's forms, their match tiers and its
+    /// own cap report, which the request it is given has no place for.)
     pub(crate) fn plain_word_lines(
         &self,
         request: &SearchRequest,
@@ -2660,9 +2681,7 @@ impl LineIndex {
         searcher: &tantivy::Searcher,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Box<dyn Query>>> {
-        let is_one_line = !request.cross_line && !request.same_section && request.exclude.as_ref().is_none_or(|e| !e.same_section);
-        let needs_all = request.phrase_alternatives.is_empty() && request.min_groups.is_none_or(|min| min >= request.groups.len());
-        if !is_one_line || !needs_all {
+        if plain_words(request).is_empty() {
             return Ok(None);
         }
         let phrase = as_phrase_words(request);
@@ -2677,7 +2696,7 @@ impl LineIndex {
             scope: cap_scope.as_ref(),
         };
         let mut words: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for group in request.groups.iter().filter(|group| group.regexes().is_empty()) {
+        for group in plain_words(request) {
             // (None: a word that cannot be searched limits nothing)
             if let Some(query) = self.group_query(group, &MatchedTermsSink::new(), searcher, walk)? {
                 words.push((Occur::Must, query));
@@ -3089,11 +3108,13 @@ impl LineIndex {
             return self.line_regex_search(pattern, request, peers, cancel);
         }
         self.check_vocalized(request)?;
+        let is_stale = |of: &String| *of != crate::search::_book_regex::terms_stamp(stamp, request);
+        let has_stale_terms = request.regex_terms_stamp.as_ref().is_some_and(is_stale);
         let phrase = as_phrase_words(request);
         let request = phrase.as_ref().unwrap_or(request);
         let fm = FmSlot::new(self, peers, cancel.as_ref());
         let searcher = fm.searcher()?;
-        let own_regexes = self.with_book_regexes(request, &searcher, stamp)?;
+        let own_regexes = self.with_book_regexes(request, &searcher, has_stale_terms)?;
         let request = own_regexes.as_ref().unwrap_or(request);
         let keep_marks = self.options.keep_marks;
         let locator = if keep_marks {

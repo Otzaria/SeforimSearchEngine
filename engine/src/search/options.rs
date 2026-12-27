@@ -169,10 +169,10 @@ pub struct SearchOptions {
     /// this says. A word's is then looked up in the whole dictionary, unless its
     /// terms are given: see [`BookRegex`](crate::BookRegex), whose cost follows the book.
     pub max_expanded_terms: usize,
-    /// The state of the index the regex words' given terms are of (`order_stamp`;
-    /// [`BookRegex`](crate::BookRegex) sets it). When the index has changed since, they are not
-    /// used: the search looks the regexes up itself, so no new word is missed. None: they are
-    /// used as given.
+    /// What the regex words' given terms are of: the state of the index, the scope and the plain
+    /// words they were found for ([`BookRegex`](crate::BookRegex) sets it, a host only passes it on).
+    /// When one of these is another now, the terms are not used: the search looks the regexes up
+    /// itself, so no word is missed. None: they are used as given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex_terms_stamp: Option<String>,
     /// Otzaria's fuzzy mode with its magic dictionary loaded (see
@@ -203,6 +203,13 @@ pub struct SearchOptions {
     pub skip_positions: Option<crate::search::searcher::PositionSet>,
     /// Decline instead of truncating (see `SearchRequest::decline_over_cap`).
     pub decline_over_cap: bool,
+    /// The scope (what `books`, `line_ranges` and `position_ranges` leave together) is ONE
+    /// book for the rules of a user regex: a book given with its notes book. A regex, a word's or
+    /// the line's, is then never capped, and its cost follows the scope's lines. The host's word
+    /// is taken for it: over many books such a regex can be slow. A scope of one book needs no
+    /// word. Ignored without a scope. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_book: bool,
     /// The expansion cap counts only terms found in the book filter /
     /// position ranges (see `SearchRequest::cap_in_scope`, NE-013).
     pub cap_in_scope: bool,
@@ -245,7 +252,8 @@ pub struct SearchOptions {
     /// hit that would be one more ends the search there, with
     /// [`SearchResult::truncated`](crate::SearchResult::truncated) (hits
     /// decided by the texts count as the host's count reaches them). Never a
-    /// selection of the best ones. None (default) = every hit.
+    /// selection of the best ones. A line regex in one book (`one_book` too) is
+    /// not cut by it. None (default) = every hit.
     pub max_hits: Option<u64>,
 }
 
@@ -301,6 +309,7 @@ impl Default for SearchOptions {
             line_ranges: None,
             skip_positions: None,
             decline_over_cap: false,
+            one_book: false,
             cap_in_scope: false,
             bm25_relevance: false,
             max_hits: None,
@@ -652,6 +661,7 @@ impl SearchOptions {
                 resume_stamp: self.resume_stamp.clone(),
                 max_expanded_terms: self.max_expanded_terms,
                 decline_over_cap: self.decline_over_cap,
+                one_book: self.one_book,
                 cap_in_scope: self.cap_in_scope,
                 ..Default::default()
             });
@@ -684,6 +694,7 @@ impl SearchOptions {
                 position_ranges: self.position_ranges.clone(),
                 skip_positions: self.skip_positions.clone(),
                 decline_over_cap: self.decline_over_cap,
+                one_book: self.one_book,
                 cap_in_scope: self.cap_in_scope,
                 bm25_relevance: self.bm25_relevance,
                 word_windows: self.word_windows,
@@ -969,6 +980,7 @@ impl SearchOptions {
             book_ranges: None,
             skip_positions: self.skip_positions.clone(),
             decline_over_cap: self.decline_over_cap,
+            one_book: self.one_book,
             cap_in_scope: self.cap_in_scope,
             bm25_relevance: self.bm25_relevance,
             order: self.order,
@@ -2221,6 +2233,13 @@ pub struct SearchRequest {
     /// whatever this flag. Off (default): capped hits + the truncated flag.
     #[serde(default)]
     pub decline_over_cap: bool,
+    /// The scope (what `books`, `book_ranges` and `position_ranges` leave together) is ONE
+    /// book for the rules of a user regex: a book given with its notes book. A regex, a word's or
+    /// the line's, is then never capped, and its cost follows the scope's lines. The host's word
+    /// is taken for it: over many books such a regex can be slow. A scope of one book needs no
+    /// word. Ignored without a scope. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_book: bool,
     /// With `books` / `position_ranges` (NE-013): each word's expansion cap
     /// counts only the index terms that occur in a line of that scope, so the
     /// cap and the truncated flag are the filtered search's own (a term only
@@ -2328,10 +2347,10 @@ pub struct SearchRequest {
     /// this says. A word's is then looked up in the whole dictionary, unless its
     /// terms are given: see [`BookRegex`](crate::BookRegex), whose cost follows the book.
     pub max_expanded_terms: usize,
-    /// The state of the index the regex words' given terms are of (`order_stamp`;
-    /// [`BookRegex`](crate::BookRegex) sets it). When the index has changed since, they are not
-    /// used: the search looks the regexes up itself, so no new word is missed. None: they are
-    /// used as given.
+    /// What the regex words' given terms are of: the state of the index, the scope and the plain
+    /// words they were found for ([`BookRegex`](crate::BookRegex) sets it, a host only passes it on).
+    /// When one of these is another now, the terms are not used: the search looks the regexes up
+    /// itself, so no word is missed. None: they are used as given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex_terms_stamp: Option<String>,
     /// Otzaria's fuzzy mode with its magic dictionary loaded
@@ -2437,6 +2456,7 @@ impl Default for SearchRequest {
             book_ranges: None,
             skip_positions: None,
             decline_over_cap: false,
+            one_book: false,
             cap_in_scope: false,
             bm25_relevance: false,
             order: ResultsOrder::Catalog,

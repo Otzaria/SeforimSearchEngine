@@ -1865,8 +1865,8 @@ impl LineIndex {
     /// not worth reading ([`Bounds`]) is left out of the condition, more lines are
     /// left to the host's texts, and nothing is cut.
     ///
-    /// A request limited to one book ([`LineIndex::one_book`]) has no cap, whatever it asks, and
-    /// its cost follows the book: words are left out as with 0, and past the [`Steps`] the book's
+    /// A request limited to one book ([`LineIndex::one_book`]) has no cap, whatever it asks
+    /// (`max_hits` does not cut it either), and its cost follows the book: words are left out as with 0, and past the [`Steps`] the book's
     /// lines are worth too. With no word left every line of the book is a candidate, as if the
     /// pattern ran on the book's text.
     /// The hits stream in catalog or generation order as CANDIDATES that the host's
@@ -1895,7 +1895,8 @@ impl LineIndex {
             [(_, one)] => one.clone(),
             _ => Searcher::union(&parts.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>())?,
         };
-        let Narrowed { query, truncated } = self.line_candidates(&plan, request, &searcher, &parts, cancel.as_ref())?;
+        let book_lines = self.one_book(&searcher, request)?;
+        let Narrowed { query, truncated } = self.line_candidates(&plan, request, &searcher, &parts, book_lines, cancel.as_ref())?;
         if timing {
             eprintln!(
                 "  [timing] line regex candidates ({}): {:.1} ms",
@@ -1933,25 +1934,27 @@ impl LineIndex {
         } else {
             Vec::new()
         };
-        Ok(SearchResult::streamed_with(&self.threads, session, source, None, false, true)?.with_notices(notices).with_truncated(truncated))
+        let result = SearchResult::streamed_with(&self.threads, session, source, None, false, true)?;
+        Ok(result.with_notices(notices).with_truncated(truncated).keeping_every_hit(book_lines.is_some()))
     }
 
     /// Otzaria's `candidate_query`: the lines holding every selective clause
     /// (rarest first), plus the lines with a word too long to be a term (no
     /// clause can name it); every line when no clause narrows the search, or
     /// the index has no line flags (a too-long word's lines are unknown).
+    /// `book_lines`: [`LineIndex::one_book`] of `request`.
     fn line_candidates(
         &self,
         plan: &LinePlan,
         request: &SearchRequest,
         searcher: &Searcher,
         parts: &[(&LineIndex, Searcher)],
+        book_lines: Option<u64>,
         cancel: Option<&CancelToken>,
     ) -> Result<Narrowed> {
         // a fragment open at its start reads the FM sidecar (any place in a
         // term) when every part of the search has one; else it walks
         let sidecars = line_sidecars(searcher, parts, cancel)?;
-        let book_lines = self.one_book(searcher, request)?.map(|book| book.lines);
         let mut reader = WordReader {
             index: self,
             searcher,

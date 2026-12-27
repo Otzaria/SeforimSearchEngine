@@ -11,8 +11,9 @@
 //! combined search know every word, and nothing is looked up a second time.
 
 use std::collections::{BTreeSet, HashSet};
+use std::hash::{Hash, Hasher};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashSet, FxHasher};
 use tantivy::columnar::Column;
 use tantivy::query::{EnableScoring, Scorer, Weight};
 use tantivy::{DocId, DocSet, Searcher, TERMINATED};
@@ -21,7 +22,7 @@ use crate::index::lines::fast_u64;
 use crate::search::_same_section::{self as same_section, DocRanges};
 use crate::search::options::RegexTerms;
 use crate::search::searcher::pool::{parallel, search_pool, PARALLEL_MIN_BYTES};
-use crate::search::searcher::{CancelToken, HitScope};
+use crate::search::searcher::{plain_words, CancelToken, HitScope};
 use crate::search::term_expansion::options_automaton::run;
 use crate::tokenizer::character_classifier::is_indexable_len;
 use crate::tokenizer::html_tokenizer::scan_parts;
@@ -35,7 +36,7 @@ pub struct BookRegex {
     /// those of the texts so far.
     terms: Vec<BTreeSet<String>>,
     walked: usize,
-    /// The index's state (`SearchRequest::regex_terms_stamp`).
+    /// What the terms are of ([`terms_stamp`]).
     stamp: String,
     /// The lines still to hand out; None: there is none, or none is needed.
     lines: Option<BookLines>,
@@ -46,10 +47,39 @@ pub struct BookRegex {
     cancel: Option<CancelToken>,
 }
 
+/// `SearchRequest::regex_terms_stamp` of `request` on the index in the state `index` (its order
+/// stamp): of all that decides which lines' words are read, so that terms found for one scope are
+/// not used in another.
+pub(crate) fn terms_stamp(index: &str, request: &SearchRequest) -> String {
+    let mut books = request.books.clone();
+    if let Some(books) = &mut books {
+        books.sort_unstable();
+        books.dedup();
+    }
+    let has_sections =
+        request.same_section || request.exclude.as_ref().is_some_and(|e| e.same_section);
+    let plain = plain_words(request);
+    // (what the plain words expand to also decides the lines)
+    let cap = (!plain.is_empty()).then_some((request.max_expanded_terms, request.cap_in_scope));
+    let lines = (
+        books,
+        &request.position_ranges,
+        &request.book_ranges,
+        (request.one_book, request.cross_line, has_sections),
+        plain,
+        cap,
+    );
+    let lines = serde_json::to_string(&lines).expect("a request can be written");
+    let mut hash = FxHasher::default();
+    lines.hash(&mut hash);
+    format!("{index}/{:016x}", hash.finish())
+}
+
 impl LineIndex {
     /// The words the user regexes of `request` mean, when it is limited to one book (by its book
-    /// filter, or by catalog positions of one book). None when there is nothing to find out: no
-    /// regex word without terms, or a wider scope, where the expansion cap holds.
+    /// filter, by catalog positions of one book, or by its word: `one_book`). None when there is
+    /// nothing to find out: no regex word without terms, or a wider scope, where the expansion cap
+    /// holds.
     pub fn book_regex(
         &self,
         request: &SearchRequest,
@@ -60,6 +90,7 @@ impl LineIndex {
         let request = &plan.request;
         // (the pins hold the snapshot the stamp names while it is read)
         let (stamp, _pins) = index.order_stamp_for(&plan.peers)?;
+        let stamp = terms_stamp(&stamp, request);
         let is_stale = request
             .regex_terms_stamp
             .as_ref()
@@ -89,10 +120,10 @@ impl LineIndex {
             return Ok(None);
         }
         let searcher = index.request_searcher(&plan.peers)?;
-        let Some(book) = index.one_book(&searcher, request)? else {
+        let Some(book_lines) = index.one_book(&searcher, request)? else {
             return Ok(None);
         };
-        let found = index.walk_for_book(&words, &searcher, book.lines, cancel.as_ref())?;
+        let found = index.walk_for_book(&words, &searcher, book_lines, cancel.as_ref())?;
         let walked = found.len();
         let mut terms: Vec<BTreeSet<String>> = Vec::with_capacity(words.len());
         for found in found {
@@ -101,24 +132,22 @@ impl LineIndex {
             terms.push(whole.map_err(|_| Error::Unsupported("a term is not UTF-8".into()))?);
         }
         terms.resize(words.len(), BTreeSet::new());
-        let lines = match book.id {
-            Some(book) if walked < words.len() => {
-                let plain =
-                    index.plain_word_lines(request, &plan.peers, &searcher, cancel.as_ref())?;
-                let plain = plain
-                    .map(|query| query.weight(EnableScoring::disabled_from_searcher(&searcher)))
-                    .transpose()?;
-                Some(BookLines {
-                    ranges: index.regex_ranges(&searcher, request)?,
-                    index: (index.fields.book_id, index.fields.line_id),
-                    searcher,
-                    book,
-                    plain,
-                    segment: 0,
-                    open: None,
-                })
-            }
-            _ => None,
+        let lines = if walked < words.len() {
+            let plain = index.plain_word_lines(request, &plan.peers, &searcher, cancel.as_ref())?;
+            let plain = plain
+                .map(|query| query.weight(EnableScoring::disabled_from_searcher(&searcher)))
+                .transpose()?;
+            Some(BookLines {
+                ranges: index.regex_ranges(&searcher, request)?,
+                index: (index.fields.book_id, index.fields.line_id),
+                searcher,
+                books: HitScope::of(request).and_then(|scope| scope.books().cloned()),
+                plain,
+                segment: 0,
+                open: None,
+            })
+        } else {
+            None
         };
         CancelToken::check(cancel.as_ref())?;
         Ok(Some(BookRegex {
@@ -167,12 +196,13 @@ impl LineIndex {
     }
 }
 
-/// The live lines of a book, read as they are asked for.
+/// The live lines of the scope, read as they are asked for.
 struct BookLines {
     searcher: Searcher,
     /// The book's id and the line's.
     index: (tantivy::schema::Field, tantivy::schema::Field),
-    book: u64,
+    /// Only their lines (None: the ranges alone say which).
+    books: Option<HashSet<u64>>,
     /// Per segment, ascending and apart.
     ranges: Vec<DocRanges>,
     /// Only the lines of this (`LineIndex::plain_word_lines`).
@@ -219,7 +249,11 @@ impl BookLines {
                 if read % 4096 == 0 {
                     CancelToken::check(cancel)?;
                 }
-                if !reader.is_deleted(doc) && segment.book_ids.first(doc) == Some(self.book) {
+                let is_of_books = self.books.as_ref().is_none_or(|books| {
+                    let book = segment.book_ids.first(doc);
+                    book.is_some_and(|book| books.contains(&book))
+                });
+                if is_of_books && !reader.is_deleted(doc) {
                     ids.extend(segment.line_ids.first(doc));
                 }
             }
@@ -265,6 +299,8 @@ impl BookRegex {
             return Ok(Vec::new());
         };
         let ids = lines.next(max, self.cancel.as_ref())?;
+        // (the plain words' scorers end early when cancelled: not the end of the lines)
+        CancelToken::check(self.cancel.as_ref())?;
         if ids.len() < max {
             self.lines = None;
         }
@@ -357,7 +393,7 @@ impl BookRegex {
 
     /// `request` (the one this was made of) with its regexes' terms, to be searched. Its paging and
     /// view may be changed, its words and its scope may not: the terms are of these lines. If the
-    /// index has changed since, the search finds the terms itself
+    /// index or the scope is another when it is searched, the search finds the terms itself
     /// (`SearchRequest::regex_terms_stamp`).
     pub fn request(&self, request: &SearchRequest) -> Result<SearchRequest> {
         self.check_whole()?;

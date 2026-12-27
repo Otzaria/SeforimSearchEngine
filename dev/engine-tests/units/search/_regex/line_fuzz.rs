@@ -727,3 +727,48 @@ fn line_regex_in_one_book_is_never_capped() {
         }
     }
 }
+
+/// In one book `max_hits` cuts no line of a line regex either, however the book is given; a book
+/// with its notes book (`one_book`) is one too, and its candidates are its own lines alone in
+/// libraries of any size.
+#[test]
+fn line_regex_in_one_book_keeps_every_line() {
+    let pattern = "/אמר[ ,]+[א-ת]{9}$/";
+    for count in [3000, 6000] {
+        let texts: Vec<String> = (0..count).map(|i| format!("(א) אמר, {}", nine_letters(i))).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &texts, 2);
+        // (book 2: the positions 100..200, their lines' ids 100 more)
+        let book: Vec<u64> = (200..300).collect();
+        let pair: Vec<u64> = (200..300).chain(500..600).collect();
+        let few = SearchOptions { max_expanded_terms: 5, max_hits: Some(10), ..regex(pattern) };
+        let two = SearchOptions { one_book: true, ..few.clone() };
+        for (options, expected) in [
+            (SearchOptions { books: Some(vec![2]), ..few.clone() }, &book),
+            (SearchOptions { position_ranges: Some(vec![(100, 199)]), ..few.clone() }, &book),
+            (SearchOptions { line_ranges: Some(vec![(2, 0, 99)]), ..few.clone() }, &book),
+            (SearchOptions { books: Some(vec![2, 5]), ..two.clone() }, &pair),
+            (SearchOptions { position_ranges: Some(vec![(100, 199), (400, 499)]), ..two.clone() }, &pair),
+            (SearchOptions { line_ranges: Some(vec![(2, 0, 99), (5, 0, 99)]), ..two.clone() }, &pair),
+        ] {
+            let before = index.docs_visited();
+            let mut found = index.search_options_streaming(&options, None).unwrap();
+            found.pull(usize::MAX, None).unwrap();
+            assert!(index.docs_visited() - before <= expected.len() as u64, "{count} lines");
+            let ids: Vec<u64> = found.hits.iter().map(|hit| hit.line_id).collect();
+            assert_eq!(&ids, expected, "{count} lines");
+            let lines: Vec<&str> = ids.iter().map(|&id| texts[id as usize - 100].as_str()).collect();
+            found.count_batch(&lines).unwrap();
+            assert_eq!((found.counts().total, found.truncated()), (expected.len() as u64, false), "{count} lines");
+        }
+        // more books, or the flag with no scope: cut as asked
+        for options in [SearchOptions { books: Some(vec![2, 5]), ..few.clone() }, two] {
+            let options = SearchOptions { max_expanded_terms: 0, ..options };
+            let mut found = index.search_options_streaming(&options, None).unwrap();
+            found.pull(50, None).unwrap();
+            let lines: Vec<&str> = found.hits.iter().map(|hit| texts[hit.line_id as usize - 100].as_str()).collect();
+            found.count_batch(&lines).unwrap();
+            assert_eq!((found.counts().total, found.truncated()), (10, true), "{count} lines");
+        }
+    }
+}

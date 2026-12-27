@@ -1139,7 +1139,7 @@ way: every query, collector and statistic sees one index with more segments.
     host's texts decide them, the same feed as distance / order (`se_search_locate_batch`:
     null = not a match; `se_search_count_batch` for the exact counts). The snippet is the whole
     line, each regex match marked with term id 0 (the pattern). Every matching line is kept
-    unless the request sets `max_hits` (ABI 90; Otzaria's profile sends its `MAX_LINE_HITS`,
+    unless the request sets `max_hits` (not in one book, where nothing cuts it; ABI 90; Otzaria's profile sends its `MAX_LINE_HITS`,
     100,000, for a line regex): the count that meets one more passing line
     (`count_batch`) drops it and the hits after it, ends the stream and sets `truncated`
     (exactly `max_hits` matches: not truncated, as Otzaria) (C#
@@ -2017,7 +2017,9 @@ way: every query, collector and statistic sees one index with more segments.
     negative words anywhere in the line, ABI 90),
     `max_hits` (ABI 90: the most hits kept, in the order they are delivered;
     the one more ends the search there with `truncated`, hits the texts
-    decide as the host's count reaches them; never a choice of the best; default none),
+    decide as the host's count reaches them; never a choice of the best; a line regex in one book
+    is not cut by it; default none), `one_book` (ABI 99, default false: the scope is one book for the
+    regex rules, a book with its notes book; ignored without a scope),
     `books`, `phrase_alternatives` (`[{terms, ignore_quotes}]`), `order`
     (`"catalog"` default, `"relevance"`, `"generation"`) and
     `book_generations` (`[[book_id, generation_order], ...]`) and
@@ -4033,16 +4035,16 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   Test `line_regex_candidates_hold_every_match_with_words_dropped`.
 
 - **In one book a regex has no cap** (user, 2026-12-27), of either kind: a request limited to one
-  book (its book filter, or position ranges that hold one book's lines alone:
-  `LineIndex::one_book`) finds exactly what the regex finds in the book's lines, as if it ran on
-  their text. `max_expanded_terms` (the word's own too) and `decline_over_cap` do not apply to it,
+  book (its book filter, position ranges that hold one book's lines alone, or any scope with
+  `one_book: true`, a book with its notes book: `LineIndex::one_book`) finds exactly
+  what the regex finds in the book's lines, as if it ran on their text. `max_expanded_terms` (the word's own too) and `decline_over_cap` do not apply to it,
   `truncated` is never set for it. A wider scope keeps the cap.
   The cost follows the book: the walks of the library's dictionary may take 128 steps (letters of
   terms looked at) for each line of the book, all together, and read 1024 postings a line
   (`Steps`, `Bounds::most`; a word of up to 8 terms is always read). Within that every term is
   taken; past it none is, never a part of them:
   - On the line: the words that fit narrow the book's lines (with their distances and `$`); with
-    none left every line of the book is a candidate. The host sets nothing. Test
+    none left every line of the book is a candidate. `max_hits` does not cut them. Test
     `line_regex_in_one_book_is_never_capped`.
   - By word, two steps (`crate::search::_book_regex`, C ABI 99 `se_book_regex_*`, Dart `BookRegex`):
     first the words the regexes mean, then the search with them. The host opens the step with its
@@ -4057,11 +4059,14 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
     Lines asked for: the scope's; with a section scope the rest of the sections it cuts, over two
     lines the line after it; and only the ones that hold the request's plain words where a match
     needs all its words in one line (no phrase alternative, partial matching, section or second line).
-    These plain words are then expanded twice, here and in the search.
-    `regex_terms_stamp` names the state of the index the terms are of (`order_stamp`). After a change
-    the search leaves them and walks the dictionary, so no new word is missed. Without it they are
-    used as given. The terms are of the request's scope: its words and scope may not be changed after.
-    A search with no terms given finds the same at the library's cost: the uncapped walk.
+    These plain words are then expanded twice, here and in the search: it needs their forms, match
+    tiers and cap report, which a request cannot carry.
+    `regex_terms_stamp` names what the terms are of (`terms_stamp`): the state of the index
+    (`order_stamp`), the scope, and the plain words that chose the lines. When one of them is another
+    at the search, it leaves the terms and looks the regexes up itself, so no word is missed: with no
+    cap in one book, under the cap in a wider scope. Without the stamp the terms are used as given.
+    A search of the same request with no terms given finds the same lines at the library's cost: the
+    uncapped walk.
     One difference between the two sides: a BM25 score counts how rare a word is over the terms it
     has, so with several words the scores (`with_scores`, relevance, combined search) can differ a
     little between terms read from the book and all the dictionary's. The lines are the same.
@@ -4352,7 +4357,7 @@ covers one-letter cores at the cap's cut); README "Differences from FtsLib" name
 `SE_ABI_VERSION` (`engine/src/ffi.rs`): what each version changed, newest first (moved here from the
 constant's comment). Add the new version's line here with every bump.
 
-- 99: the regex words of a search in one book, found from the book: se_book_regex_open / _wanted / _add_texts / _request / _free (Dart `BookRegex`; no C# wrapper: the C# package has no regex word); request fields `regex_terms` (beside a word's `regex`; `terms` in a low-level `regex` group) and `regex_terms_stamp`
+- 99: the regex words of a search in one book, found from the book: se_book_regex_open / _wanted / _add_texts / _request / _free (Dart `BookRegex`; no C# wrapper: the C# package has no regex word); request fields `regex_terms` (beside a word's `regex`; `terms` in a low-level `regex` group), `regex_terms_stamp` and `one_book` (the scope is one book for the regex rules: a book with its notes book); `max_hits` does not cut a line regex in one book
 - 98: combined search result field `semantic_skipped` (with `semantic_available` false: the semantic side was not asked, so nothing is wrong with it; C# `SemanticSkipped`, Dart `semanticSkipped`); the semantic lines carry the library index's section and `columns.line_hash`, as the full-text ones; SeforimSemanticSearch b4a4aea
 - 97: a saved matcher: se_search_save_matcher (a finished search's matcher as bytes, with a format version of their own) and se_highlighter_open / _highlight / _take_new_terms / _close (the texts located with no index; C# `SearchSession.SaveMatcher` + `Highlighter`, Dart `SearchSession.saveMatcher` + `Highlighter`); error kind 8 (saved matcher unreadable); se_search_window_words (each hit's window and its words from one read of its positions; C# `GetWindowWords`, Dart `windowWords`); a packed snippet's header has an eighth value, window_term_count, and those term ids after the marks (C# `Snippet.WindowTerms`, Dart `Snippet.windowTerms`); among equally tight windows (in words) the one with the typed words in query order, then of typed words only, then the earliest; se_writer_merge_and_close and se_index_build_fm_sidecar take a cancel token as their last argument (null = none); se_sss_window_passages (the passage of a semantic hit's window: the notes placed and the line cut by the set's own recipe, points kept; C# `WindowPassages`, Dart `windowPassages`)
 - 96: se_writer_refresh removed (search before the commit; a host commits early instead) and the rules' `refresh` key with it (an unknown key now); C# `SeforimIndexWriter.Refresh` / `IndexRules.Refresh` and Dart `IndexWriter.refresh` / `IndexRules.refresh` / the async writer's `refresh` removed

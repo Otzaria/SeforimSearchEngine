@@ -569,8 +569,13 @@ fn the_texts_are_all_needed() {
         .book_regex(&request, Some(token.clone()))
         .unwrap()
         .unwrap();
+    assert_eq!(book.wanted(10).unwrap().len(), 10);
     token.cancel();
-    assert!(matches!(book.wanted(10), Err(Error::Cancelled)));
+    // (never an empty list, which would say that these were all)
+    for _ in 0..2 {
+        assert!(matches!(book.wanted(10), Err(Error::Cancelled)));
+    }
+    assert!(book.request(&request).is_err());
     assert!(matches!(
         book.add_texts(&[(100, Some("אמר"))]),
         Err(Error::Cancelled)
@@ -579,6 +584,140 @@ fn the_texts_are_all_needed() {
         index.book_regex(&request, Some(token)),
         Err(Error::Cancelled)
     ));
+}
+
+/// The ids `request` finds, nothing cut.
+fn ids(index: &LineIndex, request: &SearchRequest) -> Vec<u64> {
+    let result = index.search(request).unwrap();
+    assert!(!result.truncated() && !result.declined());
+    result.hits.iter().map(|hit| hit.line_id).collect()
+}
+
+/// `request` in books 2 and 5 given as one (a book and its notes book).
+fn in_a_pair(request: &SearchRequest) -> SearchRequest {
+    SearchRequest {
+        books: Some(vec![2, 5]),
+        one_book: true,
+        ..in_one_book(request)
+    }
+}
+
+/// What the search with no cap over every book finds in books 2 and 5.
+fn of_the_pair(index: &LineIndex, request: &SearchRequest) -> Vec<u64> {
+    let everywhere = SearchRequest {
+        books: None,
+        one_book: false,
+        max_expanded_terms: 0,
+        ..request.clone()
+    };
+    let mut found = ids(index, &everywhere);
+    found.retain(|id| (100..200).contains(id) || (400..500).contains(id));
+    assert!(!found.is_empty());
+    found
+}
+
+/// A book and its notes book given as one: never capped, its lines' texts asked for in one go, the
+/// same number however large the library; and still whole when the index changes between the steps.
+#[test]
+fn a_book_with_its_notes_book_is_one_book() {
+    let pair: Vec<u64> = (100..200).chain(400..500).collect();
+    for lines in [18_000, 36_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, texts) = library(dir.path(), POSITIONS, lines, 1);
+        let request = in_a_pair(&regex_only("[א-ת]{5}"));
+        let expected = of_the_pair(&index, &request);
+        let mut book = index.book_regex(&request, None).unwrap().unwrap();
+        assert_eq!(read_book(&mut book, &texts, 64), pair, "{lines} lines");
+        let own = book.request(&request).unwrap();
+        let before = index.docs_visited();
+        assert_eq!(ids(&index, &own), expected, "{lines} lines");
+        assert!(index.docs_visited() - before <= 200, "{lines} lines");
+        assert_eq!(ids(&index, &request), expected, "{lines} lines");
+
+        let mut writer = index.writer(50_000_000, 1).unwrap();
+        writer
+            .add(&LineDoc {
+                line_id: lines as u64,
+                position: lines as u64,
+                book_id: 5,
+                text: "תתתתת".into(),
+                scope_key: None,
+                no_cross: false,
+                extra: Vec::new(),
+            })
+            .unwrap();
+        writer.commit(None).unwrap();
+        index.reload().unwrap();
+        let after: Vec<u64> = expected.into_iter().chain([lines as u64]).collect();
+        assert_eq!(ids(&index, &own), after, "{lines} lines");
+    }
+}
+
+/// The scope given as one book may be line ranges, with or without a book filter.
+#[test]
+fn line_ranges_of_a_pair_are_one_book() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, texts) = library(dir.path(), POSITIONS, 18_000, 2);
+    let five = "[א-ת]{5}";
+    let pair = SearchOptions {
+        terms: serde_json::from_value(serde_json::json!([{"text": five, "regex": five}])).unwrap(),
+        line_ranges: Some(vec![(2, 10, 59), (5, 0, 49)]),
+        one_book: true,
+        max_expanded_terms: 3,
+        decline_over_cap: true,
+        ..Default::default()
+    };
+    let of_ranges: Vec<u64> = (110..160).chain(400..450).collect();
+    let mut expected = of_the_pair(&index, &regex_only(five));
+    expected.retain(|id| of_ranges.contains(id));
+    for books in [None, Some(vec![1, 2, 5, 7])] {
+        let options = SearchOptions {
+            books,
+            ..pair.clone()
+        };
+        let mut book = index.book_regex_options(&options, None).unwrap().unwrap();
+        let mut asked = read_book(&mut book, &texts, 64);
+        asked.sort_unstable();
+        assert_eq!(asked, of_ranges);
+        for options in [&book.options(&options).unwrap(), &options] {
+            let result = index.search_options(options).unwrap();
+            assert!(!result.truncated() && !result.declined());
+            let found: Vec<u64> = result.hits.iter().map(|hit| hit.line_id).collect();
+            assert_eq!(found, expected);
+        }
+    }
+}
+
+/// Terms found for one scope, or for the lines of one plain word, are not taken for another's.
+#[test]
+fn the_words_of_another_scope_are_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, texts) = library(dir.path(), POSITIONS, 6000, 1);
+    let request = in_one_book(&SearchRequest {
+        groups: vec![plain("שלום"), regex("[א-ת]{5}")],
+        ..Default::default()
+    });
+    let (own, is_walked) = with_terms(&index, &texts, &request);
+    assert!(!is_walked);
+    let change = |change: &dyn Fn(&mut SearchRequest)| {
+        let (mut given, mut plainly) = (own.clone(), request.clone());
+        change(&mut given);
+        change(&mut plainly);
+        let found = ids(&index, &given);
+        assert!(!found.is_empty());
+        assert_eq!(found, ids(&index, &plainly));
+    };
+    change(&|request| request.books = Some(vec![3]));
+    change(&|request| request.position_ranges = Some(vec![(150, 170)]));
+    change(&|request| {
+        request.books = None;
+        request.position_ranges = Some(vec![(300, 399)]);
+    });
+    change(&|request| {
+        request.books = Some(vec![2, 5]);
+        request.one_book = true;
+    });
+    change(&|request| request.groups[0] = plain("רבי"));
 }
 
 /// The form the hosts send: the words of a regex wherever one stands, through the wire and back;
