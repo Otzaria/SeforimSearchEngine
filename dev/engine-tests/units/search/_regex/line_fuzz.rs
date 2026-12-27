@@ -579,9 +579,9 @@ fn line_regex_caps_a_part_of_a_word_alike_with_the_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &lines, segments);
         let expected = ([101, 103, 104].into(), true);
-        assert_eq!(candidates(&index, "/מר לו/", 2), expected, "the walk, segments {segments}");
+        assert_eq!(candidates(&index, "/מר[ ,]לו/", 2), expected, "the walk, segments {segments}");
         assert!(index.build_fm_sidecar().unwrap());
-        assert_eq!(candidates(&index, "/מר לו/", 2), expected, "the sidecar, segments {segments}");
+        assert_eq!(candidates(&index, "/מר[ ,]לו/", 2), expected, "the sidecar, segments {segments}");
     }
 }
 
@@ -602,7 +602,7 @@ fn line_regex_gaps_that_can_cross_parts_stay_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_parts(dir.path(), false, &lines, 1);
     let mut view = LineView::default();
-    for (pattern, expected) in [("/אמר.{0,6}רבי/", vec![101, 102, 104]), ("/^.{0,6}אמר/", vec![100, 101, 102, 103, 104, 106])] {
+    for (pattern, expected) in [("/אמר\\W.{0,6}רבי/", vec![101, 102, 104]), ("/^.{0,6}אמר/", vec![100, 101, 102, 103, 104, 106])] {
         check(&index, &lines, pattern, &mut view).unwrap_or_else(|| panic!("{pattern}: not a line pattern"));
         let (found, _) = candidates(&index, pattern, DEFAULT_MAX_EXPANDED_TERMS);
         assert_eq!(found.into_iter().collect::<Vec<_>>(), expected, "{pattern}");
