@@ -82,6 +82,11 @@ class LineRead {
   final Object? error;
 }
 
+/// The most line ids one statement of [SeforimSqlDb] asks for (SQLite's
+/// bound-parameter limit may be 999). A read of many lines asks for a multiple
+/// of it, so no statement is left with a few.
+const int linesPerStatement = 500;
+
 /// Read-only access to seforim.db over a host connection: schema probe,
 /// content decoding, catalog order and the line feed.
 ///
@@ -94,7 +99,7 @@ class LineRead {
 /// leaves the old one working). No cursor stays open between calls
 /// ([bookLines] reads in chunks), so a reopen never closes the DB under a
 /// live cursor. [close] is idempotent. Single-isolate use.
-class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource {
+class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSource, OwnBooksSource, TocPathSource {
   SeforimSqlDb(String path, SeforimSqlOpener opener) : this._(path, opener, _open(path, opener));
 
   SeforimSqlDb._(this.path, this._opener, _Open o)
@@ -246,6 +251,7 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
     _stamp = o.stamp;
     _dataVersion = o.dataVersion;
     hasNotes = o.notes;
+    _noteBooks = null;
   }
 
   bool _oneDatabase = false;
@@ -334,10 +340,10 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
     }
   }
 
-  /// [ids] in chunks of at most 900 (under SQLite's bound-parameter limit).
+  /// [ids] in chunks of at most [linesPerStatement].
   static Iterable<List<int>> _chunks(List<int> ids) sync* {
-    for (var i = 0; i < ids.length; i += 900) {
-      yield ids.sublist(i, i + 900 > ids.length ? ids.length : i + 900);
+    for (var i = 0; i < ids.length; i += linesPerStatement) {
+      yield ids.sublist(i, i + linesPerStatement > ids.length ? ids.length : i + linesPerStatement);
     }
   }
 
@@ -548,6 +554,17 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
   /// (books by orderIndex). Books outside the tree go last.
   @override
   List<int> catalogBookOrder() {
+    final order = ownBookOrder();
+    if (!hasNotes) return order;
+    // issue #13: each book's notes book right after it
+    final withNotes = booksWithNotes();
+    return [
+      for (final b in order) ...[b, if (withNotes.contains(b)) notesBookId(b)]
+    ];
+  }
+
+  @override
+  List<int> ownBookOrder() {
     final hasCatOrder = _hasColumn(connection, 'category', 'orderIndex');
     final hasBase = _hasColumn(connection, 'book', 'isBaseBook');
     final cats = _select('SELECT id, parentId FROM category ORDER BY level'
@@ -586,21 +603,40 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
 
     roots.forEach(walk);
     order.addAll(orphans);
-    if (!hasNotes) return order;
-    // issue #13: each book's notes book right after it
-    final withNotes = booksWithNotes();
-    return [
-      for (final b in order) ...[b, if (withNotes.contains(b)) notesBookId(b)]
-    ];
+    return order;
   }
 
-  /// Real book ids that have `line_note` rows (empty without the table).
-  Set<int> booksWithNotes() => !hasNotes
-      ? {}
-      : {
-          for (final r in _select('SELECT DISTINCT ${_intCol('l.bookId')} FROM line_note n JOIN line l ON l.id = n.lineId'))
-            if (r[0] case final int book) book
-        };
+  /// Each book with `line_note` rows: how many have an integer `noteIndex`
+  /// (its notes book's lines) and how many do not. Of the connection that is
+  /// open: a reopen ([_ensureCurrent]: any change of the database) drops it.
+  Map<int, ({int lines, int unreadable})>? _noteBooks;
+
+  /// Real book ids that have `line_note` rows (empty without the table). Read
+  /// once per opening of the database, when first asked (or on the way by
+  /// [bookLineCounts]): the whole `line_note` table (its key alone where that
+  /// is an index of its own, with the bodies in a WITHOUT ROWID table) and each
+  /// note's `line` row, no query can do with less. Only what needs every book asks:
+  /// a full build and an order with notes books.
+  Set<int> booksWithNotes() => Set.unmodifiable(_readNoteBooks().keys);
+
+  Map<int, ({int lines, int unreadable})> _readNoteBooks() {
+    if (!_inReadTx) {
+      _ensureCurrent();
+    } else if (_readDataVersion(_db) != _dataVersion) {
+      _noteBooks = null; // the transaction reads a later commit
+    }
+    if (!hasNotes) return const {};
+    // the notes lead (CROSS JOIN): without statistics SQLite would look every
+    // line of the library up in line_note
+    return _noteBooks ??= {
+      for (final r in _select("SELECT ${_intCol('l.bookId')}, SUM(typeof(n.noteIndex) = 'integer'), COUNT(*)"
+          ' FROM line_note n CROSS JOIN line l ON l.id = n.lineId GROUP BY 1'))
+        if (r case [final int book, final int lines, final int all]) book: (lines: lines, unreadable: all - lines)
+    };
+  }
+
+  @override
+  bool bookHasNotes(int bookId) => _readNoteBooks().containsKey(bookId);
 
   /// The index build's loud guard (issue #13): throws, naming the id, when a
   /// real line / book id or a note does not fit the virtual id scheme.
@@ -762,6 +798,8 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
             ' AND (l.lineIndex, l.id, n.noteIndex) > (?, ?, ?) ORDER BY l.lineIndex, l.id'}, n.noteIndex LIMIT $limit",
         [src, if (!after.unplaced) after.index, after.id, after.note]),
         (r) => _fedLine(noteLineId(r[1] as int, r[2] as int), bookId, r[0], 0, r[3], r[4]));
+    // the notes of the whole book again: not when it is known that none is left out
+    if (_noteBooks?[src]?.unreadable == 0) return;
     for (final r in _select("SELECT DISTINCT l.id $from <> 'integer'", [src])) {
       if (!lenientBookLines) throw FormatException('line ${r[0]}: the noteIndex of a note is not an integer');
       unreadableLineIds.add(r[0] as int);
@@ -811,8 +849,7 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
     final out = _noteTexts(all.where(isVirtualId), strict);
     final list = [for (final id in all) if (!isVirtualId(id)) id];
     final table = splitContent ? 'line_content' : 'line';
-    for (var i = 0; i < list.length; i += 500) {
-      final chunk = list.sublist(i, i + 500 > list.length ? list.length : i + 500);
+    for (final chunk in _chunks(list)) {
       final rs = _select(
           'SELECT id, ${_textCols('content')} FROM $table WHERE id IN (${List.filled(chunk.length, '?').join(',')})',
           chunk);
@@ -832,11 +869,11 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
   /// well-formed UTF-8 is left out of the map and its id put in [fallback]
   /// (read it with [lineTexts], which decides it as before). A line with no
   /// text row, or an unreadable one, is absent (recorded as by [lineTexts]).
+  @override
   Map<int, Uint8List> lineBytes(List<int> ids, Set<int> fallback) {
     final out = <int, Uint8List>{};
     final table = splitContent ? 'line_content' : 'line';
-    for (var i = 0; i < ids.length; i += 500) {
-      final chunk = ids.sublist(i, i + 500 > ids.length ? ids.length : i + 500);
+    for (final chunk in _chunks(ids)) {
       final rs = _select(
           'SELECT id, ${_textCols('content')} FROM $table WHERE id IN (${List.filled(chunk.length, '?').join(',')})', chunk);
       for (final r in rs) {
@@ -994,7 +1031,7 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
     return out;
   }
 
-  /// heRef of line ids, read in chunks of at most 900 ids inside one read
+  /// heRef of line ids, read in chunks of at most [linesPerStatement] ids inside one read
   /// transaction (one snapshot for every chunk). One that cannot be decoded is empty.
   @override
   Map<int, String> heRefs(Iterable<int> ids) {
@@ -1093,11 +1130,22 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
   /// book's title (issue #13). A title that cannot be decoded is empty.
   @override
   Map<int, String> bookTitles() {
-    final out = {for (final r in _select('SELECT id, ${_bytesCol('title')} FROM book')) r[0] as int: _textOf(r[1])};
+    final out = ownBookTitles();
     for (final b in booksWithNotes()) {
-      out[notesBookId(b)] = '$notesTitlePrefix ${out[b] ?? b}';
+      out[notesBookId(b)] = notesBookTitle(out, notesBookId(b));
     }
     return out;
+  }
+
+  @override
+  Map<int, String> ownBookTitles() =>
+      {for (final r in _select('SELECT id, ${_bytesCol('title')} FROM book')) r[0] as int: _textOf(r[1])};
+
+  /// The title of the virtual notes book [notesBook], from its source book's in
+  /// [titles] (its id when that has none).
+  static String notesBookTitle(Map<int, String> titles, int notesBook) {
+    final source = sourceBookOf(notesBook)!;
+    return '$notesTitlePrefix ${titles[source] ?? source}';
   }
 
   /// The notes book title prefix (the Hebrew word for notes).
@@ -1125,18 +1173,18 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
 
   @override
   Map<int, int> bookLineCounts() => _readSnapshot(() {
-        final counts = {
-          for (final r in _select('SELECT bookId, COUNT(*) AS n FROM line GROUP BY bookId'))
-            r[0] as int: r[1] as int
-        };
-        if (hasNotes) {
-          for (final r in _select(
-              "SELECT l.bookId AS b, COUNT(*) AS n FROM line_note n JOIN line l ON l.id = n.lineId WHERE typeof(n.noteIndex) = 'integer' GROUP BY l.bookId")) {
-            counts[notesBookId(r[0] as int)] = r[1] as int;
-          }
+        final counts = ownBookLineCounts();
+        for (final e in _readNoteBooks().entries) {
+          if (e.value.lines > 0) counts[notesBookId(e.key)] = e.value.lines;
         }
         return counts;
       });
+
+  @override
+  Map<int, int> ownBookLineCounts() => {
+        for (final r in _select('SELECT bookId, COUNT(*) AS n FROM line GROUP BY bookId'))
+          if (r[0] case final int book) book: r[1] as int
+      };
 
   int countLines() => _select('SELECT COUNT(*) FROM line').first[0] as int;
 

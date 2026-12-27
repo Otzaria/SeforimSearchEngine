@@ -44,7 +44,7 @@ const _space = r'[\t\n\x0B\x0C\r \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u20
 final _sup = RegExp(r'<sup\b[^>]*>.*?</sup>', caseSensitive: false, dotAll: true);
 final _marker = RegExp(r'<sup\b[^>]*\bfootnote-marker\b[^>]*>.*?</sup>', caseSensitive: false, dotAll: true);
 final _bodyStart =
-    RegExp('^$_space*<i\\b[^>]*\\bclass$_space*=$_space*"[^"]*\\bfootnote\\b', caseSensitive: false);
+    RegExp('$_space*<i\\b[^>]*\\bclass$_space*=$_space*"[^"]*\\bfootnote\\b', caseSensitive: false);
 
 /// Closing tags a body may be put after (inline formatting); a closing block
 /// tag stays after the body, so the body stays in its paragraph.
@@ -70,33 +70,43 @@ class _At implements Comparable<_At> {
   int get hashCode => Object.hash(at, splits);
 }
 
-/// After [visible] visible UTF-16 units of [html] (tags take none, an entity
-/// of under 10 units takes one), past the inline closing tags right after.
-_At _insertionPoint(String html, int visible) {
-  final len = html.length;
-  var seen = 0, i = 0;
-  while (i < len && seen < visible) {
-    final c = html.codeUnitAt(i);
-    if (c == 0x3C /* < */) {
-      final close = html.indexOf('>', i);
-      if (close < 0) return _At(len);
-      i = close + 1;
-      continue;
+/// Where the bodies of one line go. It reads the line forward once: a place
+/// is looked for from the last one on (from the start only when it is before it).
+final class _InsertionPoints {
+  _InsertionPoints(this._html);
+  final String _html;
+  var _seen = 0, _i = 0; // the visible units before the offset _i
+  var _asked = 0; // the last place looked for
+
+  /// After [visible] visible UTF-16 units of the line (tags take none, an
+  /// entity of under 10 units takes one), past the inline closing tags right after.
+  _At after(int visible) {
+    final html = _html, len = html.length;
+    if (visible < _asked) _seen = _i = 0;
+    _asked = visible;
+    while (_i < len && _seen < visible) {
+      final c = html.codeUnitAt(_i);
+      if (c == 0x3C /* < */) {
+        final close = html.indexOf('>', _i);
+        if (close < 0) return _At(len);
+        _i = close + 1;
+        continue;
+      }
+      if (c == 0x26 /* & */) {
+        final end = html.indexOf(';', _i + 1);
+        _i = end >= 0 && end - _i < 10 ? end + 1 : _i + 1;
+      } else if (_isHigh(c) && _i + 1 < len) {
+        if (_seen + 1 == visible) return _At(_i, true);
+        _seen++;
+        _i += 2;
+      } else {
+        _i++;
+      }
+      _seen++;
     }
-    if (c == 0x26 /* & */) {
-      final end = html.indexOf(';', i + 1);
-      i = end >= 0 && end - i < 10 ? end + 1 : i + 1;
-    } else if (_isHigh(c) && i + 1 < len) {
-      if (seen + 1 == visible) return _At(i, true);
-      seen++;
-      i += 2;
-    } else {
-      i++;
-    }
-    seen++;
+    if (_seen < visible) return _At(len);
+    return _At(_afterInlineClosings(html, _i));
   }
-  if (seen < visible) return _At(len);
-  return _At(_afterInlineClosings(html, i));
 }
 
 int _afterInlineClosings(String html, int at) {
@@ -128,8 +138,9 @@ String? rehydrateLineNotes(String line, List<LineNote> notes) {
   final sups = _sup.allMatches(line).toList();
   final markers = [
     for (final m in _marker.allMatches(line))
-      if (!_bodyStart.hasMatch(line.substring(m.end))) m
+      if (_bodyStart.matchAsPrefix(line, m.end) == null) m
   ];
+  final points = _InsertionPoints(line);
   var anchored = 0;
   (int, _At)? previous;
   final inserts = <(_At, int)>[];
@@ -138,7 +149,7 @@ String? rehydrateLineNotes(String line, List<LineNote> notes) {
     final marker = note.hasMarker && anchored < markers.length ? markers[anchored] : null;
     _At at;
     if (note.charPos >= 0) {
-      at = _insertionPoint(line, note.charPos);
+      at = points.after(note.charPos);
       // a body never goes inside a sup: past the sup the scan stopped in, or
       // (only across complete empty tags) past this note's own empty marker
       final inside = sups.where((s) => s.end > at.at).firstOrNull;
@@ -216,11 +227,29 @@ bool _hasClass(String attrs, String cls) {
   return false;
 }
 
+/// Whether a line's [units] (UTF-8 bytes or UTF-16 code units) have the word
+/// `footnote`, ASCII letters of either case: without it no element is a marker
+/// or a body ([footnoteRanges]), and the layout leaves a line without notes as
+/// it is. No copy of the line is made.
+@pragma('vm:prefer-inline')
+bool namesFootnotes(List<int> units) {
+  const word = [0x66, 0x6F, 0x6F, 0x74, 0x6E, 0x6F, 0x74, 0x65];
+  final last = units.length - word.length;
+  next:
+  for (var i = 0; i <= last; i++) {
+    for (var k = 0; k < word.length; k++) {
+      if (units[i + k] | 0x20 != word[k]) continue next;
+    }
+    return true;
+  }
+  return false;
+}
+
 /// The content ranges of [html]'s footnote markers (`<sup>` of class
 /// `footnote-marker`) and bodies (an element of class `footnote` outside a
 /// sup), outermost only, in order: Otzaria's `raw_note_ranges`.
 List<(int, int)> footnoteRanges(String html) {
-  if (!html.toLowerCase().contains('footnote')) return const [];
+  if (!namesFootnotes(html.codeUnits)) return const [];
   final out = <(int, int)>[];
   final stack = <(String, int, bool)>[]; // (name, content start, is a marker or body)
   var at = 0;

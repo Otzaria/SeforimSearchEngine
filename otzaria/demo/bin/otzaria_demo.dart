@@ -174,13 +174,15 @@ void _build(SeforimDb db, String dir, Map<String, String?> o) {
   runInBackgroundPriority(() {
     try {
       oneDatabaseReads(db, true);
+      final order = fedBookOrder(db, null, textParts);
       outer:
-      for (final bookId in maxBooks > 0 ? db.catalogBookOrder().take(maxBooks) : db.catalogBookOrder()) {
+      for (final bookId in maxBooks > 0 ? order.take(maxBooks) : order) {
         // the package's feed (bookLineDocuments): sections by Otzaria's rule (a new
         // section at each heading; a footnote takes its anchor line's), a heading
         // interrupts the text, a footnote stands alone (issue #13); with
         // --text-parts each line carries its footnotes as parts instead
-        for (final doc in bookLineDocuments(db, bookId, position, textParts: textParts)) {
+        final mayHaveNotes = !textParts || db.bookHasNotes(bookId);
+        for (final doc in bookLineDocuments(db, bookId, position, textParts: textParts, mayHaveNotes: mayHaveNotes)) {
           if (maxLines > 0 && position >= maxLines) break outer;
           batch.add(doc);
           position++;
@@ -196,8 +198,8 @@ void _build(SeforimDb db, String dir, Map<String, String?> o) {
         'notes': db.hasNotes ? 1 : 0,
         if (textParts) 'note_layout': 'otzaria',
         if (hashes != null) ...{
-          'books': bookRecord(hashes, db.bookLineCounts(), textParts),
-          'order': bookOrderStamp([for (final b in indexBookOrder(db, null)) if (feedsBook(b, textParts)) b]),
+          'books': bookRecord(hashes, fedLineCounts(db, textParts), textParts),
+          'order': bookOrderStamp(order),
         },
       }));
     } catch (_) {

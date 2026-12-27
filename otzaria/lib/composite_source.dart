@@ -4,6 +4,7 @@
 // line / book / section ids are shifted into the slot's id range, so one index holds
 // the books of every part, and every read goes to the part an id belongs to.
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'data_source.dart';
 import 'note_ids.dart';
@@ -92,7 +93,7 @@ typedef CompositePartOpener = ({int slot, SeforimDataSourceOpener open});
 /// A part's id that does not fit its slot's range (2^30 and over) throws a
 /// [StateError] naming the slot and id when it is read (an index build reads every
 /// one). Single-isolate use, as its parts.
-class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, TocPathSource {
+class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, LineBytesSource, OwnBooksSource, TocPathSource {
   /// [parts]: at least one, slots distinct. [closeParts]: [close] closes them.
   CompositeSeforimDataSource(List<CompositePart> parts, {this.closeParts = true}) : parts = List.unmodifiable(parts) {
     if (parts.isEmpty) throw ArgumentError.value(parts, 'parts', 'at least one part');
@@ -165,6 +166,31 @@ class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, 
   @override
   FutureOr<Map<int, String>> lineTexts(Iterable<int> ids) => _lineMap(ids, (s, local) => s.lineTexts(local));
 
+  /// Each part's [LineBytesSource.lineBytes]; the lines of a part that gives
+  /// none are read with [lineTexts].
+  @override
+  FutureOr<Map<int, Uint8List>> lineBytes(List<int> ids, Set<int> fallback) {
+    final bySlot = _bySlotIds(ids, splitCompositeLineId);
+    final asText = {for (final slot in bySlot.keys) slot: <int>{}};
+    FutureOr<Map<int, Uint8List>> read(SeforimDataSource part, int slot) {
+      if (part is LineBytesSource) return (part as LineBytesSource).lineBytes(bySlot[slot]!, asText[slot]!);
+      asText[slot]!.addAll(bySlot[slot]!);
+      return const {};
+    }
+
+    return _join<Map<int, Uint8List>, Map<int, Uint8List>>([
+      for (final slot in bySlot.keys) (slot, read(_bySlot[slot]!, slot)),
+    ], (all) {
+      for (final e in asText.entries) {
+        fallback.addAll([for (final id in e.value) compositeLineId(e.key, id)]);
+      }
+      return {
+        for (final (slot, m) in all)
+          for (final e in m.entries) compositeLineId(slot, e.key): e.value,
+      };
+    });
+  }
+
   /// Each part's [LineNotesSource.lineNoteRows]; a part that holds notes but
   /// cannot read them per line throws (its lines' texts would not be the
   /// texts indexed).
@@ -207,11 +233,14 @@ class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, 
       _lineMap(ids, (s, local) => s.sectionsOf(local), (slot, section) => compositeSectionId(slot, section));
 
   @override
-  FutureOr<Map<int, String>> bookTitles() => _join<Map<int, String>, Map<int, String>>(
-      [for (final p in parts) (p.slot, p.source.bookTitles())],
-      (all) => {
-            for (final (slot, m) in all)
-              for (final e in m.entries) compositeBookId(slot, e.key): e.value,
+  FutureOr<Map<int, String>> bookTitles() => _titles((s) => s.bookTitles());
+
+  FutureOr<Map<int, String>> _titles(FutureOr<Map<int, String>> Function(SeforimDataSource) read) =>
+      _join<Map<int, String>, Map<int, String>>(
+          [for (final p in parts) (p.slot, read(p.source))],
+          (all) => {
+                for (final (slot, m) in all)
+                  for (final e in m.entries) compositeBookId(slot, e.key): e.value,
           });
 
   @override
@@ -231,6 +260,42 @@ class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, 
         for (final p in parts)
           for (final e in p.source.bookLineCounts().entries) compositeBookId(p.slot, e.key): e.value,
       };
+
+  // [OwnBooksSource]: each part's own answer; of a part that gives none, its
+  // full answer (without the notes books in the order and the counts)
+
+  @override
+  FutureOr<Map<int, String>> ownBookTitles() =>
+      _titles((s) => s is OwnBooksSource ? (s as OwnBooksSource).ownBookTitles() : s.bookTitles());
+
+  @override
+  List<int> ownBookOrder() => [
+        for (final p in parts)
+          for (final b in switch (p.source) {
+            final OwnBooksSource s => s.ownBookOrder(),
+            final s => s.catalogBookOrder().where((b) => !isVirtualId(b)),
+          })
+            compositeBookId(p.slot, b),
+      ];
+
+  @override
+  Map<int, int> ownBookLineCounts() => {
+        for (final p in parts)
+          for (final e in switch (p.source) {
+            final OwnBooksSource s => s.ownBookLineCounts().entries,
+            final s => s.bookLineCounts().entries.where((e) => !isVirtualId(e.key)),
+          })
+            compositeBookId(p.slot, e.key): e.value,
+      };
+
+  @override
+  bool bookHasNotes(int bookId) {
+    final s = splitCompositeBookId(bookId);
+    return switch (_bySlot[s.slot]) {
+      final OwnBooksSource part => part.bookHasNotes(s.localId),
+      final part => part?.hasNotes ?? false,
+    };
+  }
 
   @override
   Iterable<DbLine> bookLines(int bookId) sync* {
@@ -286,6 +351,13 @@ class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, 
           if (p.source case final SeforimSqlDb db)
             for (final id in db.unreadableLineIds) compositeLineId(p.slot, id),
       };
+
+  /// Adds composite [ids] to [unreadableLineIds].
+  void addUnreadable(Iterable<int> ids) {
+    for (final e in _bySlotIds(ids, splitCompositeLineId).entries) {
+      if (_bySlot[e.key] case final SeforimSqlDb db) db.unreadableLineIds.addAll(e.value);
+    }
+  }
 
   /// [SeforimSqlDb.lenientBookLines] on each part that is one.
   set lenientBookLines(bool on) {

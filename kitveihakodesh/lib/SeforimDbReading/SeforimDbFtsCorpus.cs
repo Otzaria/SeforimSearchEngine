@@ -76,7 +76,6 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             }
         }
 
-        public long CountDocuments() => C.CountDocuments();
         public long CountDocumentsUpTo(long upToId) => C.CountDocumentsUpTo(upToId);
         public string? GetDocumentText(long id) => C.GetDocumentText(id);
         public IEnumerable<(long Id, string Text)> ReadDocuments(int limit, CancellationToken ct = default) =>
@@ -86,6 +85,12 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         public IEnumerable<(long Id, string Text, long BookId)> ReadDocumentsWithBookInResultOrder(long skip,
                                                                                                CancellationToken ct = default) =>
             Guard(C.ReadDocumentsWithBookInResultOrder(skip, ct));
+
+        /// <summary>The same, by the books already read (<see cref="BookPositionRanges(out List{long})"/>): the
+        /// library is not counted again.</summary>
+        internal IEnumerable<(long Id, string Text, long BookId)> ReadDocumentsWithBookInResultOrder(
+            long skip, List<long> bookOrder, Dictionary<long, (long First, long Count)> ranges, CancellationToken ct) =>
+            Guard(C.ReadDocumentsWithBookInResultOrder(skip, ct, (bookOrder, ranges)));
         public IEnumerable<(long Id, string Text)> ReadDocumentsAfter(long afterId, int limit = 0, CancellationToken ct = default) =>
             Guard(C.ReadDocumentsAfter(afterId, limit, ct));
         public IEnumerable<(long Id, string Text, string Title)> FetchDocuments(IEnumerable<long> ids) =>
@@ -93,7 +98,12 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         public IEnumerable<(long Id, string Text, FtsDocumentPlacement Placement)> FetchPlacedDocuments(IEnumerable<long> ids) =>
             Guard(C.FetchPlacedDocuments(ids));
         public Dictionary<long, FtsDocumentPlacement> FetchPlacements(IReadOnlyList<long> ids) => C.FetchPlacements(ids);
-        public Dictionary<long, (long First, long Count)> BookPositionRanges() => C.BookPositionRanges();
+        public Dictionary<long, (long First, long Count)> BookPositionRanges() => C.BookPositionRanges(out _);
+
+        /// <summary><see cref="BookPositionRanges()"/> and <see cref="CatalogBookOrder"/> in one read (it counts
+        /// every line and note of the library).</summary>
+        public Dictionary<long, (long First, long Count)> BookPositionRanges(out List<long> catalogOrder) =>
+            C.BookPositionRanges(out catalogOrder);
 
         /// <summary>The book ids in the index order (catalog order, each notes book after its
         /// book): the order a re-sort (<c>resort</c>) brings an existing index to.</summary>
@@ -207,15 +217,8 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             catch (SqliteException) { return true; }
         }
 
-        public long CountDocuments()
-        {
-            using var command = _connection.CreateCommand();
-            command.CommandText = SeforimDbSqlStrings.FtsCountLines;
-            long lines = (long)command.ExecuteScalar()!;
-            if (!_hasNotes) return lines;
-            command.CommandText = SeforimDbSqlStrings.FtsCountNotes;
-            return lines + (long)command.ExecuteScalar()!;
-        }
+        /// <summary>For the selftest: how many times the whole library's lines and notes were counted.</summary>
+        internal static int LibraryCounts;
 
         public long CountDocumentsUpTo(long upToId)
         {
@@ -269,14 +272,17 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         /// <summary><see cref="ReadDocumentsInResultOrder"/> plus each line's book id, which the
         /// engine index keeps for filtered search by book (the only placement it stores; the
         /// loop already reads book by book, so this costs no extra query). Not in Core: FtsLib
-        /// stored no book id.</summary>
+        /// stored no book id. <paramref name="books"/>: the order and ranges when the caller has read them.</summary>
         public IEnumerable<(long Id, string Text, long BookId)> ReadDocumentsWithBookInResultOrder(long skip,
-                                                                                               CancellationToken ct = default)
+            CancellationToken ct = default, (List<long> Order, Dictionary<long, (long First, long Count)> Ranges)? books = null)
         {
             // The guard, once per build: an id the notes encoding cannot hold fails the build
             // here, naming it, instead of colliding silently.
             if (_hasNotes) SeforimDbNoteIds.EnsureRepresentable(_connection);
-            var (bookOrder, lineCounts) = BooksInResultOrder();
+            List<long> bookOrder;
+            Dictionary<long, (long First, long Count)> ranges;
+            if (books != null) (bookOrder, ranges) = books.Value;
+            else ranges = BookPositionRanges(out bookOrder);
 
             // The full scan reads every line once, in order: a page cache and a mapped
             // window only add resident memory (each page is read once). A 2 MB cache and no
@@ -295,7 +301,7 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
                 var pNotesSkip = notes.Parameters.Add("@skip", SqliteType.Integer);
                 foreach (long bookId in bookOrder)
                 {
-                    long lines = lineCounts[bookId];
+                    long lines = ranges[bookId].Count;
                     if (skip >= lines) { skip -= lines; continue; }
                     if (SeforimDbNoteIds.TryDecodeBook(bookId, out long sourceBookId))
                     {
@@ -444,13 +450,8 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         /// <see cref="BookPositionRanges"/>, so the two can never disagree. (Core 277de7a9.)
         /// </summary>
         private (List<long> BookOrder, Dictionary<long, long> LineCounts) BooksInResultOrder()
-            => BooksInResultOrderCore();
-
-        /// <summary>The book ids in the index order (see <see cref="SeforimDbFtsCorpus.CatalogBookOrder"/>).</summary>
-        public List<long> CatalogBookOrder() => BooksInResultOrderCore().BookOrder;
-
-        private (List<long> BookOrder, Dictionary<long, long> LineCounts) BooksInResultOrderCore()
         {
+            Interlocked.Increment(ref LibraryCounts);
             var treeOrder = SeforimDbBookTreeOrder.Load(_connection);
 
             var lineCounts = new Dictionary<long, long>();
@@ -491,6 +492,9 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             return (withNotes, lineCounts);
         }
 
+        /// <summary>The book ids in the index order (see <see cref="SeforimDbFtsCorpus.CatalogBookOrder"/>).</summary>
+        public List<long> CatalogBookOrder() => BooksInResultOrder().BookOrder;
+
         /// <summary>A book's catalog rank; false when the catalog does not list it (the catalog
         /// keys real book ids as int; a larger id is unlisted).</summary>
         private static bool TreeRank(Dictionary<int, int> treeOrder, long bookId, out int rank)
@@ -519,9 +523,10 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         /// FtsLib's (its rowid, from 1), as Core; the engine's own positions are these minus one
         /// (LineIndexAdapter.Search converts). (Core 277de7a9.)
         /// </summary>
-        public Dictionary<long, (long First, long Count)> BookPositionRanges()
+        public Dictionary<long, (long First, long Count)> BookPositionRanges(out List<long> bookOrder)
         {
-            var (bookOrder, lineCounts) = BooksInResultOrder();
+            Dictionary<long, long> lineCounts;
+            (bookOrder, lineCounts) = BooksInResultOrder();
             var ranges = new Dictionary<long, (long First, long Count)>(bookOrder.Count);
             long next = 1;
             foreach (long bookId in bookOrder)

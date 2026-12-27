@@ -104,41 +104,54 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             public override int GetHashCode() => Offset * 2 + (Splits ? 1 : 0);
         }
 
-        /// <summary>After <paramref name="visible"/> visible UTF-16 units of <paramref name="html"/> (tags take
-        /// none, an entity of under 10 units takes one), past the inline closing tags right after.</summary>
-        private static At InsertionPoint(string html, int visible)
+        /// <summary>Where the bodies of one line go. It reads the line forward once: a place is looked for from
+        /// the last one on (from the start only when it is before it).</summary>
+        private sealed class InsertionPoints
         {
-            int len = html.Length;
-            int seen = 0, i = 0;
-            while (i < len && seen < visible)
+            private readonly string _html;
+            private int _seen, _i;   // the visible units before the offset _i
+            private int _asked;      // the last place looked for
+
+            public InsertionPoints(string html) { _html = html; }
+
+            /// <summary>After <paramref name="visible"/> visible UTF-16 units of the line (tags take none, an
+            /// entity of under 10 units takes one), past the inline closing tags right after.</summary>
+            public At After(int visible)
             {
-                char c = html[i];
-                if (c == '<')
+                string html = _html;
+                int len = html.Length;
+                if (visible < _asked) _seen = _i = 0;
+                _asked = visible;
+                while (_i < len && _seen < visible)
                 {
-                    int close = html.IndexOf('>', i);
-                    if (close < 0) return new At(len);
-                    i = close + 1;
-                    continue;
+                    char c = html[_i];
+                    if (c == '<')
+                    {
+                        int close = html.IndexOf('>', _i);
+                        if (close < 0) return new At(len);
+                        _i = close + 1;
+                        continue;
+                    }
+                    if (c == '&')
+                    {
+                        int end = html.IndexOf(';', _i + 1);
+                        _i = end >= 0 && end - _i < 10 ? end + 1 : _i + 1;
+                    }
+                    else if (IsHigh(c) && _i + 1 < len)
+                    {
+                        if (_seen + 1 == visible) return new At(_i, true);
+                        _seen++;
+                        _i += 2;
+                    }
+                    else
+                    {
+                        _i++;
+                    }
+                    _seen++;
                 }
-                if (c == '&')
-                {
-                    int end = html.IndexOf(';', i + 1);
-                    i = end >= 0 && end - i < 10 ? end + 1 : i + 1;
-                }
-                else if (IsHigh(c) && i + 1 < len)
-                {
-                    if (seen + 1 == visible) return new At(i, true);
-                    seen++;
-                    i += 2;
-                }
-                else
-                {
-                    i++;
-                }
-                seen++;
+                if (_seen < visible) return new At(len);
+                return new At(AfterInlineClosings(html, _i));
             }
-            if (seen < visible) return new At(len);
-            return new At(AfterInlineClosings(html, i));
         }
 
         private static int AfterInlineClosings(string html, int at)
@@ -177,6 +190,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             var markers = new List<Match>();
             foreach (Match m in Marker.Matches(line))
                 if (!BodyStart.Match(line, m.Index + m.Length).Success) markers.Add(m);
+            var points = new InsertionPoints(line);
             int anchored = 0;
             bool hasPrevious = false;
             int previousPos = 0;
@@ -189,7 +203,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
                 At at;
                 if (note.CharPos >= 0)
                 {
-                    at = InsertionPoint(line, note.CharPos);
+                    at = points.After(note.CharPos);
                     // a body never goes inside a sup: past the sup the scan stopped in, or (only across
                     // complete empty tags) past this note's own empty marker
                     Match? inside = null;
@@ -298,7 +312,7 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
         public static List<(int Start, int End)> FootnoteRanges(string html)
         {
             var result = new List<(int, int)>();
-            if (DartString.ToLower(html).IndexOf("footnote", StringComparison.Ordinal) < 0) return result;
+            if (html.IndexOf("footnote", StringComparison.OrdinalIgnoreCase) < 0) return result;
             var stack = new List<(string Name, int Start, bool Kind)>();
             int at = 0;
             while (true)
