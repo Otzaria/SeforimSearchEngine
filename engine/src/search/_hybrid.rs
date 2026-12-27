@@ -393,7 +393,7 @@ pub fn letters_hash(text: &str) -> u64 {
     };
     let (mut letters, mut in_tag) = (0usize, false);
     let mut buf = [0u8; 4];
-    for c in crate::tokenizer::first_part(text).chars() {
+    for c in crate::first_part(text).chars() {
         match c {
             '<' => in_tag = true,
             '>' if in_tag => in_tag = false,
@@ -640,7 +640,7 @@ struct Window {
     /// The window asked for.
     asked: usize,
     /// A wider window could find lines this one did not: the full-text side's candidates were
-    /// cut to the pool, or the semantic side may have filled its candidate window.
+    /// cut to the pool, or the vector set has hits past the window's.
     more: bool,
     /// The full-text side's candidates were cut to the pool (any pool).
     pool_cut: bool,
@@ -1187,10 +1187,9 @@ impl LineIndex {
                 (rank.get(&h.book_id).copied().unwrap_or(usize::MAX), h.book_id, h.line_index)
             });
         }
-        // The semantic side gave the lines of at least `reached` hits (keyed by their texts: the
-        // window's own; else all it scanned): as many lines as that means it may have more.
-        let reached = if keys_by_text { asked } else { half.depth };
-        let more = lexical_cut || (result.semantic_available && result.total as usize >= reached);
+        // (the semantic side tells by its hits: a long line takes several, so fewer lines than the
+        // window do not mean it has no more)
+        let more = lexical_cut || result.semantic_more;
         Ok(Window {
             hits,
             fused,
