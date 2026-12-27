@@ -450,7 +450,12 @@ fn a_search_opens_each_words_lists_once(dir: &std::path::Path) {
         // (fewer where one scan of both groups was the complete order)
         let (plain, based) = (opened(&plain), opened(&based));
         assert_eq!(based.1, plain.1, "{name}: base books");
-        assert!(based.0 <= plain.0, "{name}: base books opened {} lists, {} without", based.0, plain.0);
+        assert!(
+            based.0 <= plain.0,
+            "{name}: base books opened {} lists, {} without",
+            based.0,
+            plain.0
+        );
     }
     // one word: its hits all score alike, or each group's in turn
     let one_word = |base_books: Vec<u64>| SearchRequest {
