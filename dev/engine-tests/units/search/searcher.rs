@@ -4098,8 +4098,8 @@ fn a_search_in_one_book_reads_that_book_alone() {
     }
     assert_eq!(visits[0], visits[1]);
 
-    // Relevance order past its first places (1,024, by a bounded scan): the rest is collected in
-    // the searched book alone.
+    // Relevance order past its first places: a scan for them ends when they are taken (every hit
+    // scores alike here), and one of the searched book alone reads every hit.
     const LONG: u64 = 1500;
     let dir = tempfile::tempdir().unwrap();
     let docs: Vec<LineDoc> =
@@ -4112,8 +4112,8 @@ fn a_search_in_one_book_reads_that_book_alone() {
         let r = index.search_options(&limited).unwrap();
         let ids: Vec<u64> = r.hits.iter().map(|h| h.line_id).collect();
         assert_eq!(ids, (book * LONG..(book + 1) * LONG).collect::<Vec<_>>());
-        assert_eq!(index.docs_visited() - visited, LONG, "the rest read in book {book} alone");
-        assert!(index.hits_read() - taken > LONG, "the bounded scan read no hit first");
+        assert_eq!(index.docs_visited() - visited, 1024 + LONG, "read in book {book} alone");
+        assert_eq!(index.hits_read() - taken, 1024 + LONG);
     }
 }
 

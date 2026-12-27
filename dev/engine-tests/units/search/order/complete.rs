@@ -130,14 +130,14 @@ struct Library {
 }
 
 impl Library {
-    /// One segment in catalog order.
-    fn one_segment(positions: bool) -> Library {
+    /// One segment of so many lines in catalog order.
+    fn one_segment(lines: u64, positions: bool) -> Library {
         let options = IndexOptions {
             positions,
             keep_marks: false,
         };
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
-        let lines: Vec<LineDoc> = (0..12_000).map(|id| line(&mut random, id)).collect();
+        let lines: Vec<LineDoc> = (0..lines).map(|id| line(&mut random, id)).collect();
         let dir = tempfile::tempdir().unwrap();
         let index = LineIndex::create_sample(dir.path(), options).unwrap();
         commit(&index, &[], &lines.iter().collect::<Vec<_>>());
@@ -744,7 +744,11 @@ enum Clause {
     /// BM25, the word counted once.
     Once(Vec<String>),
     /// BM25 of the phrase, or a constant.
-    Phrase(Vec<Vec<String>>, u32, std::result::Result<Bm25Weight, Score>),
+    Phrase(
+        Vec<Vec<String>>,
+        u32,
+        std::result::Result<Bm25Weight, Score>,
+    ),
     /// One per word where the line has all.
     All(Vec<Vec<String>>),
     /// The same and the closeness of the words.
@@ -1141,10 +1145,11 @@ fn compare(got: &SearchResult, want: &(Vec<PlacedHit>, Option<Vec<Score>>), what
     }
 }
 
-/// Every case on `library`, with no base book, with some, and by plain BM25.
-fn check(library: &Library) {
+/// `cases` on `library`, with no base book, with some, and by plain BM25. Returns how many orders
+/// were by score.
+fn check(library: &Library, cases: Vec<Case>) -> usize {
     let mut scored = 0;
-    for case in cases(library.options) {
+    for case in cases {
         let plain = SearchRequest {
             order: ResultsOrder::Relevance,
             ..case.request()
@@ -1194,25 +1199,57 @@ fn check(library: &Library) {
             compare(&paged, &want, &what);
         }
     }
+    scored
+}
+
+fn check_all(library: &Library) {
+    let scored = check(library, cases(library.options));
     assert!(scored > 50, "{scored} orders by score");
 }
 
 #[test]
 fn one_segment_with_positions() {
-    check(&Library::one_segment(true));
+    check_all(&Library::one_segment(12_000, true));
 }
 
 #[test]
 fn one_segment_without_positions() {
-    check(&Library::one_segment(false));
+    check_all(&Library::one_segment(12_000, false));
 }
 
 #[test]
 fn several_segments_with_positions() {
-    check(&Library::several_segments(true));
+    check_all(&Library::several_segments(true));
 }
 
 #[test]
 fn several_segments_without_positions() {
-    check(&Library::several_segments(false));
+    check_all(&Library::several_segments(false));
+}
+
+/// So many hits that the scans split a segment between threads, which fill the same first places.
+#[test]
+fn a_segment_read_on_several_threads() {
+    let library = Library::one_segment(150_000, true);
+    let names = [
+        "a word",
+        "ktiv",
+        "fuzzy 2",
+        "fuzzy 1 with a form",
+        "odd fuzzy",
+        "words",
+        "fuzzy words",
+        "words, odd typed phrase",
+        "two of three",
+        "a phrase",
+        "any order",
+        "words or a phrase",
+        "fuzzy words across lines",
+        "books",
+        "after a position",
+    ];
+    let mut chosen = cases(library.options);
+    chosen.retain(|case| names.contains(&case.name));
+    assert_eq!(chosen.len(), names.len());
+    assert_eq!(check(&library, chosen), 3 * names.len());
 }

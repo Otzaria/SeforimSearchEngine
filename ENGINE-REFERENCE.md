@@ -1783,8 +1783,9 @@ way: every query, collector and statistic sees one index with more segments.
     those first 1024 in parts, 64, 128, 256 and the rest, so a rare result's first page does not
     wait for a thousand of them;
     a catalog or generation order reads them straight from the query's scorers
-    ("Streamed orders" below); a relevance order that must score every hit, and
-    a search with scores, collect first, then stream the decision. Rust `LineIndex::search_streaming` /
+    ("Streamed orders" below); a relevance order finds its first 1,024 places,
+    and reads every hit when the host goes past them ("Relevance scan" below); a
+    search with scores collects first, then streams the decision. Rust `LineIndex::search_streaming` /
     `search_options_streaming` return after the first batch,
     `SearchResult::pull(min_hits, timeout)` takes more in,
     `is_complete()`; C ABI `se_search_stream` / `se_search_stream_pull`
@@ -1814,6 +1815,27 @@ way: every query, collector and statistic sees one index with more segments.
     each fetched line's text, as FtsLib's FTS5 stream), so the first page does
     not wait for the last candidate; cross-line pairs without positions and
     relevance order are complete at once.
+  - Relevance scan (`engine/src/search/_ranked_scan.rs`; issue #72): the hits are
+    scored as the query's scorers find them, clause by clause, by the tantivy fork's
+    `PrunedScan` (`query/pruned_scan.rs`). Each clause (`order.rs`, `PartKind`) knows
+    the most it can add. Once 1,024 places are taken, only the lines of the clauses
+    that can still beat the last place are looked at, the filters and the clauses that
+    read positions come last, and a line is given up as soon as the rest can't reach a
+    place. The base books are read first, then the others; the segments (attached
+    indexes too) and the threads share the places. A segment is read on one thread for
+    its first 16,384 docs looked at (most scans end there), then in parts by what is
+    left to read (`parts_worth`). The score only sets the order: when the host goes
+    past those places (or asks the total), one more scan with a place for every hit
+    gives all of them, scored by the same clauses, and then the cross-line pairs, which
+    come after every in-line hit. Fewer than 1,024 in-line hits: the first scan had them
+    all, no second one. A clause every hit of the main query holds (a word's all matched
+    terms, when all the words are needed) is a constant and opens no posting list. Every hit is read before the first
+    page only on an index without positions, and for a cross-line search with FtsLib's
+    distance or order, where the pairs decide which in-line hits go on in the next line.
+    A word whose terms all fall in one tier scores every hit alike (`uniform_score`):
+    its base books' hits, then the others', stream as above and nothing is held. Tests:
+    `dev/engine-tests/units/search/order/complete.rs` (every shape against a brute-force
+    order, to the score's bits).
   - Streamed orders (`LineIndex::order_scan`, `Source::Groups`; issue #55 items 44,
     45, 61): one scan for words, cross-line and the line regex, on one segment or
     several, with attached indexes and scopes. The order is a list of groups of books,
@@ -1828,7 +1850,7 @@ way: every query, collector and statistic sees one index with more segments.
     most 4,096 docs, each next one 4 times larger, at most 1,048,576. So an order of
     one book per generation opens the query's postings a few times, not once per
     book, and its first page reads the first band, not the library. The collected
-    path is kept for relevance order, scores and cross-line pairs without positions,
+    path is kept for scores and cross-line pairs without positions,
     and as the tests' reference (`SearchPaths::stream` off). Tests:
     `streamed_orders_equal_one_pass_on_every_layout`,
     `a_first_page_reads_a_page_not_the_library`,
@@ -2339,8 +2361,8 @@ way: every query, collector and statistic sees one index with more segments.
     `generationOrder`; the engine keeps no generation), then catalog order.
     A book without one comes last.
   - `relevance`: Otzaria's `order_by_score()` over the query Otzaria builds
-    for the same search, computed after the search for the hits only, from
-    the terms the walks matched (sinks). Sort key (issue #6): the tier
+    for the same search, computed as the hits are found ("Relevance scan"
+    above), from the terms the walks matched (sinks). Sort key (issue #6): the tier
     (the score's constant boosts: tier boosts, fuzzy floors, word counts),
     then base books first (`base_books`: the host passes seforim.db's
     `book.isBaseBook` ids per search, nothing in the index; both demos read
@@ -2697,7 +2719,7 @@ stay available):
   pool by the docs of the clause that drives the scorer (its `cost`: of an AND the rarest word's
   postings), at least 32K a part and at most 2 parts a thread (`searcher.rs`, `parts_worth`): each
   part has its own cursor per word, and building its scorer reads up to the query's first hit.
-  Hits are scored in ranges of at least 8K (`order.rs`, `scored_in_ranges`).
+  A search with scores scores its hits in ranges of at least 8K (`order.rs`, `scored_in_ranges`).
 - Memory of a search that expands words (issue #75): every range of a segment reads with
   its own cursors over posting lists opened once per word and segment (`TermLists`), in the
   scan, the count, the section scope and the relevance scores (`search/order.rs`, `PartLists`),
