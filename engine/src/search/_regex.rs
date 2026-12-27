@@ -257,6 +257,12 @@ pub(crate) fn literal_text(hir: &Hir) -> Option<&str> {
     }
 }
 
+/// Whether `pattern`, one word of [`UserRegex::words`], is one text with no choice in it: it matches one word.
+pub(crate) fn is_literal(pattern: &str) -> bool {
+    let parsed = regex_syntax::Parser::new().parse(pattern);
+    parsed.is_ok_and(|hir| literal_text(&strip_captures(hir)).is_some())
+}
+
 /// Otzaria's `is_separator`: whitespace and nothing else, at least once.
 pub(crate) fn is_separator(hir: &Hir) -> bool {
     match hir.kind() {
@@ -1552,15 +1558,21 @@ const POSTINGS_PER_LINE: u64 = 1024;
 /// Terms so few are read beside any word: only the blocks at its lines are decoded.
 const FEW_TERMS: usize = 8;
 
-/// In one book the dictionary walks of a pattern take at most so many steps (letters of terms
-/// looked at) for each line of the book, together: a step takes tens of ns, a line spared about
-/// 30 us as above. So a small book's search never walks the library's dictionary, and a large
-/// book's may.
+/// In one book the dictionary walks of a line pattern take at most so many steps (bytes of terms
+/// looked at) for each line of the book, together: a step takes about 80 ns, so all of them about
+/// 10 us a line, a third of what a line spared costs the host (the 30 us above). So a small book's
+/// search never walks the library's dictionary, and a large book's may.
 const STEPS_PER_LINE: u64 = 128;
 
-/// The words of a regex in a book are looked up as for a book of at least so many lines: a walk of
-/// so few steps takes less than handing out a line.
-pub(crate) const FEW_LINES: u64 = 64;
+/// The same for the regex words of a book (`crate::search::_book_regex`), where the lines' texts
+/// give the words when the walks do not: such a line is only cut into words, 2.6 us of the engine
+/// and about 2 us of the host's read (190,453 lines, measured on Windows). A walk that ends without
+/// its words is lost work: this one costs at most 0.3 us a line.
+const STEPS_PER_TEXT: u64 = 4;
+
+/// The words of a regex in a book are looked up as for a book of at least so many lines: the 8,192
+/// steps take under 1 ms.
+pub(crate) const FEW_LINES: u64 = 2048;
 
 /// A term read through the FM sidecar counts as so many steps: its letters, and finding it.
 const STEPS_PER_TERM: u64 = 16;
@@ -1602,9 +1614,9 @@ impl Bounds {
 struct Steps(AtomicU64);
 
 impl Steps {
-    /// `book_lines`: the lines of the one book searched; None: no limit.
-    fn new(book_lines: Option<u64>) -> Steps {
-        Steps(AtomicU64::new(book_lines.map_or(u64::MAX, |lines| lines.saturating_mul(STEPS_PER_LINE))))
+    /// `book_lines`: the lines of the one book searched, each worth `per_line` steps; None: no limit.
+    fn new(book_lines: Option<u64>, per_line: u64) -> Steps {
+        Steps(AtomicU64::new(book_lines.map_or(u64::MAX, |lines| lines.saturating_mul(per_line))))
     }
 
     fn left(&self) -> u64 {
@@ -1830,7 +1842,7 @@ impl WordReader<'_> {
         let accepts = |term: &[u8]| self.index.accepts(automaton, term);
         let cores = [fragment.text.clone()];
         let marked_terms = self.index.options.keep_marks;
-        let found = expand_cores_numbered(&parts, &accepts, &cores, self.cap, marked_terms, pinned, None, self.cancel, None)?;
+        let found = expand_cores_numbered(&parts, &accepts, &cores, fragment.end, self.cap, marked_terms, pinned, None, self.cancel, None)?;
         let Some((terms, truncated)) = found else {
             return Ok(None);
         };
@@ -2118,7 +2130,7 @@ impl LineIndex {
             cap: if book_lines.is_some() { 0 } else { request.max_expanded_terms },
             scope: scope.filter(|_| request.cap_in_scope).cloned(),
             most: most_postings(book_lines),
-            steps: Steps::new(book_lines),
+            steps: Steps::new(book_lines, STEPS_PER_LINE),
             known: Default::default(),
         };
         let mut truncated = false;
@@ -2447,8 +2459,8 @@ fn most_postings(book_lines: Option<u64>) -> u64 {
 
 impl LineIndex {
     /// The terms of `words`, one after the other, as far as looking them up in the whole dictionary
-    /// is worth it where the texts of `lines` lines tell them too (within the [`Bounds`] and
-    /// [`Steps`] of a line pattern's words in a book of so many): each answer is whole, and the words
+    /// is worth it where the texts of `lines` lines tell them too (within the [`Bounds`] of a line
+    /// pattern's words in a book of so many, and [`STEPS_PER_TEXT`]): each answer is whole, and the words
     /// past them have none. Of the terms only those in `docs` (per segment, of the book) are kept:
     /// the others can give no hit, and the search has nothing to read for them.
     ///
@@ -2470,7 +2482,7 @@ impl LineIndex {
             least: None,
             most: most_postings(Some(lines)),
         };
-        let steps = Steps::new(Some(lines));
+        let steps = Steps::new(Some(lines), STEPS_PER_TEXT);
         let budget = steps.left();
         steps.take(before.map_or(0, |before| before.steps));
         let mut walk = BookWalk { terms: Vec::new(), steps: 0, stopped: None };

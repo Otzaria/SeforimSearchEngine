@@ -1420,6 +1420,14 @@ pub(crate) struct PlacedCollector {
     pub(crate) visited: Arc<std::sync::atomic::AtomicU64>,
 }
 
+static COLUMNS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often a search opened a segment's columns so far in this process (for tests).
+#[doc(hidden)]
+pub fn columns_opened() -> u64 {
+    COLUMNS_OPENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct PlacedSegmentCollector {
     columns: [Column<u64>; 3],
     scope: Option<Arc<HitScope>>,
@@ -1442,6 +1450,7 @@ impl Collector for PlacedCollector {
         _segment_local_id: SegmentOrdinal,
         segment: &SegmentReader,
     ) -> tantivy::Result<PlacedSegmentCollector> {
+        COLUMNS_OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(PlacedSegmentCollector {
             columns: [
                 crate::index::lines::fast_u64(segment, self.fields.position)?,
@@ -1511,6 +1520,20 @@ impl PlacedSegmentCollector {
             }
         }
         true
+    }
+
+    /// A collector of the same segment for the books and positions of `scope`: the columns, already
+    /// open, are shared.
+    pub(crate) fn within(&self, scope: &Option<Arc<HitScope>>) -> PlacedSegmentCollector {
+        PlacedSegmentCollector {
+            columns: self.columns.clone(),
+            scope: scope.clone(),
+            drop_sections: self.drop_sections.clone(),
+            kept: Vec::new(),
+            keep_docs: self.keep_docs,
+            after: self.after,
+            read: self.read.clone(),
+        }
     }
 
     /// Adds `doc`, which the filters admit.
@@ -1764,15 +1787,16 @@ impl ScopeDocs {
     }
 }
 
-/// The plain words of `request` (no user regex among their forms) that every line it matches, or
-/// looks for its excluded words in, holds; none when a match may do without one in its line.
+/// The plain words of `request` that every line it matches, or looks for its excluded words in,
+/// holds; none when a match may do without one in its line. A user regex that is one text
+/// (`אמר` in `/[א-ת]+ש אמר/`) is a plain word; a word with any other among its forms is not.
 pub(crate) fn plain_words(request: &SearchRequest) -> Vec<&GroupSpec> {
     let is_one_line = reads_scope_alone(request);
     let needs_all = request.phrase_alternatives.is_empty() && request.min_groups.is_none_or(|min| min >= request.groups.len());
     if !is_one_line || !needs_all {
         return Vec::new();
     }
-    request.groups.iter().filter(|group| group.regexes().is_empty()).collect()
+    request.groups.iter().filter(|group| group.regexes().into_iter().all(GroupSpec::is_literal)).collect()
 }
 
 /// What a search reads (see [`LineIndex::plan`]).
@@ -2758,7 +2782,8 @@ impl LineIndex {
         let mut words: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for group in plain_words(request) {
             // (None: a word that cannot be searched limits nothing)
-            if let Some(query) = self.group_query(group, &MatchedTermsSink::new(), searcher, walk)? {
+            // (terms a regex was given may be of an index that has changed)
+            if let Some(query) = self.group_query(&group.without_regex_terms(), &MatchedTermsSink::new(), searcher, walk)? {
                 words.push((Occur::Must, query));
             }
         }

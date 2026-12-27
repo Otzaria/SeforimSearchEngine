@@ -4055,9 +4055,10 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   `one_book: true`, a book with its notes book: `LineIndex::one_book`) finds exactly
   what the regex finds in the book's lines, as if it ran on their text. `max_expanded_terms` (the word's own too) and `decline_over_cap` do not apply to it,
   `truncated` is never set for it. A wider scope keeps the cap.
-  The cost follows the book: the walks of the library's dictionary may take 128 steps (letters of
-  terms looked at) for each line of the book, all together, and read 1024 postings a line
-  (`Steps`, `Bounds::most`; a word of up to 8 terms is always read). Within that every term is
+  The cost follows the book: the walks of the library's dictionary may take so many steps (bytes of
+  terms looked at, about 80 ns each) for each line of the book, all together, 128 on the line and 4 by
+  word (there a line costs about 5 us, so a walk that ends without its words is lost for at most 0.3
+  us a line), and read 1024 postings a line (`Steps`, `Bounds::most`; a word of up to 8 terms is always read). Within that every term is
   taken; past it none is, never a part of them:
   - On the line: the words that fit narrow the book's lines (with their distances and `$`); with
     none left every line of the book is a candidate. `max_hits` does not cut them. Test
@@ -4074,7 +4075,8 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
     sections, scores, two lines and the combined search work as for any word.
     Lines asked for: the scope's; with a section scope the rest of the sections it cuts, over two
     lines the line after it; and only the ones that hold the request's plain words where a match
-    needs all its words in one line (no phrase alternative, partial matching, section or second line).
+    needs all its words in one line (no phrase alternative, partial matching, section or second line). A regex
+    word that is one text (`אמר` in `/[א-ת]+ש אמר/`) is a plain word here, whoever sends it.
     These plain words are then expanded twice, here and in the search: it needs their forms, match
     tiers and cap report, which a request cannot carry.
     `regex_terms_stamp` names what the terms are of (`terms_stamp`): the state of the index
@@ -4095,7 +4097,8 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   walk with three classes of terms (`after_text`, tantivy `set_expansion_class`: the text alone, a
   quote after it, a letter after it), each shortest first; what is left of a class is not visited
   once the cap has no room for it, so it does not go over every word the text begins. For a text open at its start that order would read the whole dictionary, so it stays
-  shortest first, with the FM sidecar too (both give the same terms). A word whose matches are all
+  shortest first, with the FM sidecar too (both give the same terms; of a text that also ends its
+  word the sidecar reads only the terms that end with it). A word whose matches are all
   of one length (`[א-ת]{9}`) has no shortest: the dictionary is walked once, in parallel, and the
   terms in the most lines are kept.
 - **A line pattern's open word is asked last** (`_line_shape.rs`, `BroadScorer`): of an atom in over
@@ -4114,8 +4117,8 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   (`LineIndex::docs_in_scope`, looked up once a search) go to
   `TermLists::open_within` (words, phrases, line shapes, scores), which decodes the blocks in that
   range and leaves out lists with nothing there. (A term's dictionary entry and the skip data of a
-  list of 128 lines or more are still read for each.) `_book_regex.rs` first tries a walk worth 64
-  lines; when that is not enough, the lines that hold the request's plain words, read once, are the
+  list of 128 lines or more are still read for each.) `_book_regex.rs` first tries a walk of 8,192
+  steps (worth 2,048 lines); when that is not enough, the lines that hold the request's plain words, read once, are the
   budget of both walks together, and the second is not begun where the first shows that it would
   stop at the same word again; and it gives only the terms that occur in the book.
 - **The words of a line pattern are looked up once**: the walk's term infos go with the terms to the

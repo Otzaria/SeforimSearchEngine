@@ -15,6 +15,8 @@
 //! starts and freed when it ends. The search's lists are opened in every segment by the walks,
 //! which come before any score is known: the segment's first scan goes on with their scorer, and is
 //! held, read or not, as long as others share its lists. Between the two scans none is held.
+//! A segment's columns (position, line, book) are opened once a search, whatever scans, parts and
+//! readers take them: opening one reads a line of numbers for every 512 docs of the segment.
 //!
 //! The complete order holds a hit as its doc and its score, 12 bytes ([`RankedDoc`]): its line, its
 //! book and its position are read when a reader takes it ([`OrderedHits::next`]).
@@ -27,7 +29,7 @@ use std::cell::{Cell, OnceCell};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -75,6 +77,8 @@ struct Segment {
     to_first: u64,
     /// The scorer the walks ran in, until the segment's first scan ([`RankedScan::scan`]).
     walked: Mutex<Option<Box<dyn Scorer>>>,
+    /// Its columns, once the first scan opened them ([`RankedScan::filter`]).
+    columns: OnceLock<PlacedSegmentCollector>,
 }
 
 /// The hits to read of a segment: those of the first group of books, of the others, or all.
@@ -171,6 +175,8 @@ pub(crate) struct RankedScan {
     specs: ScoreSpecs,
     collector: PlacedCollector,
     segments: Vec<Segment>,
+    /// What the index's searches had read before (for the timing line).
+    visited_before: u64,
 }
 
 impl RankedScan {
@@ -202,12 +208,14 @@ impl RankedScan {
                     to_first,
                     reader,
                     walked: Mutex::new(Some(scorer)),
+                    columns: OnceLock::new(),
                 });
             }
         }
         let scan = RankedScan {
             weight,
             specs,
+            visited_before: collector.visited.load(Ordering::Relaxed),
             collector,
             segments,
         };
@@ -229,11 +237,14 @@ impl RankedScan {
         segment: &Segment,
         scope: &Option<Arc<HitScope>>,
     ) -> Result<PlacedSegmentCollector> {
-        let collector = PlacedCollector {
-            scope: scope.clone(),
-            ..self.collector.clone()
+        let opened = match segment.columns.get() {
+            Some(opened) => opened,
+            None => {
+                let opened = self.collector.for_segment(segment.ord, &segment.reader)?;
+                segment.columns.get_or_init(|| opened)
+            }
         };
-        Ok(collector.for_segment(segment.ord, &segment.reader)?)
+        Ok(opened.within(scope))
     }
 
     fn gate<'a>(
@@ -452,10 +463,10 @@ impl<'a> SegmentReading<'a> {
         CancelToken::check(cancel)?;
         if crate::engine_timing() {
             eprintln!(
-                "  [timing] ranked scan: {} parts started, {} hits read by this one, {} by all that ended",
+                "  [timing] ranked scan: {} parts started, {} hits read by this one, {} by all the search's scans that ended",
                 ranges.len(),
                 places.gate.visited,
-                places.gate.all_visited.load(Ordering::Relaxed)
+                places.gate.all_visited.load(Ordering::Relaxed) - scan.visited_before
             );
         }
         self.last = Some((hits, TERMINATED));

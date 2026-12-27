@@ -38,6 +38,8 @@ pub struct BookRegex {
     /// those of the texts so far.
     terms: Vec<BTreeSet<String>>,
     walked: usize,
+    /// The bytes of terms the walks looked at.
+    steps: u64,
     /// What the terms are of ([`terms_stamp`]).
     stamp: String,
     /// The lines still to hand out; None: there is none, or none is needed.
@@ -70,7 +72,12 @@ pub(crate) fn terms_stamp(index: &str, request: &SearchRequest) -> String {
     }
     let has_sections =
         request.same_section || request.exclude.as_ref().is_some_and(|e| e.same_section);
+    // (whatever terms a regex among them was given already: they are what this stamps)
     let plain = plain_words(request);
+    let plain: Vec<GroupSpec> = plain
+        .into_iter()
+        .map(GroupSpec::without_regex_terms)
+        .collect();
     // (what the plain words expand to also decides the lines)
     let cap = (!plain.is_empty()).then_some((request.max_expanded_terms, request.cap_in_scope));
     let lines = (
@@ -213,6 +220,7 @@ impl LineIndex {
             words,
             terms,
             walked,
+            steps,
             stamp,
             lines,
             open: HashSet::new(),
@@ -507,5 +515,11 @@ impl BookRegex {
     /// Whether the dictionary answered for every regex (no text is wanted).
     pub fn is_walked(&self) -> bool {
         self.walked == self.words.len()
+    }
+
+    /// The bytes of the dictionary's terms its walks looked at (for tests).
+    #[doc(hidden)]
+    pub fn steps(&self) -> u64 {
+        self.steps
     }
 }

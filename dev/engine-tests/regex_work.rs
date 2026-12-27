@@ -338,6 +338,32 @@ fn a_small_scope_ends_the_wide_walk() {
     }
 }
 
+/// A relevance order opens the segment's columns once: for the first places, where the base books
+/// are read after a scan of all, for the page's lines, and for the complete order.
+fn a_relevance_order_opens_the_columns_once(index: &LineIndex) {
+    use seforim_engine::search::searcher::columns_opened;
+    let word = |word: &str| GroupSpec::Word {
+        word: word.into(),
+        options: Default::default(),
+    };
+    let request = SearchRequest {
+        groups: vec![word("תני"), word(&form(3))],
+        proximity: Some(ProximitySpec::AnyOrder { distance: 30 }),
+        order: ResultsOrder::Relevance,
+        base_books: vec![20, 21, 22, 23, 24, 25],
+        ..Default::default()
+    };
+    let before = columns_opened();
+    let mut result = index.search_streaming(&request, None).unwrap();
+    result.pull(50, None).unwrap();
+    let first = columns_opened() - before;
+    assert!(!result.is_complete(), "{} hits", result.hits.len());
+    while !result.pull(usize::MAX, None).unwrap() {}
+    let all = columns_opened() - before;
+    println!("relevance: columns opened {first} times for the first page, {all} in all");
+    assert_eq!((first, all), (1, 1));
+}
+
 #[test]
 fn a_regex_reads_what_it_can_find() {
     let sizes = [8_000usize, 32_000];
@@ -389,6 +415,7 @@ fn a_regex_reads_what_it_can_find() {
     assert_eq!(nodes[0], nodes[1]);
     assert!(nodes[0] <= 200, "{nodes:?}");
     a_small_scope_ends_the_wide_walk();
+    a_relevance_order_opens_the_columns_once(&libraries[1]);
 
     // A regex word in one book: the book's part of its lists.
     let read: Vec<u64> = libraries

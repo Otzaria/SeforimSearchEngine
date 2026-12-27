@@ -1908,6 +1908,22 @@ impl GroupSpec {
         }
     }
 
+    /// Whether it is a user regex that is one text (`אמר`), which matches one word: found as any plain word.
+    pub(crate) fn is_literal(&self) -> bool {
+        matches!(self, GroupSpec::Regex { pattern, .. } if crate::search::_regex::is_literal(pattern))
+    }
+
+    /// It with no terms given to its user regexes.
+    pub(crate) fn without_regex_terms(&self) -> GroupSpec {
+        let mut group = self.clone();
+        group.change_regexes(&mut |regex| {
+            if let GroupSpec::Regex { terms, .. } = regex {
+                *terms = None;
+            }
+        });
+        group
+    }
+
     /// See [`SearchRequest::change_regexes`].
     fn change_regexes(&mut self, change: &mut dyn FnMut(&mut GroupSpec)) {
         match self {

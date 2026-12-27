@@ -861,8 +861,12 @@ final class SeforimLibrary {
         }
         final off = readers != null && readers.ready ? readers : null;
         while (asked.length < (off == null ? 1 : 2 * LineReaders.most)) {
-          // with reads underway only what the engine has found is taken
-          if (!s.isComplete && at + chunk > s.hitCount) await s.pull(at + chunk, timeoutMs: asked.isEmpty ? -1 : 0);
+          // what the engine has found is taken, few or many: the page may need no more. It is
+          // waited for only when there is nothing to read
+          if (!s.isComplete && at + chunk > s.hitCount) {
+            final waits = asked.isEmpty && at >= s.hitCount;
+            await s.pull(waits ? at + 1 : at + chunk, timeoutMs: waits ? -1 : 0);
+          }
           search.check();
           if (at >= s.hitCount || asked.isNotEmpty && !s.isComplete && at + chunk > s.hitCount) break;
           final hits = await s.hitLines(at, chunk);

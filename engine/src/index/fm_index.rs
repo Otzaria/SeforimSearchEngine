@@ -2205,16 +2205,18 @@ pub fn expand_cores(
     cancel: Option<&CancelToken>,
     in_scope: Option<InScope<'_>>,
 ) -> Result<Option<(Vec<Vec<u8>>, bool)>> {
-    let found = expand_cores_numbered(parts, accepts, cores, cap, marked_terms, pinned, rank, cancel, in_scope)?;
+    let found = expand_cores_numbered(parts, accepts, cores, false, cap, marked_terms, pinned, rank, cancel, in_scope)?;
     Ok(found.map(terms_alone))
 }
 
-/// [`expand_cores`], each term with its number in every index that has it.
+/// [`expand_cores`], each term with its number in every index that has it. `must_end_term`: every
+/// term accepted ends with a core, so only such terms are read (a core inside is in many more).
 #[allow(clippy::too_many_arguments)]
 pub fn expand_cores_numbered(
     parts: &[(&FmIndex, &InvertedIndexReader)],
     accepts: &(dyn Fn(&[u8]) -> bool + Sync),
     cores: &[String],
+    must_end_term: bool,
     cap: usize,
     marked_terms: bool,
     pinned: &[Vec<u8>],
@@ -2230,7 +2232,7 @@ pub fn expand_cores_numbered(
     anchors.dedup();
     let mut kept = Vec::new();
     for (part, &(fm, inverted)) in parts.iter().enumerate() {
-        let mut rows: Vec<u32> = anchors.iter().flat_map(|a| fm.find_row_ids(a, false)).collect();
+        let mut rows: Vec<u32> = anchors.iter().flat_map(|a| fm.find_row_ids(a, must_end_term)).collect();
         rows.sort_unstable();
         rows.dedup();
         kept.extend(terms_of(inverted.terms(), &rows, cancel, |ord, term| {
