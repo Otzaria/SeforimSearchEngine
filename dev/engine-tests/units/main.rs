@@ -32,6 +32,7 @@ mod search {
     mod _same_section;
     mod _saved_matcher;
     mod _term_lists;
+    mod _text_words;
     mod searcher;
     mod _wildcard;
     mod term_expansion {

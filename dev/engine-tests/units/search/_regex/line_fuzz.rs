@@ -578,10 +578,48 @@ fn line_regex_caps_a_part_of_a_word_alike_with_the_sidecar() {
     for segments in [1, 2] {
         let dir = tempfile::tempdir().unwrap();
         let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &lines, segments);
-        let expected = ([101, 103, 104].into(), true);
-        assert_eq!(candidates(&index, "/מר[ ,]לו/", 2), expected, "the walk, segments {segments}");
-        assert!(index.build_fm_sidecar().unwrap());
-        assert_eq!(candidates(&index, "/מר[ ,]לו/", 2), expected, "the sidecar, segments {segments}");
+        // (only an index of one segment can have a sidecar)
+        if segments == 1 {
+            index.build_fm_sidecar().unwrap();
+            assert!(index.has_fm_sidecar());
+        }
+        for fm_sidecar in [segments == 1, false] {
+            index.set_search_paths(SearchPaths { fm_sidecar, ..Default::default() });
+            let expected = ([101, 103, 104].into(), true);
+            assert_eq!(candidates(&index, "/מר[ ,]לו/", 2), expected, "segments {segments}, sidecar {fm_sidecar}");
+        }
+    }
+}
+
+/// Under a low cap the whole word is never cut, nor the word whose first letter is in brackets
+/// (`[ו]אמר` is the term ואמר, and the pattern matches in it): the shortest words come first.
+#[test]
+fn line_regex_cap_keeps_the_whole_word_and_the_bracketed_letter() {
+    let mut lines: Vec<String> = (0..40).map(|i| format!("{}אמר לו", &nine_letters(i)[..8])).collect();
+    lines.extend(["אמר לו".to_string(), "[ו]אמר לו".to_string()]);
+    for segments in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &lines, segments);
+        for cap in [2, 5] {
+            let (found, truncated) = candidates(&index, "/אמר לו$/", cap);
+            assert!(truncated && found.contains(&140) && found.contains(&141), "segments {segments}, cap {cap}: {found:?}");
+        }
+        let (found, _) = candidates(&index, "/אמר לו$/", 1);
+        assert!(found.contains(&140), "segments {segments}: the whole word");
+    }
+}
+
+/// A fixed text at the start of a word: under the cap the words where it stands before a quote come
+/// before shorter ones, since the pattern's text can end there.
+#[test]
+fn line_regex_cap_prefers_the_text_beside_a_quote() {
+    let mut lines: Vec<String> = "בגדהוזחטי".chars().map(|c| format!("זה אמר{c} לו")).collect();
+    lines.push("זה אמר\"נסעפצ לו".into());
+    for segments in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &lines, segments);
+        let (found, truncated) = candidates(&index, "/[ ,]אמר\\S* לו/", 2);
+        assert!(truncated && found.len() == 2 && found.contains(&109), "segments {segments}: {found:?}");
     }
 }
 
@@ -606,5 +644,75 @@ fn line_regex_gaps_that_can_cross_parts_stay_bounded() {
         check(&index, &lines, pattern, &mut view).unwrap_or_else(|| panic!("{pattern}: not a line pattern"));
         let (found, _) = candidates(&index, pattern, DEFAULT_MAX_EXPANDED_TERMS);
         assert_eq!(found.into_iter().collect::<Vec<_>>(), expected, "{pattern}");
+    }
+}
+
+/// In one book a line regex is the pattern run over the book's lines: no cap, whatever the request
+/// asks. Its words narrow the book's lines where the library's dictionary is small beside the book,
+/// else every line of the book is a candidate, and none of another. More books keep the cap.
+#[test]
+fn line_regex_in_one_book_is_never_capped() {
+    // every line a word of its own
+    let texts = |count: usize, parts: bool| -> Vec<String> {
+        let line = |i: usize| match i % 4 {
+            0 if parts => join_parts("שמע ישראל", &[&format!("אמר {}", nine_letters(i))]),
+            3 => format!("{} אמר", nine_letters(i)),
+            _ => format!("(א) אמר, {}", nine_letters(i)),
+        };
+        (0..count).map(line).collect()
+    };
+    let pattern = "/אמר[ ,]+[א-ת]{9}$/";
+    let plan = parse_line(pattern).unwrap();
+    for (positions, parts, segments, count) in
+        [(true, false, 1, 200), (true, false, 4, 200), (false, false, 4, 200), (true, true, 4, 200), (true, false, 4, 3000)]
+    {
+        let at = format!("positions {positions}, parts {parts}, segments {segments}, lines {count}");
+        let texts = texts(count, parts);
+        let dir = tempfile::tempdir().unwrap();
+        let index = if parts {
+            build_parts(dir.path(), false, &texts, segments)
+        } else {
+            build(dir.path(), IndexOptions { positions, keep_marks: false }, &texts, segments)
+        };
+        let mut view = LineView::default();
+        view.set_parts(parts);
+        // (book 2: the lines 100..200)
+        let mut expected = Vec::new();
+        for i in 100..200 {
+            view.fill(&texts[i], false);
+            if plan.is_match(&view.text) {
+                expected.push(100 + i as u64);
+            }
+        }
+        assert!(expected.len() > 50, "{at}");
+        let capped = SearchOptions { max_expanded_terms: 5, ..regex(pattern) };
+        let by_filter = SearchOptions { books: Some(vec![2]), ..capped.clone() };
+        let by_places = SearchOptions { position_ranges: Some(vec![(100, 199)]), ..capped.clone() };
+        for scope in [by_filter, by_places] {
+            let options = SearchOptions { decline_over_cap: true, ..scope };
+            let before = index.docs_visited();
+            let mut found = index.search_options_streaming(&options, None).unwrap();
+            found.pull(usize::MAX, None).unwrap();
+            assert!(!found.declined() && !found.truncated(), "{at}");
+            assert!(index.docs_visited() - before <= 100, "{at}: lines of other books were looked at");
+            // (counted from the hits: a search streamed from its scorers visits no doc by that counter)
+            let candidates = found.hits.len();
+            assert!(candidates <= 100, "{at}: {candidates} candidates");
+            assert_eq!(candidates < 100, positions && count == 200, "{at}: {candidates} candidates");
+            let lines: Vec<&str> = found.hits.iter().map(|hit| texts[hit.line_id as usize - 100].as_str()).collect();
+            let located = found.session.try_locate_many(&lines).unwrap();
+            let hits = found.hits.iter().zip(&located).filter(|(_, snippet)| snippet.is_some());
+            assert_eq!(hits.map(|(hit, _)| hit.line_id).collect::<Vec<_>>(), expected, "{at}");
+        }
+        for wider in [
+            SearchOptions { books: Some(vec![1, 2]), ..capped.clone() },
+            SearchOptions { position_ranges: Some(vec![(99, 199)]), ..capped.clone() },
+            capped,
+        ] {
+            let mut found = index.search_options_streaming(&wider, None).unwrap();
+            found.pull(usize::MAX, None).unwrap();
+            // (with no positions only the fixed word is looked up, one term)
+            assert_eq!(found.truncated(), positions, "{at}: more than a book is capped");
+        }
     }
 }

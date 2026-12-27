@@ -4945,7 +4945,9 @@ pub unsafe extern "C" fn se_search_counts(search: *const SearchResult) -> *mut c
 /// `decline_over_cap` / `substring`, issue G-K1); the host reads the lines itself.
 /// `notices` are not errors: `"relevance_needs_positions"` = relevance order
 /// was asked for a phrase / proximity / multi-word fuzzy query on an index
-/// without positions, so the hits are in catalog order; `"fm_sidecar_unusable"` =
+/// without positions, so the hits are in catalog order; `"book_regex_catalog_order"` =
+/// it was asked for a regex word in one book whose texts decide the hits: catalog
+/// order too; `"fm_sidecar_unusable"` =
 /// the FM sidecar file is corrupt or stale, so leading-`*` words ran
 /// as walks (same hits, slower; rebuild it). `truncated`: a walk
 /// hit its expansion cap (`max_expanded_terms`, default 2000, one cap

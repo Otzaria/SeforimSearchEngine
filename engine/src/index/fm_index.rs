@@ -924,6 +924,16 @@ impl FmIndex {
         Some((first, end))
     }
 
+    /// How often `pattern` occurs in the terms, as [`find_row_ids`](Self::find_row_ids) reads it (a
+    /// term counts once for each place): no row is read.
+    pub fn occurrences(&self, pattern: &str, must_end_term: bool) -> u64 {
+        let chars: Vec<char> = pattern.chars().collect();
+        if chars.is_empty() {
+            return 0;
+        }
+        self.find_row_range(&chars, must_end_term).map_or(0, |(first, end)| (end - first) as u64)
+    }
+
     /// Sorted distinct rowids of terms containing `pattern` (`must_end_term`:
     /// terms ending with it). Backward search, then one pass over the packed
     /// row → rowid entries of the whole match range.

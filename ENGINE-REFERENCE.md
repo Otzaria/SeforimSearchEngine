@@ -1829,8 +1829,9 @@ way: every query, collector and statistic sees one index with more segments.
     read positions come last, and a line is given up as soon as the rest can't reach a
     place. The segments (attached indexes too) are read one after the other, those with the
     most lines of base books first, in each the base books and then the others (in one scan
-    until the places are taken); they and the threads share the places. A segment's score lists are opened when its scan starts, not at
-    all when its best score could take no place, and freed when it ends, with the query's (the
+    until the places are taken); they and the threads share the places. A segment's score lists are opened when its scan starts (a
+    phrase's and an any-order distance's are the query's own, `SpanQuery::term_lists`: opened once for
+    both), not at all when its best score could take no place, and freed when it ends, with the query's (the
     walks opened these, in every segment), so no list is held while the host has only the
     first places; the next scan opens them again. The scorer the walks opened is the segment's first scan's
     (building one reads up to its first hit), and a finished scan holds the lists for the
@@ -4016,6 +4017,45 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   read and checked by the host; where no word is left that is every line. A word list has no fixed
   limit of size, only the postings one, so the search can also hold far more terms in memory.
   Test `line_regex_candidates_hold_every_match_with_words_dropped`.
+
+- **In one book a regex has no cap** (user, 2026-12-27), of either kind: a request limited to one
+  book (its book filter, or position ranges that hold one book's lines alone:
+  `LineIndex::book_lines`) finds exactly what the regex finds in the book's lines, as if it ran on
+  their text. `max_expanded_terms` (the word's own too) and `decline_over_cap` do not apply to it,
+  `truncated` is never set for it. A wider scope keeps the cap. The host sets nothing.
+  The cost follows the book: the walks of the library's dictionary may take 128 steps (letters of
+  terms looked at) for each line of the book, all together, and read 1024 postings a line
+  (`Steps`, `Bounds::most`; a word of up to 8 terms is always read). Within that every term is
+  taken; past it the word is not looked up at all, never a part of its terms:
+  - On the line: the words that fit narrow the book's lines (with their distances and `$`); with
+    none left every line of the book is a candidate. Test `line_regex_in_one_book_is_never_capped`.
+  - By word: every regex word fits, and the search is the ordinary one with no cap; or the texts
+    decide (`crate::search::_text_words`): the lines the other words leave are candidates
+    (`count_needs_text`), and the locate and count calls run the regex on their words, then the
+    distance, order, phrases and excluded words as on an index without positions. No positions
+    are then read (hit positions and window terms are unsupported, no word windows), and
+    relevance gives the catalog order with the notice `book_regex_catalog_order`. A search over two
+    lines gets every line of the book. What is decided before any text walks the dictionary with no
+    cap, whatever it costs: same section, BM25 scores (`with_scores`), marked lines (`vocalized`),
+    per-pair `gaps`, a regex excluded by section or with gaps, a regex that is not marked.
+    Tests `search::_text_words`.
+  In `find_in_texts` a regex word is never capped either (the dictionary is the given texts').
+- **Under the cap a line pattern's fixed text** keeps the whole word always (nothing that holds it
+  is as short), then the shortest: `[ו]אמר` (the term ואמר) is among the first for `/אמר לו$/`. A
+  text at a word's start (`/ אמר\S*/`) takes first the words where a quote follows it. For a text
+  open at its start that order would read the whole dictionary, so it stays shortest first, with the
+  FM sidecar too (both give the same terms).
+- **Known deficiency: relevance reads a segment twice when a reader goes past the first places.**
+  When the places are taken in the middle of a segment, what the first scan read there is dropped
+  (`SectionRead::known` None) and `CompleteOrder::every_hit` reads the segment from its start, its
+  lists opened again: they are let go before page one is given, since a host may stay there. Plan:
+  the second scan reads only what the first left.
+- **Known deficiency: a phrase's positions are read twice by relevance.** `SpanScorer` reads them to
+  find a hit, `PhraseScorer` / `Part::Span` again to score it (the lists are shared since #72). Plan:
+  (1) tantivy: `ScoreClause::score` also gets the query's current positions per slot, through a
+  boolean query too; (2) `Part::Span` takes `tightest_span` of them, a phrase runs `PhraseScorer`'s
+  own count on them (with a slop its word order counts); (3) same scores to the bit, positions read
+  counted in a test, speed measured on common and on expanded words.
 
 #### Wildcard limits (FtsLib)
 

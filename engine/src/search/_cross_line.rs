@@ -1015,9 +1015,9 @@ fn boundary_lines(pass: &Pass<'_, '_>) -> Result<Boundary> {
 }
 
 /// The alive line at `position` (segment, doc), other than `not`.
-fn line_at(pass: &Pass<'_, '_>, position: u64, not: (u32, DocId)) -> Option<(u32, DocId)> {
-    for (ord, segment) in pass.searcher.segment_readers().iter().enumerate() {
-        let column = &pass.columns[ord].position;
+fn line_at(searcher: &Searcher, columns: &[LineColumns], position: u64, not: (u32, DocId)) -> Option<(u32, DocId)> {
+    for (ord, segment) in searcher.segment_readers().iter().enumerate() {
+        let column = &columns[ord].position;
         let max_doc = segment.max_doc();
         let mut d = first_at_or_after(column, 0, max_doc, position);
         while d < max_doc && column.first(d) == Some(position) {
@@ -1047,7 +1047,7 @@ fn boundary_pairs(pass: &Pass<'_, '_>, boundary: &Boundary, terms: &[SlotTerms],
         if pass.input.books.is_some_and(|b| !b.admits(book, p)) {
             continue;
         }
-        let Some(right) = line_at(pass, p + 1, (ord, doc)) else { continue };
+        let Some(right) = line_at(pass.searcher, pass.columns, p + 1, (ord, doc)) else { continue };
         let pair = Pair { position: p, left: (ord, doc), right };
         // before any postings are read for it
         if line_checks(&pair, pass.columns, pass.input) {
@@ -1126,26 +1126,60 @@ fn boundary_pairs(pass: &Pass<'_, '_>, boundary: &Boundary, terms: &[SlotTerms],
     Ok(out)
 }
 
+/// Whether a match may go on from `L` to `L + 1`: `L + 1` in the same book, neither line flagged,
+/// a content word on each side of the break.
+fn may_cross(columns: &[LineColumns], pair: &Pair) -> bool {
+    let Pair { left, right, .. } = *pair;
+    let (lc, rc) = (&columns[left.0 as usize], &columns[right.0 as usize]);
+    let book = lc.book_id.first(left.1).unwrap_or(0);
+    let flagged = |c: &LineColumns, d: DocId| c.flags.first(d).unwrap_or(0) & LINE_FLAG_NO_CROSS != 0;
+    // both lines need a content word at the break (Otzaria: no lineLast /
+    // lineFirst, no crossing)
+    rc.book_id.first(right.1) == Some(book)
+        && !flagged(lc, left.1)
+        && !flagged(rc, right.1)
+        && lc.last.first(left.1).unwrap_or(0) != 0
+        && rc.first.first(right.1).unwrap_or(0) != 0
+}
+
+/// Gives each of `hits` (its docs: `keys`) the next line a match may go on to, whatever the words
+/// are: for a search whose words the texts decide (`crate::search::_text_words`).
+pub(crate) fn next_lines(
+    ix: &CrossIndex,
+    searcher: &Searcher,
+    hits: &mut [PlacedHit],
+    keys: &[(u32, DocId)],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    let columns = CrossColumns::open(ix, searcher, false)?.columns;
+    for (i, (hit, &left)) in hits.iter_mut().zip(keys).enumerate() {
+        if i % 4096 == 0 {
+            check(cancel)?;
+        }
+        let segment = &searcher.segment_readers()[left.0 as usize];
+        let (doc, next) = (left.1 + 1, hit.position + 1);
+        let follows = doc < segment.max_doc()
+            && !segment.is_deleted(doc)
+            && columns[left.0 as usize].position.first(doc) == Some(next);
+        let right = if follows { Some((left.0, doc)) } else { line_at(searcher, &columns, next, left) };
+        let pair = right.map(|right| Pair { position: hit.position, left, right });
+        if let Some(pair) = pair.filter(|pair| may_cross(&columns, pair)) {
+            hit.next_line_id = columns[pair.right.0 as usize].line_id.first(pair.right.1);
+        }
+    }
+    Ok(())
+}
+
 /// The line checks of a candidate pair: `L` not an exact in-line hit,
 /// `L + 1` in the same book, neither line flagged, a content word on each
 /// side of the break, `L`'s book in the filter and its section not dropped.
 fn line_checks(pair: &Pair, columns: &[LineColumns], input: &CrossInput<'_>) -> bool {
-    let Pair { position, left, right } = *pair;
-    let (lc, rc) = (&columns[left.0 as usize], &columns[right.0 as usize]);
+    let Pair { position, left, .. } = *pair;
+    if !may_cross(columns, pair) {
+        return false;
+    }
+    let lc = &columns[left.0 as usize];
     let book = lc.book_id.first(left.1).unwrap_or(0);
-    if rc.book_id.first(right.1) != Some(book) {
-        return false;
-    }
-    let flagged = |c: &LineColumns, d: DocId| c.flags.first(d).unwrap_or(0) & LINE_FLAG_NO_CROSS != 0;
-    // both lines need a content word at the break (Otzaria: no lineLast /
-    // lineFirst, no crossing)
-    if flagged(lc, left.1)
-        || flagged(rc, right.1)
-        || lc.last.first(left.1).unwrap_or(0) == 0
-        || rc.first.first(right.1).unwrap_or(0) == 0
-    {
-        return false;
-    }
     if input.books.is_some_and(|b| !b.admits(book, position)) {
         return false;
     }

@@ -981,7 +981,9 @@ class SearchOptions {
   /// (FtsLib's). 0: uncapped. Hitting it sets [SearchInfo.truncated].
   /// Each word of a [lineRegex] takes it too: there 0 finds every match, and may
   /// leave more lines whose texts the host has to read (slower on a pattern of
-  /// common words).
+  /// common words). A regex (a word's or the line's) in one book is never capped,
+  /// whatever this says; the texts may decide its hits
+  /// ([SearchSession.countNeedsText]).
   int? maxExpandedTerms;
 
   /// Otzaria's fuzzy mode with its magic dictionary loaded: relevance scores

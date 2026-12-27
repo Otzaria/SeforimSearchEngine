@@ -165,6 +165,9 @@ pub struct SearchOptions {
     /// 2000 (FtsLib's); 0 = uncapped. Hitting it sets the truncated flag.
     /// Each word of a line regex (`line_regex`) takes it too: there 0 finds every
     /// match, and may leave more lines whose texts the host has to read.
+    /// A regex (a word's or the line's) in one book is never capped, whatever
+    /// this says: where its words are not worth looking up in the dictionary for one
+    /// book, the texts decide the hits (`count_needs_text`).
     pub max_expanded_terms: usize,
     /// Otzaria's fuzzy mode with its magic dictionary loaded (see
     /// `SearchRequest::lexical_fuzzy`): the relevance score of its lexical
@@ -348,7 +351,7 @@ pub struct WordOptions {
     /// Dictionary forms of a blacklisted lemma: as `lexical_forms`, but not
     /// marked (see `unmarked_alternatives`).
     pub unmarked_lexical_forms: Vec<WordForm>,
-    /// This word's own expansion cap (its walk / wildcard / fuzzy terms),
+    /// This word's own expansion cap (its walk / wildcard / fuzzy / regex terms),
     /// instead of the request's `max_expanded_terms` (0 = uncapped). Its
     /// alternatives take it too, unless a word alternative sets its own.
     pub max_expanded_terms: Option<usize>,
@@ -1766,7 +1769,77 @@ pub enum GroupSpec {
     Capped { group: Box<GroupSpec>, cap: usize },
 }
 
+impl SearchRequest {
+    /// Every word of the request: the query's, its phrases', the excluded ones.
+    pub(crate) fn every_group(&self) -> impl Iterator<Item = &GroupSpec> {
+        let phrases = self.phrase_alternatives.iter().chain(&self.required_phrases);
+        let excluded = self.exclude.iter().flat_map(|e| {
+            e.groups.iter().chain(e.phrase_alternatives.iter().flatten()).chain(e.section_phrases.iter().flatten())
+        });
+        self.groups.iter().chain(phrases.flatten()).chain(excluded)
+    }
+
+    /// The request with no expansion cap on its user regexes: each finds all it matches.
+    pub(crate) fn with_whole_regexes(&self) -> SearchRequest {
+        let words = |groups: &Vec<GroupSpec>| -> Vec<GroupSpec> { groups.iter().map(GroupSpec::with_whole_regexes).collect() };
+        let phrases = |phrases: &Vec<Vec<GroupSpec>>| -> Vec<Vec<GroupSpec>> { phrases.iter().map(words).collect() };
+        SearchRequest {
+            groups: words(&self.groups),
+            phrase_alternatives: phrases(&self.phrase_alternatives),
+            required_phrases: phrases(&self.required_phrases),
+            exclude: self.exclude.clone().map(|e| ExcludeSpec {
+                groups: words(&e.groups),
+                phrase_alternatives: phrases(&e.phrase_alternatives),
+                section_phrases: phrases(&e.section_phrases),
+                ..e
+            }),
+            ..self.clone()
+        }
+    }
+}
+
 impl GroupSpec {
+    /// The user regexes among its members.
+    pub(crate) fn regexes(&self) -> Vec<&GroupSpec> {
+        match self {
+            GroupSpec::Regex { .. } => vec![self],
+            GroupSpec::Any { alternatives } => alternatives.iter().flat_map(GroupSpec::regexes).collect(),
+            GroupSpec::Unmarked { group } | GroupSpec::Lexical { group } | GroupSpec::Capped { group, .. } => group.regexes(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// It without its user regexes; None when nothing is left.
+    pub(crate) fn without_regexes(&self) -> Option<GroupSpec> {
+        let inner = |group: &GroupSpec| group.without_regexes().map(Box::new);
+        match self {
+            GroupSpec::Regex { .. } => None,
+            GroupSpec::Any { alternatives } => {
+                let alternatives: Vec<_> = alternatives.iter().filter_map(GroupSpec::without_regexes).collect();
+                (!alternatives.is_empty()).then_some(GroupSpec::Any { alternatives })
+            }
+            GroupSpec::Unmarked { group } => inner(group).map(|group| GroupSpec::Unmarked { group }),
+            GroupSpec::Lexical { group } => inner(group).map(|group| GroupSpec::Lexical { group }),
+            GroupSpec::Capped { group, cap } => inner(group).map(|group| GroupSpec::Capped { group, cap: *cap }),
+            _ => Some(self.clone()),
+        }
+    }
+
+    /// It with no expansion cap on its user regexes, the request's or their own.
+    fn with_whole_regexes(&self) -> GroupSpec {
+        let inner = |group: &GroupSpec| Box::new(group.with_whole_regexes());
+        match self {
+            GroupSpec::Regex { .. } => GroupSpec::Capped { group: Box::new(self.clone()), cap: 0 },
+            GroupSpec::Any { alternatives } => {
+                GroupSpec::Any { alternatives: alternatives.iter().map(GroupSpec::with_whole_regexes).collect() }
+            }
+            GroupSpec::Unmarked { group } => GroupSpec::Unmarked { group: inner(group) },
+            GroupSpec::Lexical { group } => GroupSpec::Lexical { group: inner(group) },
+            GroupSpec::Capped { group, cap } => GroupSpec::Capped { group: inner(group), cap: *cap },
+            _ => self.clone(),
+        }
+    }
+
     /// The slot's words as typed, without their signs: a term equal to one is
     /// a typed word, any other came from an expansion
     /// ([`PreparedQueryGroups::with_typed`](crate::PreparedQueryGroups::with_typed)).
@@ -2183,6 +2256,9 @@ pub struct SearchRequest {
     /// 2000 (FtsLib's); 0 = uncapped. Hitting it sets the truncated flag.
     /// Each word of a line regex (`line_regex`) takes it too: there 0 finds every
     /// match, and may leave more lines whose texts the host has to read.
+    /// A regex (a word's or the line's) in one book is never capped, whatever
+    /// this says: where its words are not worth looking up in the dictionary for one
+    /// book, the texts decide the hits (`count_needs_text`).
     pub max_expanded_terms: usize,
     /// Otzaria's fuzzy mode with its magic dictionary loaded
     /// (`build_lexical_fuzzy_query`): relevance scores the fuzzy slots as

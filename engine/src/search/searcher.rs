@@ -24,6 +24,7 @@ use tantivy::query::{
 use tantivy::{DocId, Score, SegmentOrdinal, SegmentReader};
 
 use crate::search::_cross_line::{self as cross_line, CrossRule};
+use crate::search::_text_words::{slot_regexes, SlotRegexes, TextWords, NOTICE_BOOK_REGEX_CATALOG};
 use crate::index::fm_index::expansion;
 use crate::search::_same_section::{self as same_section, DocSetQuery, SectionColumns};
 use crate::index::fm_index::FmIndex;
@@ -1663,6 +1664,26 @@ struct Walk<'a> {
     /// `SearchRequest::cap_in_scope`: the scope the caps count terms in, and
     /// its doc ranges per segment (for the FM sidecar's candidates).
     scope: Option<&'a CapScope>,
+    /// The texts decide the user regexes ([`BookRegexes::InTexts`]): such a word leaves every line
+    /// a candidate.
+    in_texts: bool,
+}
+
+/// How a user regex in one book, which has no cap, finds its words.
+enum BookRegexes {
+    /// Every term it matches is worth looking up for that book.
+    Walked,
+    /// It runs on the words of the texts (`crate::search::_text_words`).
+    InTexts,
+}
+
+/// The matched terms of `query` into its sinks: no scorer, no postings opened.
+fn collect_terms(query: &dyn Query, searcher: &tantivy::Searcher) -> Result<()> {
+    let weight = query.weight(tantivy::query::EnableScoring::disabled_from_searcher(searcher))?;
+    for segment in searcher.segment_readers() {
+        weight.collect_matched_terms(segment)?;
+    }
+    Ok(())
 }
 
 /// A scope the expansion caps count terms in, and its doc ranges per segment.
@@ -2429,6 +2450,15 @@ impl LineIndex {
         searcher: &tantivy::Searcher,
         walk: Walk<'_>,
     ) -> Result<Option<Box<dyn Query>>> {
+        if walk.in_texts && !group.regexes().is_empty() {
+            // any line may hold a word the regex accepts; the slot's other words are looked up
+            if let Some(others) = group.without_regexes() {
+                if let Some(query) = self.group_query(&others, sink, searcher, walk)? {
+                    collect_terms(query.as_ref(), searcher)?;
+                }
+            }
+            return Ok(Some(Box::new(tantivy::query::AllQuery)));
+        }
         Ok(match group {
             GroupSpec::Unmarked { group } | GroupSpec::Lexical { group } => {
                 self.group_query(group, sink, searcher, walk)?
@@ -2542,6 +2572,82 @@ impl LineIndex {
         // problem, never while a writer is open); this search walks
         self.fm_repair.maybe_start(&self.fm, searcher, self.fields.text, &self.dir, &self.threads);
         found
+    }
+
+    /// The lines `request` can find in, when it is limited to one book: by its book filter, or by
+    /// catalog positions that hold one book's lines alone (None: it is not). It reads the scope's
+    /// `book_id`s up to the first of another book. A deleted line counts.
+    pub(crate) fn book_lines(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<u64>> {
+        let Some(scope) = HitScope::of(request) else {
+            return Ok(None);
+        };
+        let is_named = scope.books.as_ref().is_some_and(|books| books.len() <= 1);
+        if !is_named && matches!(scope.positions, Positions::Any) {
+            return Ok(None);
+        }
+        let mut lines = 0;
+        let mut only = None;
+        for segment in searcher.segment_readers() {
+            let ranges = self.scope_doc_ranges(searcher, segment, &scope)?;
+            lines += ranges.iter().map(|&(first, last)| u64::from(last - first) + 1).sum::<u64>();
+            if is_named {
+                continue;
+            }
+            let book_ids = crate::index::lines::fast_u64(segment, self.fields.book_id)?;
+            let alive = segment.alive_bitset();
+            let docs = ranges.into_iter().flat_map(|(first, last)| first..=last);
+            for doc in docs.filter(|&doc| alive.is_none_or(|alive| alive.is_alive(doc))) {
+                let book = book_ids.first(doc);
+                if scope.books.as_ref().is_some_and(|books| book.is_none_or(|book| !books.contains(&book))) {
+                    continue;
+                }
+                if *only.get_or_insert(book) != book {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(lines))
+    }
+
+    /// How the user regexes among the words of `request` find their terms when it is limited to one
+    /// book (None: it has none, or a wider scope, where they are capped as other words). The walk
+    /// of the library's dictionary, with no cap, where it is worth it for a book of that size
+    /// ([`is_worth_walking`](Self::is_worth_walking)); else the texts, except for what is decided
+    /// before any text: sections, scores, marked lines, per-pair gaps with no order, and which
+    /// terms are not marked. These walk, whatever it costs.
+    fn regexes_in_book(
+        &self,
+        searcher: &tantivy::Searcher,
+        request: &SearchRequest,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<BookRegexes>> {
+        let regexes: Vec<&GroupSpec> = request.every_group().flat_map(GroupSpec::regexes).collect();
+        if regexes.is_empty() {
+            return Ok(None);
+        }
+        let Some(lines) = self.book_lines(searcher, request)? else {
+            return Ok(None);
+        };
+        let has_regex = |group: &GroupSpec| !group.regexes().is_empty();
+        let is_excluded_early = request.exclude.as_ref().is_some_and(|e| {
+            let mut words = e.groups.iter().chain(e.phrase_alternatives.iter().flatten());
+            (e.same_section || e.gaps.is_some()) && words.any(has_regex)
+        });
+        let needs_terms = request.same_section
+            || request.with_scores
+            || request.vocalized
+            || request.gaps.is_some()
+            || is_excluded_early
+            || request.every_group().any(|group| has_regex(group) && has_unmarked(group));
+        if needs_terms {
+            return Ok(Some(BookRegexes::Walked));
+        }
+        let mut automata = Vec::new();
+        for regex in regexes {
+            automata.extend(slot_regexes(regex)?.iter().map(crate::RegexWord::automaton));
+        }
+        let is_walked = self.is_worth_walking(automata.iter(), searcher, lines, cancel)?;
+        Ok(Some(if is_walked { BookRegexes::Walked } else { BookRegexes::InTexts }))
     }
 
     /// Where the expansion caps of `request` count terms (`SearchRequest::cap_in_scope`; None:
@@ -2965,6 +3071,21 @@ impl LineIndex {
         } else {
             request
         };
+        let fm = FmSlot::new(self, peers, cancel.as_ref());
+        let searcher = fm.searcher()?;
+        // A user regex in one book has no cap: its words are looked up whole, or the texts decide
+        // them (`_text_words`)
+        let whole_regexes;
+        let (request, in_texts) = match self.regexes_in_book(&searcher, request, cancel.as_ref())? {
+            None => (request, false),
+            Some(BookRegexes::InTexts) => (request, true),
+            Some(BookRegexes::Walked) => {
+                whole_regexes = request.with_whole_regexes();
+                (&whole_regexes, false)
+            }
+        };
+        // the texts decide such a search as they decide one on an index without positions
+        let positions = self.options.positions && !in_texts;
         let keep_marks = self.options.keep_marks;
         let locator = if keep_marks {
             SnippetWindowLocator::keeping_marks(request.context_words)
@@ -3016,8 +3137,9 @@ impl LineIndex {
             group_terms: vec![SlotTerms::from(Vec::new()); request.groups.len()],
             match_mode: crate::MatchMode::BestWindow,
             word_span: self.options.positions,
-            word_windows: request.word_windows && self.options.positions,
+            word_windows: request.word_windows && positions,
             line: None,
+            text_words: None,
         };
         session.locator.set_word_span(session.word_span);
         if section {
@@ -3025,8 +3147,6 @@ impl LineIndex {
             session.max_word_distance = usize::MAX;
         }
 
-        let fm = FmSlot::new(self, peers, cancel.as_ref());
-        let searcher = fm.searcher()?;
         // NE-013: the caps count only terms with a line in the book filter / position ranges
         let cap_scope = self.cap_scope(&searcher, request)?;
         let walk = Walk {
@@ -3035,6 +3155,7 @@ impl LineIndex {
             cancel: cancel.as_ref(),
             decline: request.decline_over_cap,
             scope: cap_scope.as_ref(),
+            in_texts,
         };
         if self.substring_declined(request, &fm)? {
             let notices = if fm.unusable() {
@@ -3045,7 +3166,8 @@ impl LineIndex {
             return Ok(SearchResult::declined_with(session, notices));
         }
         let mut sinks = Vec::new();
-        let mut relevance = request.order == ResultsOrder::Relevance;
+        // (the texts are not here to score)
+        let mut relevance = request.order == ResultsOrder::Relevance && !in_texts;
         if request.with_scores && relevance {
             return Err(Error::Unsupported("with_scores is BM25; order \"relevance\" has its own scores: use one".into()));
         }
@@ -3073,6 +3195,8 @@ impl LineIndex {
             cancel: cancel.as_ref(),
         };
 
+        // The main query's posting lists, when it is a span query: the score reads the same.
+        let mut main_lists = None;
         let main_query: Option<Box<dyn Query>> = if section {
             // Same-section scope: the hits are the lines holding a word in the
             // sections that hold all (or `min`) of the words.
@@ -3101,14 +3225,16 @@ impl LineIndex {
                 Some(Box::new(DocSetQuery::new(&searcher, docs)))
             }
         } else if let Some(prox) = &proximity {
-            if self.options.positions && request.groups.len() > 1 {
+            if positions && request.groups.len() > 1 {
                 // One span query: the rule checked on each candidate's positions.
                 let (gaps, window) = match prox {
                     Proximity::Ordered { gaps } => (gaps.clone(), None),
                     Proximity::AnyOrder { max_span } => (Vec::new(), Some(*max_span)),
                 };
-                self.span_query(&request.groups, &gaps, true, window, &searcher, walk, &mut sinks)?
-                    .map(|q| Box::new(q) as Box<dyn Query>)
+                self.span_query(&request.groups, &gaps, true, window, &searcher, walk, &mut sinks)?.map(|q| {
+                    main_lists = Some(q.term_lists());
+                    Box::new(q) as Box<dyn Query>
+                })
             } else {
                 // Without positions: every group present; the locator
                 // validates the rule on the text. All groups must search.
@@ -3131,8 +3257,10 @@ impl LineIndex {
             }
         } else if let (Some(gaps), false) = (&request.gaps, partial) {
             // Per-pair spacing: a span query, one slot per group, each gap its own limit.
-            self.span_query(&request.groups, gaps, request.require_ordered, None, &searcher, walk, &mut sinks)?
-                .map(|q| Box::new(q) as Box<dyn Query>)
+            self.span_query(&request.groups, gaps, request.require_ordered, None, &searcher, walk, &mut sinks)?.map(|q| {
+                main_lists = Some(q.term_lists());
+                Box::new(q) as Box<dyn Query>
+            })
         } else {
             // One query + one sink per searchable slot. Rejected wildcards skip
             // their slot (it still counts in original_group_count).
@@ -3176,6 +3304,8 @@ impl LineIndex {
         let mut alternative_groups: Vec<&[GroupSpec]> = Vec::new();
         // each phrase's gaps (`SearchRequest::phrase_alternative_gaps`; None: adjacent)
         let mut alternative_gaps: Vec<Option<Vec<u32>>> = Vec::new();
+        // each phrase's posting lists, when it is a span query
+        let mut alternative_lists = Vec::new();
         for (n, phrase) in request.phrase_alternatives.iter().enumerate() {
             if phrase.is_empty() {
                 continue;
@@ -3194,10 +3324,13 @@ impl LineIndex {
                 _ => None,
             };
             let mut alt_sinks = Vec::new();
-            let q: Option<Box<dyn Query>> = if self.options.positions && phrase.len() > 1 {
+            let mut alt_lists = None;
+            let q: Option<Box<dyn Query>> = if positions && phrase.len() > 1 {
                 let gaps = own_gaps.clone().unwrap_or_else(|| vec![0; phrase.len() - 1]);
-                self.span_query(phrase, &gaps, true, None, &searcher, walk, &mut alt_sinks)?
-                    .map(|q| Box::new(q) as Box<dyn Query>)
+                self.span_query(phrase, &gaps, true, None, &searcher, walk, &mut alt_sinks)?.map(|q| {
+                    alt_lists = Some(q.term_lists());
+                    Box::new(q) as Box<dyn Query>
+                })
             } else {
                 let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
                 let mut complete = true;
@@ -3218,6 +3351,7 @@ impl LineIndex {
                 alternatives.push((alt_sinks, q));
                 alternative_groups.push(phrase.as_slice());
                 alternative_gaps.push(own_gaps);
+                alternative_lists.push(alt_lists);
             }
         }
         // Only a way of two slots or more can cross a line, a word on each side (`_cross_line`
@@ -3243,6 +3377,9 @@ impl LineIndex {
         // A relevance score that needs positions the index lacks: the hits
         // come back in catalog order, with a notice (not an error).
         let mut notices: Vec<String> = Vec::new();
+        if in_texts && request.order == ResultsOrder::Relevance {
+            notices.push(NOTICE_BOOK_REGEX_CATALOG.to_string());
+        }
         // The sidecar is looked up on first use, possibly by an exclude or
         // cross-line query built further down: its notice is added on return.
         let with_fm_notice = |mut notices: Vec<String>| {
@@ -3253,7 +3390,7 @@ impl LineIndex {
         };
         if relevance
             && order::lacks_positions(
-                self.options.positions,
+                positions,
                 !request.vocalized,
                 main_query.is_some().then_some((shape, main_slots.as_slice())),
                 &alternative_groups,
@@ -3263,6 +3400,10 @@ impl LineIndex {
             relevance = false;
             notices.push(order::NOTICE_RELEVANCE_NEEDS_POSITIONS.to_string());
         }
+        // Fills the sinks so the walks report the forms of a part the texts
+        // decide: the terms only, no scorer and no postings opened (the docs
+        // are not needed; issue #55 item 50).
+        let fill_sinks = |q: &dyn Query| -> Result<()> { collect_terms(q, &searcher) };
         let main_membership: Option<Box<dyn Query>> = if relevance && !alternatives.is_empty() {
             main_query.as_ref().map(|q| q.box_clone())
         } else {
@@ -3270,6 +3411,13 @@ impl LineIndex {
         };
         let query: Box<dyn Query> = match (main_query, alternatives.is_empty()) {
             (None, true) => return Ok(SearchResult::new(Vec::new(), session).with_notices(with_fm_notice(notices))),
+            // a match over two lines may leave each without a word: the texts decide every line
+            (main, _) if in_texts && cross => {
+                for q in main.iter().chain(alternatives.iter().map(|(_, q)| q)) {
+                    fill_sinks(q.as_ref())?;
+                }
+                Box::new(tantivy::query::AllQuery)
+            }
             (Some(q), true) => q,
             (main, false) => {
                 let mut should: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -3289,20 +3437,10 @@ impl LineIndex {
         // The negative query (see ExcludeSpec) and its phrase alternatives:
         // each excluded in the query itself, or on the text at locate time.
         // Text-level parts: their sinks and limits (distance, order, proximity).
-        let mut text_negatives: Vec<(Vec<MatchedTermsSink>, usize, bool, Option<Proximity>)> = Vec::new();
+        let mut text_negatives: Vec<(Vec<MatchedTermsSink>, Vec<SlotRegexes>, usize, bool, Option<Proximity>)> = Vec::new();
         // A vocalized negative (and its phrases) sees only lines that carry a mark.
         let negative_vocalized = request.exclude.as_ref().is_some_and(|e| e.vocalized);
         let mut query_negatives: Vec<Box<dyn Query>> = Vec::new();
-        // Fills the sinks so the walks report the excluded forms of a
-        // text-level part: the terms only, no scorer and no postings opened
-        // (the docs are not needed; issue #55 item 50).
-        let fill_sinks = |q: &dyn Query| -> Result<()> {
-            let w = q.weight(tantivy::query::EnableScoring::disabled_from_searcher(&searcher))?;
-            for segment in searcher.segment_readers() {
-                w.collect_matched_terms(segment)?;
-            }
-            Ok(())
-        };
         let mut drop_sections: Option<Arc<same_section::SectionSet>> = None;
         if let Some(ex) = request.exclude.as_ref().filter(|e| e.same_section) {
             // Otzaria's SameSection negative scope: every line of a section
@@ -3361,11 +3499,15 @@ impl LineIndex {
         }
         if let Some(ex) = request.exclude.as_ref().filter(|e| !e.same_section) {
             let mut negative_sinks: Vec<MatchedTermsSink> = Vec::new();
+            // the regex words of each of its words, where the texts decide them
+            let mut negative_regexes: Vec<SlotRegexes> = Vec::new();
+            let has_text_words = in_texts && ex.groups.iter().any(|g| !g.regexes().is_empty());
+            let positions = self.options.positions && !has_text_words;
             let ex_proximity = match &ex.proximity {
                 Some(p) if ex.groups.len() > 1 => Some(p.resolve(ex.groups.len())?),
                 _ => None,
             };
-            let negative: Option<Box<dyn Query>> = if let (Some(prox), true) = (&ex_proximity, self.options.positions) {
+            let negative: Option<Box<dyn Query>> = if let (Some(prox), true) = (&ex_proximity, positions) {
                 let (gaps, window) = match prox {
                     Proximity::Ordered { gaps } => (gaps.clone(), None),
                     Proximity::AnyOrder { max_span } => (Vec::new(), Some(*max_span)),
@@ -3382,6 +3524,7 @@ impl LineIndex {
                     if let Some(q) = self.group_query(group, &sink, &searcher, walk)? {
                         clauses.push((Occur::Must, q));
                         negative_sinks.push(sink);
+                        negative_regexes.push(if in_texts { slot_regexes(group)? } else { Vec::new() });
                     }
                 }
                 (!clauses.is_empty()).then(|| Box::new(BooleanQuery::new(clauses)) as Box<dyn Query>)
@@ -3391,16 +3534,18 @@ impl LineIndex {
                 let needs_text = if ex_proximity.is_some() {
                     // without positions the rule is checked on the text; a
                     // skipped word would shift the pairs: no exclusion then
-                    !self.options.positions && negative_sinks.len() == ex.groups.len()
+                    !positions && negative_sinks.len() == ex.groups.len()
                 } else {
                     let bound = ex.max_word_distance.is_some() || ex.require_ordered;
-                    ex.gaps.is_none() && negative_sinks.len() > 1 && bound
+                    has_text_words || (ex.gaps.is_none() && negative_sinks.len() > 1 && bound)
                 };
-                let skip = ex_proximity.is_some() && !self.options.positions && !needs_text;
+                let skip = ex_proximity.is_some() && !positions && !needs_text;
                 if needs_text {
                     fill_sinks(negative.as_ref())?;
+                    negative_regexes.resize(negative_sinks.len(), Vec::new());
                     text_negatives.push((
                         negative_sinks,
+                        negative_regexes,
                         ex.max_word_distance.unwrap_or(usize::MAX),
                         ex.require_ordered,
                         ex_proximity.clone(),
@@ -3419,7 +3564,12 @@ impl LineIndex {
                     continue;
                 }
                 let mut sinks = Vec::new();
-                if self.options.positions && phrase.len() > 1 {
+                let regexes: Vec<SlotRegexes> = match in_texts {
+                    true => phrase.iter().map(slot_regexes).collect::<Result<_>>()?,
+                    false => vec![Vec::new(); phrase.len()],
+                };
+                let has_text_words = regexes.iter().any(|words| !words.is_empty());
+                if self.options.positions && phrase.len() > 1 && !has_text_words {
                     if let Some(q) =
                         self.span_query(phrase, &vec![0; phrase.len() - 1], true, None, &searcher, walk, &mut sinks)?
                     {
@@ -3445,9 +3595,9 @@ impl LineIndex {
                 }
                 let q: Box<dyn Query> = Box::new(BooleanQuery::new(clauses));
                 watched.extend(sinks.iter().cloned());
-                if phrase.len() > 1 {
+                if phrase.len() > 1 || has_text_words {
                     fill_sinks(q.as_ref())?;
-                    text_negatives.push((sinks, 0, true, None));
+                    text_negatives.push((sinks, regexes, 0, true, None));
                 } else {
                     query_negatives.push(q);
                 }
@@ -3472,7 +3622,7 @@ impl LineIndex {
         }
         // Required quoted phrases: a Must clause each; without positions
         // their adjacency is checked on the text.
-        let mut required_text: Vec<(Vec<MatchedTermsSink>, Vec<u32>)> = Vec::new();
+        let mut required_text: Vec<(Vec<MatchedTermsSink>, Vec<SlotRegexes>, Vec<u32>)> = Vec::new();
         let mut required_queries: Vec<Box<dyn Query>> = Vec::new();
         // with relevance in lexical fuzzy mode, each phrase's slots and sinks
         let mut required_scored: Vec<(&[GroupSpec], Vec<MatchedTermsSink>)> = Vec::new();
@@ -3494,7 +3644,7 @@ impl LineIndex {
                 _ => vec![0; phrase.len() - 1],
             };
             let mut sinks = Vec::new();
-            let q: Option<Box<dyn Query>> = if self.options.positions {
+            let q: Option<Box<dyn Query>> = if positions {
                 self.span_query(phrase, &gaps, true, None, &searcher, walk, &mut sinks)?
                     .map(|q| Box::new(q) as Box<dyn Query>)
             } else {
@@ -3521,9 +3671,13 @@ impl LineIndex {
                 return Ok(SearchResult::new(Vec::new(), session).with_notices(with_fm_notice(notices)).with_truncated(truncated));
             };
             watched.extend(sinks.iter().cloned());
-            if !self.options.positions {
+            if !positions {
                 fill_sinks(q.as_ref())?;
-                required_text.push((sinks, gaps));
+                let regexes = match in_texts {
+                    true => phrase.iter().map(slot_regexes).collect::<Result<_>>()?,
+                    false => vec![Vec::new(); phrase.len()],
+                };
+                required_text.push((sinks, regexes, gaps));
             } else if relevance && request.lexical_fuzzy {
                 required_scored.push((phrase.as_slice(), sinks));
             }
@@ -3562,7 +3716,7 @@ impl LineIndex {
             scope: books.clone(),
             drop_sections: drop_sections.clone(),
             // relevance scores the docs; positions locate the snippets from them
-            keep_docs: relevance || bm25_scoring || self.options.positions,
+            keep_docs: relevance || bm25_scoring || self.options.positions || in_texts,
             after: request.after_position,
             read: self.hits_read.clone(),
             visited: self.docs_visited.clone(),
@@ -3573,11 +3727,11 @@ impl LineIndex {
             let rule_left = request.groups.len() > 1
                 && !section
                 && match &proximity {
-                    Some(_) => !self.options.positions,
+                    Some(_) => !positions,
                     None => !partial && (request.max_word_distance.is_some() || (request.require_ordered && request.gaps.is_none())),
                 };
-            let phrase_left = !self.options.positions && request.phrase_alternatives.iter().any(|p| p.len() > 1);
-            if !cross && !rule_left && !phrase_left && text_negatives.is_empty() && required_text.is_empty() {
+            let phrase_left = !positions && request.phrase_alternatives.iter().any(|p| p.len() > 1);
+            if !in_texts && !cross && !rule_left && !phrase_left && text_negatives.is_empty() && required_text.is_empty() {
                 let counted = self.count_docs(weight.as_ref(), &searcher, &collector, request.after_position, cancel.as_ref())?;
                 if timing {
                     eprintln!("  [timing] count {} hits: {:.1} ms", counted.total, t.elapsed().as_secs_f64() * 1000.0);
@@ -3595,7 +3749,7 @@ impl LineIndex {
         // streams them (issue #21, `crate::search::searcher::streamed_hits`); a catalog or
         // generation order streams straight from the scorers.
         let paths = self.search_paths();
-        let stream = self.options.positions && paths.decide_by_positions;
+        let stream = positions && paths.decide_by_positions;
         let mut scan: Option<crate::search::searcher::streamed_hits::Source> = None;
         // (a cross-line search decides its pairs chunk by chunk, see below)
         // An index without positions streams the same way (FtsLib's FTS5 stream): the
@@ -3734,10 +3888,18 @@ impl LineIndex {
         if request.decline_over_cap && truncated {
             return Ok(SearchResult::declined_with(session, with_fm_notice(notices)));
         }
-        for (sinks, max_word_distance, require_ordered, proximity) in text_negatives {
+        // The regex words the texts decide, each with the slots it fills (a slot with one may hold
+        // no index term).
+        let mut text_words = TextWords::default();
+        let can_match = |terms: &[SlotTerms], regexes: &[SlotRegexes]| {
+            terms.iter().zip(regexes).all(|(terms, regexes)| !terms.is_empty() || !regexes.is_empty())
+        };
+        for (sinks, regexes, max_word_distance, require_ordered, proximity) in text_negatives {
             let negative_terms: Vec<SlotTerms> = sinks.iter().map(slot_terms).collect();
             // a word with no indexed form can never be present: no exclusion
-            if negative_terms.iter().all(|g| !g.is_empty()) {
+            if can_match(&negative_terms, &regexes) {
+                let held = text_words.held_by(&regexes);
+                text_words.negatives.push(held);
                 session.negative.push(NegativeFilter {
                     prepared: Arc::new(PreparedQueryGroups::from_shared(&negative_terms)),
                     max_word_distance,
@@ -3749,11 +3911,13 @@ impl LineIndex {
             }
         }
 
-        for (sinks, gaps) in required_text {
+        for (sinks, regexes, gaps) in required_text {
             let terms: Vec<SlotTerms> = sinks.iter().map(slot_terms).collect();
-            if terms.iter().any(|g| g.is_empty()) {
+            if !can_match(&terms, &regexes) {
                 return Ok(SearchResult::new(Vec::new(), session).with_notices(with_fm_notice(notices)).with_truncated(truncated));
             }
+            let held = text_words.held_by(&regexes);
+            text_words.negatives.push(held);
             session.negative.push(NegativeFilter {
                 prepared: Arc::new(PreparedQueryGroups::from_shared(&terms)),
                 max_word_distance: 0,
@@ -3771,6 +3935,16 @@ impl LineIndex {
 
         // The main query's matcher, if it can match at all.
         let mut group_terms: Vec<SlotTerms> = sinks.iter().map(slot_terms).collect();
+        // ... and its regex words the texts decide
+        let mut group_regexes: Vec<SlotRegexes> = vec![Vec::new(); group_terms.len()];
+        if in_texts {
+            for (k, regexes) in group_regexes.iter_mut().enumerate() {
+                let at = main_slot_ids.as_ref().map_or(k, |ids| ids[k]);
+                *regexes = slot_regexes(&request.groups[at])?;
+                let held = text_words.held_by(std::slice::from_ref(regexes));
+                text_words.groups.extend(held.into_iter().map(|(_, word)| (at, word)));
+            }
+        }
         // every slot's terms, empty ones included (aligned with `main_slots`)
         let main_terms = (relevance || bm25_scoring).then(|| group_terms.clone());
         session.group_terms = vec![SlotTerms::from(Vec::new()); request.groups.len()];
@@ -3785,28 +3959,34 @@ impl LineIndex {
             .map(|k| request.groups.get(main_slot_ids.as_ref().map_or(k, |ids| ids[k])).map_or_else(Vec::new, GroupSpec::typed_words))
             .collect();
         if partial || section {
-            // the groups dropped below
-            let mut terms = group_terms.iter();
-            typed.retain(|_| !terms.next().unwrap().is_empty());
+            // a group that can hold no word of a line is dropped
+            let slots = group_terms.iter().zip(&group_regexes);
+            let keep: Vec<bool> = slots.map(|(terms, regexes)| !terms.is_empty() || !regexes.is_empty()).collect();
+            let mut kept = keep.iter();
+            typed.retain(|_| *kept.next().unwrap());
+            let mut kept = keep.iter();
+            group_terms.retain(|_| *kept.next().unwrap());
+            let mut kept = keep.iter();
+            group_regexes.retain(|_| *kept.next().unwrap());
         }
         let main_ok = if group_terms.is_empty() {
             false
         } else if let Some(min) = partial_min {
             // a group that matched no indexed word simply cannot be one of
             // the `min`; the others still can
-            group_terms.retain(|g| !g.is_empty());
             session.min_groups = if section { 1 } else { min };
             group_terms.len() >= min
         } else if section {
             // a line holding any word of a surviving section is a hit
-            group_terms.retain(|g| !g.is_empty());
             session.min_groups = 1;
             !group_terms.is_empty()
         } else {
             // a group that matched no indexed word: the main query cannot match
-            group_terms.iter().all(|g| !g.is_empty())
+            can_match(&group_terms, &group_regexes)
         };
         if main_ok {
+            let held = text_words.held_by(&group_regexes);
+            text_words.matchers.push(held);
             session.matchers.push(Matcher {
                 prepared: Arc::new(PreparedQueryGroups::from_shared(&group_terms).with_typed(&typed)),
                 original_group_count: session.original_group_count,
@@ -3821,16 +4001,23 @@ impl LineIndex {
                 },
             });
         }
-        let mut phrase_plans: Vec<(&[GroupSpec], Vec<SlotTerms>)> = Vec::new();
+        let mut phrase_plans: Vec<order::PhrasePlan<'_>> = Vec::new();
         // each phrase matcher's slot terms (cross-line pass)
         let mut phrase_terms: Vec<Vec<SlotTerms>> = Vec::new();
         // each phrase matcher's gaps (cross-line pass)
         let mut phrase_gaps: Vec<Vec<u32>> = Vec::new();
-        for (((alt_sinks, _), groups), own_gaps) in alternatives.iter().zip(&alternative_groups).zip(&alternative_gaps) {
+        let of_alternatives = alternative_groups.iter().zip(&alternative_gaps).zip(alternative_lists);
+        for ((alt_sinks, _), ((groups, own_gaps), lists)) in alternatives.iter().zip(of_alternatives) {
             let terms: Vec<SlotTerms> = alt_sinks.iter().map(slot_terms).collect();
-            if terms.iter().all(|g| !g.is_empty()) {
+            let regexes: Vec<SlotRegexes> = match in_texts {
+                true => groups.iter().map(slot_regexes).collect::<Result<_>>()?,
+                false => vec![Vec::new(); groups.len()],
+            };
+            if can_match(&terms, &regexes) {
+                let held = text_words.held_by(&regexes);
+                text_words.matchers.push(held);
                 if relevance {
-                    phrase_plans.push((groups, terms.clone()));
+                    phrase_plans.push((groups, terms.clone(), lists));
                 }
                 let gaps = own_gaps.clone().unwrap_or_else(|| vec![0; terms.len().saturating_sub(1)]);
                 session.matchers.push(Matcher {
@@ -3857,7 +4044,7 @@ impl LineIndex {
             && request.groups.len() > 1
             && match &proximity {
                     // the span query already checked the rule on the positions
-                    Some(_) => !self.options.positions,
+                    Some(_) => !positions,
                     None => {
                         !partial
                             && (request.max_word_distance.is_some()
@@ -3865,12 +4052,13 @@ impl LineIndex {
                     }
                 };
         let phrase_needs_text =
-            !self.options.positions && request.phrase_alternatives.iter().any(|p| p.len() > 1);
-        session.count_needs_text = main_needs_text || phrase_needs_text || !session.negative.is_empty();
+            !positions && request.phrase_alternatives.iter().any(|p| p.len() > 1);
+        session.count_needs_text = in_texts || main_needs_text || phrase_needs_text || !session.negative.is_empty();
+        session.text_words = in_texts.then_some(text_words);
         if timing {
             eprintln!("  [timing] matched terms -> matchers: {:.1} ms", t_terms.elapsed().as_secs_f64() * 1000.0);
         }
-        if self.options.positions && !session.matchers.is_empty() {
+        if positions && !session.matchers.is_empty() {
             session.positions = Some(crate::search::snippets::from_positions::PositionSource::new(
                 searcher.clone(),
                 self.fields.text,
@@ -3898,7 +4086,9 @@ impl LineIndex {
             CrossRule::Text { ordered: request.require_ordered }
         };
         let mut cross_run: Option<crate::search::_ranked_scan::OpenCross> = None;
-        if cross {
+        if cross && in_texts {
+            cross_line::next_lines(&cross_line::CrossIndex::of(self)?, &searcher, &mut hits, &keys, cancel.as_ref())?;
+        } else if cross {
             let mut ways = Vec::new();
             if main_ok {
                 ways.push((group_terms.clone(), session.matchers[0].clone(), main_rule));
@@ -3995,7 +4185,7 @@ impl LineIndex {
                 // The combined search's full-text side: the lines the semantic key can name,
                 // best score first, ties in the requested order; at most `limit` held.
                 let mut keys = order::score_keys(&hits, &scores, request.order, &request.book_generations);
-                let streamed = stream && self.options.positions;
+                let streamed = stream && positions;
                 // the positions still decide the hits (a phrase, a distance): the producer
                 // keeps the first `limit` that pass; otherwise only the best `limit` are kept
                 let decided = streamed && self.decides_in_stream(&session);
@@ -4059,7 +4249,7 @@ impl LineIndex {
                 docs.extend(d);
                 scores.push(s);
             }
-            if self.options.positions && docs.len() == hits.len() {
+            if positions && docs.len() == hits.len() {
                 session.set_hit_docs(&hits, docs);
             }
             if timing {
@@ -4084,10 +4274,10 @@ impl LineIndex {
                 order == ResultsOrder::Catalog && cross_keys.is_empty() && self.catalog_ordered(&searcher);
             debug_assert!(!presorted || hits.windows(2).all(|w| w[0].position <= w[1].position));
             if presorted {
-                if self.options.positions && keys.len() == hits.len() {
+                if positions && keys.len() == hits.len() {
                     session.set_hit_docs(&hits, std::mem::take(&mut keys));
                 }
-            } else if self.options.positions && keys.len() + cross_keys.len() == hits.len() {
+            } else if positions && keys.len() + cross_keys.len() == hits.len() {
                 // the hits' docs follow them (positioned snippet location)
                 let mut pairs: Vec<(PlacedHit, (u32, DocId))> =
                     hits.into_iter().zip(keys.iter().chain(&cross_keys).copied()).collect();
@@ -4112,11 +4302,12 @@ impl LineIndex {
                 vocalized: request.vocalized,
                 marked_terms: keep_marks,
                 lexical_fuzzy: request.lexical_fuzzy,
-                phrase_from_texts: request.fuzzy_phrase_from_texts && !self.options.positions,
+                phrase_from_texts: request.fuzzy_phrase_from_texts && !positions,
                 main: (main_ok && main_terms.len() == main_slots.len()).then(|| order::MainPlan {
                     shape,
                     slots: main_slots,
                     terms: main_terms,
+                    lists: main_lists,
                 }),
                 main_membership: match &main_membership {
                     Some(q) => Some(Arc::from(q.weight(tantivy::query::EnableScoring::disabled_from_searcher(&searcher))?)),
@@ -4177,7 +4368,7 @@ impl LineIndex {
                 return Ok(self.stream_result(session, Source::Ranked(ordered), true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
             }
             let (hits, docs, scores) = ordered.all();
-            if self.options.positions {
+            if positions {
                 session.set_hit_docs(&hits, docs);
             }
             let mut result = SearchResult::new(hits, session).with_notices(with_fm_notice(notices)).with_truncated(truncated);

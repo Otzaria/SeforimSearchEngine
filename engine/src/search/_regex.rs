@@ -181,6 +181,11 @@ impl RegexWord {
     pub fn pattern(&self) -> &str {
         &self.pattern
     }
+
+    /// The automaton its walk runs over the terms (built on mark-free text).
+    pub(crate) fn automaton(&self) -> QuoteFree<RegexTermAutomaton> {
+        QuoteFree::new(RegexTermAutomaton(self.part.clone()), true)
+    }
 }
 
 impl std::fmt::Debug for RegexWord {
@@ -1514,7 +1519,7 @@ use tantivy::query::{AllQuery, BooleanQuery, EnableScoring, MatchedTermsSink, Oc
 use tantivy::{DocId, Searcher};
 
 use super::{Fragment, LinePlan};
-use crate::index::fm_index::expansion::expand_cores;
+use crate::index::fm_index::expansion::{expand_cores, FM_CORE_MIN_CHARS};
 use crate::index::fm_index::FmIndex;
 use crate::index::lines::{LineIndex, LINE_FLAG_LONG_WORD};
 use crate::search::_line_shape::{Atom, Terms};
@@ -1523,6 +1528,7 @@ use crate::search::searcher::pool::search_pool;
 use crate::search::searcher::{CancelToken, HitScope, PlacedCollector, SearchResult};
 use crate::search::snippets::session::{LineSearch, SnippetSession};
 use crate::search::term_expansion::ignore_nikud;
+use crate::tokenizer::character_classifier::is_term_quote;
 use crate::{Error, Result, ResultsOrder, SearchRequest};
 
 /// Otzaria's `FEW_CANDIDATES` rule: once a clause names this few lines, the
@@ -1541,6 +1547,15 @@ const POSTINGS_PER_LINE: u64 = 1024;
 
 /// Terms so few are read beside any word: only the blocks at its lines are decoded.
 const FEW_TERMS: usize = 8;
+
+/// In one book the dictionary walks of a pattern take at most so many steps (letters of terms
+/// looked at) for each line of the book, together: a step takes tens of ns, a line spared about
+/// 30 us as above. So a small book's search never walks the library's dictionary, and a large
+/// book's may.
+const STEPS_PER_LINE: u64 = 128;
+
+/// A term read through the FM sidecar counts as so many steps: its letters, and finding it.
+const STEPS_PER_TERM: u64 = 16;
 
 static MOST_TERMS: AtomicUsize = AtomicUsize::new(TERMS_IN_FULL);
 static MOST_POSTINGS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -1561,6 +1576,9 @@ struct Bounds {
     lines: u64,
     /// The postings of the pattern's rarest word so far.
     least: Option<u64>,
+    /// In one book: the most postings read for its lines ([`POSTINGS_PER_LINE`] of each); else no
+    /// bound.
+    most: u64,
 }
 
 impl Bounds {
@@ -1568,7 +1586,58 @@ impl Bounds {
     fn allow(&self, terms: usize, postings: u64) -> bool {
         let is_readable = terms <= self.terms || postings <= self.lines;
         let pays = |least: u64| postings <= least.saturating_mul(POSTINGS_PER_LINE);
-        is_readable && (terms <= FEW_TERMS || self.least.is_none_or(pays))
+        is_readable && (terms <= FEW_TERMS || (postings <= self.most && self.least.is_none_or(pays)))
+    }
+}
+
+/// The steps the dictionary walks of a search may still take.
+struct Steps(AtomicU64);
+
+impl Steps {
+    /// `book_lines`: the lines of the one book searched; None: no limit.
+    fn new(book_lines: Option<u64>) -> Steps {
+        Steps(AtomicU64::new(book_lines.map_or(u64::MAX, |lines| lines.saturating_mul(STEPS_PER_LINE))))
+    }
+
+    fn is_spent(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == 0
+    }
+
+    /// (One search's walks run one after the other.)
+    fn take(&self, steps: u64) {
+        self.0.store(self.0.load(Ordering::Relaxed).saturating_sub(steps), Ordering::Relaxed);
+    }
+}
+
+/// A walk's automaton that counts its steps and matches nothing more once they are spent, so the
+/// walk ends.
+struct Metered<'a, A> {
+    inner: &'a A,
+    steps: &'a Steps,
+}
+
+impl<A: tantivy_fst::Automaton> tantivy_fst::Automaton for Metered<'_, A> {
+    type State = A::State;
+
+    fn start(&self) -> A::State {
+        self.inner.start()
+    }
+
+    fn is_match(&self, state: &A::State) -> bool {
+        self.inner.is_match(state)
+    }
+
+    fn can_match(&self, state: &A::State) -> bool {
+        !self.steps.is_spent() && self.inner.can_match(state)
+    }
+
+    fn will_always_match(&self, state: &A::State) -> bool {
+        self.inner.will_always_match(state)
+    }
+
+    fn accept(&self, state: &A::State, byte: u8) -> A::State {
+        self.steps.take(1);
+        self.inner.accept(state, byte)
     }
 }
 
@@ -1586,9 +1655,13 @@ struct Words {
 /// A walk of the dictionary with no expansion cap.
 enum Walked {
     All(BTreeSet<Vec<u8>>, u64),
-    /// Stopped at so many terms and postings: past the [`Bounds`].
+    /// Stopped at so many terms and postings: past the [`Bounds`] (the most there are: out of
+    /// [`Steps`]).
     Past(usize, u64),
 }
+
+/// A walk that ran out of [`Steps`].
+const OUT_OF_STEPS: Walked = Walked::Past(usize::MAX, u64::MAX);
 
 /// A word walked already.
 enum Known {
@@ -1596,7 +1669,7 @@ enum Known {
     Past(usize, u64),
 }
 
-type WordAutomaton = crate::search::term_expansion::ignore_quotes::QuoteFree<super::super::RegexTermAutomaton>;
+pub(crate) type WordAutomaton = crate::search::term_expansion::ignore_quotes::QuoteFree<super::super::RegexTermAutomaton>;
 
 /// Reads the pattern's words from the dictionary, each once per search.
 struct WordReader<'a> {
@@ -1608,6 +1681,9 @@ struct WordReader<'a> {
     cap: usize,
     /// Where the cap counts terms (`SearchRequest::cap_in_scope`).
     scope: Option<TermScope>,
+    /// See [`Bounds::most`].
+    most: u64,
+    steps: Steps,
     /// By (fragment or pattern, start, end).
     known: std::collections::HashMap<(String, bool, bool), Known>,
 }
@@ -1643,6 +1719,7 @@ impl WordReader<'_> {
             terms: MOST_TERMS.load(Ordering::Relaxed),
             lines: self.searcher.num_docs().min(MOST_POSTINGS.load(Ordering::Relaxed)),
             least,
+            most: self.most,
         };
         let is_capped = self.cap > 0;
         match self.known.get(&key) {
@@ -1659,9 +1736,9 @@ impl WordReader<'_> {
         } else {
             let walked = match (text, self.sidecars) {
                 (Some(fragment), Some(fms)) if !fragment.start => {
-                    self.index.sidecar_terms(&automaton, fragment, self.searcher, fms, self.cancel, &bounds)?
+                    self.index.sidecar_terms(&automaton, fragment, self.searcher, fms, self.cancel, &bounds, &self.steps)?
                 }
-                _ => self.index.walk_terms(&automaton, self.searcher, self.cancel, &bounds)?,
+                _ => self.index.walk_terms(&automaton, self.searcher, self.cancel, &bounds, &self.steps)?,
             };
             match walked {
                 Walked::All(terms, postings) => Known::Read(Words { terms: Arc::new(terms), postings, truncated: false }),
@@ -1677,8 +1754,12 @@ impl WordReader<'_> {
     }
 
     /// The best terms of `automaton` within the cap, one cap over all segments: the wildcard
-    /// walk's order (shortest first, then the most lines; the word typed, `text`, always kept), or
-    /// the same through the sidecars for a `text` open at its start.
+    /// walk's order (shortest first, then the most lines; the word typed, `text`, always kept: no
+    /// other term that holds it is as short), or the same through the sidecars for a `text` open at
+    /// its start. A `text` at a term's start takes first the terms where it stands beside a quote
+    /// ([`stands_alone`]): that order needs every term, and here they are one branch of the
+    /// dictionary. For a `text` open at its start it would be the whole dictionary, where shortest
+    /// first stops early.
     fn best(&self, automaton: WordAutomaton, text: Option<&Fragment>) -> Result<Words> {
         let field = self.index.fields.text;
         let marked_terms = self.index.options.keep_marks;
@@ -1688,6 +1769,11 @@ impl WordReader<'_> {
             inverted.push(segment.inverted_index(field)?);
         }
         let pinned = text.map_or_else(Vec::new, |text| ignore_nikud::exact_forms(&text.text));
+        let by_quote = text.filter(|text| text.start && !text.end && text.text.chars().count() >= FM_CORE_MIN_CHARS);
+        let rank = by_quote.map(|text| {
+            let letters: Vec<char> = text.text.chars().filter(|&c| !is_term_quote(c)).collect();
+            Arc::new(move |term: &[u8]| u32::from(!stands_alone(term, &letters))) as tantivy::query::ExpansionRank
+        });
         let mut found = None;
         // (the sidecar path does not look at the scope)
         if let (Some(fragment), Some(fms), None) = (text.filter(|text| !text.start), self.sidecars, &self.scope) {
@@ -1709,7 +1795,7 @@ impl WordReader<'_> {
                     pinned,
                     marked_terms,
                     mark_free: marked_terms,
-                    rank: None,
+                    rank,
                     cancel: self.cancel.map(|cancel| cancel.flag()),
                     scope: self.scope.clone(),
                 };
@@ -1729,6 +1815,28 @@ impl WordReader<'_> {
         }
         Ok(Words { terms: Arc::new(terms.into_iter().collect()), postings, truncated })
     }
+}
+
+/// Whether `term` starts with `letters` (quotes aside) as a word: nothing after them, or a quote,
+/// where the text has a word edge too.
+fn stands_alone(term: &[u8], letters: &[char]) -> bool {
+    let term = ignore_nikud::strip_mark_bytes(term);
+    let Ok(term) = std::str::from_utf8(&term) else { return false };
+    let mut left = letters.iter();
+    for c in term.chars() {
+        if is_term_quote(c) {
+            if left.as_slice().is_empty() {
+                return true;
+            }
+            continue;
+        }
+        match left.next() {
+            Some(&letter) if letter == c => {}
+            // another letter, or one that follows them directly
+            _ => return false,
+        }
+    }
+    left.as_slice().is_empty()
 }
 
 /// What the index says of a pattern ([`LineIndex::line_candidates`]).
@@ -1756,6 +1864,11 @@ impl LineIndex {
     /// one. With 0 (no cap) every match is a candidate: a word whose terms are
     /// not worth reading ([`Bounds`]) is left out of the condition, more lines are
     /// left to the host's texts, and nothing is cut.
+    ///
+    /// A request limited to one book ([`LineIndex::book_lines`]) has no cap, whatever it asks, and
+    /// its cost follows the book: words are left out as with 0, and past the [`Steps`] the book's
+    /// lines are worth too. With no word left every line of the book is a candidate, as if the
+    /// pattern ran on the book's text.
     /// The hits stream in catalog or generation order as CANDIDATES that the host's
     /// texts decide, as an index without positions streams its hits
     /// (`count_needs_text`): the session's locate gives the line's matches or
@@ -1838,13 +1951,16 @@ impl LineIndex {
         // a fragment open at its start reads the FM sidecar (any place in a
         // term) when every part of the search has one; else it walks
         let sidecars = line_sidecars(searcher, parts, cancel)?;
+        let book_lines = self.book_lines(searcher, request)?;
         let mut reader = WordReader {
             index: self,
             searcher,
             sidecars: sidecars.as_deref(),
             cancel,
-            cap: request.max_expanded_terms,
+            cap: if book_lines.is_some() { 0 } else { request.max_expanded_terms },
             scope: self.cap_scope(searcher, request)?.map(|(scope, _)| scope),
+            most: most_postings(book_lines),
+            steps: Steps::new(book_lines),
             known: Default::default(),
         };
         let mut truncated = false;
@@ -2021,13 +2137,14 @@ impl LineIndex {
 
     /// The index terms `automaton` accepts (marks zero width on an index
     /// that keeps them), walking the dictionary, and their summed doc
-    /// counts, as far as `bounds` go.
+    /// counts, as far as `bounds` and `steps` go.
     fn walk_terms(
         &self,
         automaton: &WordAutomaton,
         searcher: &Searcher,
         cancel: Option<&CancelToken>,
         bounds: &Bounds,
+        steps: &Steps,
     ) -> Result<Walked> {
         let mut found = BTreeSet::new();
         let mut postings = 0u64;
@@ -2055,9 +2172,13 @@ impl LineIndex {
                 }};
             }
             if self.options.keep_marks {
-                walk!(crate::MarkFree::new(automaton));
+                let automaton = crate::MarkFree::new(automaton);
+                walk!(Metered { inner: &automaton, steps });
             } else {
-                walk!(automaton);
+                walk!(Metered { inner: automaton, steps });
+            }
+            if steps.is_spent() {
+                return Ok(OUT_OF_STEPS);
             }
         }
         Ok(Walked::All(found, postings))
@@ -2065,6 +2186,7 @@ impl LineIndex {
 
     /// [`walk_terms`](Self::walk_terms) of `fragment`'s automaton through the FM sidecars, one a
     /// segment: only the terms that hold its text are looked at.
+    #[allow(clippy::too_many_arguments)]
     fn sidecar_terms(
         &self,
         automaton: &WordAutomaton,
@@ -2073,6 +2195,7 @@ impl LineIndex {
         sidecars: &[Arc<FmIndex>],
         cancel: Option<&CancelToken>,
         bounds: &Bounds,
+        steps: &Steps,
     ) -> Result<Walked> {
         let core = crate::index::fm_index::file::text_form(&fragment.text);
         let mut found = BTreeSet::new();
@@ -2082,6 +2205,10 @@ impl LineIndex {
         for (segment, fm) in searcher.segment_readers().iter().zip(sidecars) {
             let inverted = segment.inverted_index(self.fields.text)?;
             let dict = inverted.terms();
+            steps.take(fm.occurrences(&core, fragment.end).saturating_mul(STEPS_PER_TERM));
+            if steps.is_spent() {
+                return Ok(OUT_OF_STEPS);
+            }
             for rowid in fm.find_row_ids(&core, fragment.end) {
                 seen += 1;
                 if seen % 4096 == 0 {
@@ -2101,6 +2228,38 @@ impl LineIndex {
             }
         }
         Ok(Walked::All(found, postings))
+    }
+}
+
+/// See [`Bounds::most`].
+fn most_postings(book_lines: Option<u64>) -> u64 {
+    book_lines.map_or(u64::MAX, |lines| lines.saturating_mul(POSTINGS_PER_LINE))
+}
+
+impl LineIndex {
+    /// Whether the words of `automata` (regex words) are worth looking up in the dictionary for a
+    /// book of `book_lines` lines, all their terms and nothing cut: within the [`Bounds`] and
+    /// [`Steps`] of a line pattern's words.
+    pub(crate) fn is_worth_walking<'w>(
+        &self,
+        automata: impl Iterator<Item = &'w WordAutomaton>,
+        searcher: &Searcher,
+        book_lines: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<bool> {
+        let bounds = Bounds {
+            terms: MOST_TERMS.load(Ordering::Relaxed),
+            lines: searcher.num_docs(),
+            least: None,
+            most: most_postings(Some(book_lines)),
+        };
+        let steps = Steps::new(Some(book_lines));
+        for automaton in automata {
+            if let Walked::Past(..) = self.walk_terms(automaton, searcher, cancel, &bounds, &steps)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
