@@ -861,8 +861,8 @@ final class SeforimLibrary {
         }
         final off = readers != null && readers.ready ? readers : null;
         while (asked.length < (off == null ? 1 : 2 * LineReaders.most)) {
-          // what the engine has found is taken, few or many: the page may need no more. It is
-          // waited for only when there is nothing to read
+          // what the engine has found is taken, few or many (a part read only with no other underway):
+          // the page may need no more. It is waited for only when there is nothing to read
           if (!s.isComplete && at + chunk > s.hitCount) {
             final waits = asked.isEmpty && at >= s.hitCount;
             await s.pull(waits ? at + 1 : at + chunk, timeoutMs: waits ? -1 : 0);
