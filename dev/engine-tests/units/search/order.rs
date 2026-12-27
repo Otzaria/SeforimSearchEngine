@@ -4,6 +4,8 @@ use seforim_engine::search::order::*;
 use seforim_engine::*;
 use tantivy::{Score, Term};
 
+mod complete;
+
 #[test]
 fn match_tiers_as_otzaria() {
     // Otzaria's own test (`match_tiers_order_exact_affix_spelling_typo`), its words escaped.
