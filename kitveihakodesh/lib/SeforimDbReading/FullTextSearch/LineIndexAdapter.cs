@@ -491,16 +491,31 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                                     int linesPerCommit, long heapBytes, long maxLines)
         {
             string fingerprint = _source.ContentFingerprint(IndexFormatVersion);
-            // the per-book record the last commit stores (issue #55 item 192)
-            _buildBooks = CurrentBooksRecord();
             var state = ReadBuildState();
-            // a complete index without its books' record, of a database that has the hashes, is built again: its
-            // per-book update refuses it (UpdateChangedBooks)
-            if (state != null && state.Fingerprint == fingerprint && state.Complete && (state.Books != null || _buildBooks == null))
+            bool current = state != null && state.Fingerprint == fingerprint && state.Complete;
+            List<long>? order = null;
+            Dictionary<long, (long First, long Count)>? ranges = null;
+            if (!current || state!.Books == null)
+                using (var corpus = _openCorpus())
+                {
+                    // a complete index without its books' record, of a database that has the hashes, is built again:
+                    // its per-book update refuses it (UpdateChangedBooks)
+                    var hashes = corpus.BookContentHashes();
+                    if (!current || hashes != null)
+                    {
+                        // the books, their order and their line counts: read once, for the per-book record the last
+                        // commit stores (issue #55 item 192), the total and the reader
+                        ranges = corpus.BookPositionRanges(out order);
+                        _buildBooks = hashes == null ? null : FormatBooks(CurrentBookStamps(hashes, ranges), OrderStamp(order));
+                    }
+                }
+            if (ranges == null || order == null)
             {
                 MergeSegments(heapBytes, ct); // its merge or sidecar was cancelled, or an update left segments
                 return;
             }
+            long total = 0;
+            foreach (var r in ranges.Values) total += r.Count;
 
             bool resume = state != null && !state.Complete && state.Fingerprint == fingerprint && state.LinesDone > 0;
             if (!resume)
@@ -508,30 +523,30 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                 lock (_openLock) { _index?.Dispose(); _index = null; }
                 Directory.CreateDirectory(_indexPath);
                 using (SeforimIndex.Create(_indexPath, indexOptions)) { }
-                using var c = _openCorpus();
-                state = new BuildState { TotalLines = c.CountDocuments(), Fingerprint = fingerprint };
+                state = new BuildState { TotalLines = total, Fingerprint = fingerprint };
             }
 
             try
             {
                 var indexing = System.Diagnostics.Stopwatch.StartNew();
                 _sampler?.Restart();
-                RunBuild(state!, resume, onProgress, ct, linesPerCommit, heapBytes, maxLines, indexing);
+                RunBuild(state!, order, ranges, resume, onProgress, ct, linesPerCommit, heapBytes, maxLines, indexing);
             }
             catch (IndexNoLongerMatchesCorpusException)
             {
                 // FtsLib: wipe and build from scratch.
                 lock (_openLock) { _index?.Dispose(); _index = null; }
                 using (SeforimIndex.Create(_indexPath, indexOptions)) { }
-                using var c = _openCorpus();
-                var fresh = new BuildState { TotalLines = c.CountDocuments(), Fingerprint = fingerprint };
+                var fresh = new BuildState { TotalLines = total, Fingerprint = fingerprint };
                 _sampler?.Restart();
-                RunBuild(fresh, false, onProgress, ct, linesPerCommit, heapBytes, maxLines,
+                RunBuild(fresh, order, ranges, false, onProgress, ct, linesPerCommit, heapBytes, maxLines,
                          System.Diagnostics.Stopwatch.StartNew());
             }
         }
 
-        /// <summary>The current build's per-book record (see <see cref="CurrentBooksRecord"/>).</summary>
+        /// <summary>The per-book record of the database at the build's start, as its last commit stores it (issue #55
+        /// item 192: a later database change then updates only the changed books); null when the database has no
+        /// <c>book.contentHash</c>.</summary>
         private string? _buildBooks;
 
         /// <summary>Called after each commit of a build with the lines committed so far: from the
@@ -565,7 +580,7 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
             sw.Restart();
         }
 
-        private void RunBuild(BuildState state, bool resume, Action<long, long>? onProgress, CancellationToken ct,
+        private void RunBuild(BuildState state, List<long> bookOrder, Dictionary<long, (long First, long Count)> ranges, bool resume, Action<long, long>? onProgress, CancellationToken ct,
                               int linesPerCommit, long heapBytes, long maxLines, System.Diagnostics.Stopwatch stage)
         {
             // heapBytes 0 = the engine's full-build writer (auto mode): one indexing thread
@@ -589,7 +604,7 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                 try
                 {
                     using var corpus = _openCorpus();
-                    foreach (var d in corpus.ReadDocumentsWithBookInResultOrder(skip, stop.Token))
+                    foreach (var d in corpus.ReadDocumentsWithBookInResultOrder(skip, bookOrder, ranges, stop.Token))
                         if (!queue.Add(d, 2L * (d.Text?.Length ?? 0) + 64)) break;
                     queue.Complete();
                 }

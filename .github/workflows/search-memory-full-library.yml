@@ -21,7 +21,6 @@ concurrency:
 
 env:
   OUT: C:/bench
-  GH_TOKEN: ${{ github.token }} # find_or_download_seforim_db.py
   PYTHONUTF8: "1"
   DB_TAG: ${{ inputs.db_tag || 'v44-20261218123905' }}
   # on a branch: the master commit it left from

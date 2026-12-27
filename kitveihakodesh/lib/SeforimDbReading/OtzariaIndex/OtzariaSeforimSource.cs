@@ -39,8 +39,8 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
 
     /// <summary>
     /// seforim.db read for an index build in Otzaria's format: the C# twin of the build reads of the Dart
-    /// package's <c>SeforimSqlDb</c> (<c>otzaria/lib/seforim_sql_db.dart</c>: <c>catalogBookOrder</c>,
-    /// <c>bookLines</c>, <c>lineNoteRows</c>, <c>bookLineCount(s)</c>, <c>bookContentHashes</c>,
+    /// package's <c>SeforimSqlDb</c> (<c>otzaria/lib/seforim_sql_db.dart</c>: <c>ownBookOrder</c>,
+    /// <c>bookLines</c>, <c>lineNoteRows</c>, <c>ownBookLineCounts</c>, <c>bookContentHashes</c>,
     /// <c>fingerprint</c>, <c>checkNoteIds</c>), query for query, so the documents and the payload equal
     /// Otzaria's own build. One read-only connection; every book read is chunked (no cursor stays open
     /// between chunks).
@@ -98,8 +98,12 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             return false;
         }
 
+        /// <summary>For the selftest: told each statement <see cref="Select"/> runs, with its arguments.</summary>
+        internal static Action<string, object[]>? Selected;
+
         private List<object?[]> Select(string sql, params object[] args)
         {
+            Selected?.Invoke(sql, args);
             using var c = _db.CreateCommand();
             c.CommandText = sql;
             for (int i = 0; i < args.Length; i++) c.Parameters.AddWithValue("$" + (i + 1), args[i]);
@@ -139,9 +143,9 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             return Text(lineId, s);
         }
 
-        /// <summary>Book ids in catalog order (Dart <c>catalogBookOrder</c>): categories by
+        /// <summary>The library books in catalog order (Dart <c>ownBookOrder</c>): categories by
         /// (level, orderIndex&lt;0, orderIndex), in each folder its base books first, then subfolders, then
-        /// the rest; books outside the tree last; each book's notes book right after it when it has notes.</summary>
+        /// the rest; books outside the tree last. No virtual notes books: an index of lines of parts feeds none.</summary>
         public List<long> CatalogBookOrder()
         {
             bool hasCatOrder = HasColumn("category", "orderIndex");
@@ -186,16 +190,28 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             }
             foreach (long r in roots) Walk(r);
             order.AddRange(orphans);
-            if (!HasNotes) return order;
-            var withNotes = new HashSet<long>(Select("SELECT DISTINCT l.bookId FROM line_note n JOIN line l ON l.id = n.lineId WHERE typeof(l.bookId) = 'integer'")
-                .Select(r => Long(r[0])!.Value));
-            var result = new List<long>(order.Count * 2);
-            foreach (long b in order)
+            return order;
+        }
+
+        private HashSet<long>? _noteBooks;
+        private long _noteBooksVersion;
+
+        /// <summary>False only when no line of <paramref name="bookId"/> has a <c>line_note</c> row (Dart
+        /// <c>bookHasNotes</c>): a full build then looks none of its lines up. The books are read together at the
+        /// first call, and again after another connection's commit: the whole <c>line_note</c> table (its key alone
+        /// where that is an index of its own) and each note's <c>line</c> row, so nothing that reads only a few books
+        /// asks this.</summary>
+        internal bool BookHasNotes(long bookId)
+        {
+            if (!HasNotes) return false;
+            long version = Long(Select("PRAGMA data_version")[0][0])!.Value;
+            if (_noteBooks == null || version != _noteBooksVersion)
             {
-                result.Add(b);
-                if (withNotes.Contains(b)) result.Add(SeforimDbNoteIds.EncodeBook(b));
+                _noteBooks = new HashSet<long>(Select("SELECT DISTINCT l.bookId FROM line_note n CROSS JOIN line l ON l.id = n.lineId WHERE typeof(l.bookId) = 'integer'")
+                    .Select(r => Long(r[0])!.Value));
+                _noteBooksVersion = version;
             }
-            return result;
+            return _noteBooks.Contains(bookId);
         }
 
         /// <summary>Throws, naming the id, when a line / book id or a note does not fit the virtual id scheme
@@ -206,24 +222,12 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             SeforimDbNoteIds.EnsureRepresentable(_db);
         }
 
-        /// <summary>How many lines <paramref name="bookId"/> feeds (a notes book: its notes).</summary>
-        public long BookLineCount(long bookId)
-        {
-            if (!SeforimDbNoteIds.TryDecodeBook(bookId, out long src))
-                return Long(Select("SELECT COUNT(*) FROM line WHERE bookId = $1", bookId)[0][0]) ?? 0;
-            if (!HasNotes) return 0;
-            return Long(Select("SELECT COUNT(*) FROM line_note n JOIN line l ON l.id = n.lineId WHERE l.bookId = $1 AND typeof(n.noteIndex) = 'integer'", src)[0][0]) ?? 0;
-        }
-
-        /// <summary>Line counts per book id as the build feeds them, notes books included.</summary>
+        /// <summary>Line counts per book id as the build feeds them (Dart <c>ownBookLineCounts</c>).</summary>
         public Dictionary<long, long> BookLineCounts()
         {
             var counts = new Dictionary<long, long>();
             foreach (var r in Select("SELECT bookId, COUNT(*) AS n FROM line GROUP BY bookId"))
                 if (r[0] != null) counts[Long(r[0])!.Value] = Long(r[1])!.Value;
-            if (HasNotes)
-                foreach (var r in Select("SELECT l.bookId AS b, COUNT(*) AS n FROM line_note n JOIN line l ON l.id = n.lineId WHERE typeof(n.noteIndex) = 'integer' GROUP BY l.bookId"))
-                    if (r[0] != null) counts[SeforimDbNoteIds.EncodeBook(Long(r[0])!.Value)] = Long(r[1])!.Value;
             return counts;
         }
 

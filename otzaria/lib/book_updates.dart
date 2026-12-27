@@ -5,7 +5,7 @@ import 'otzaria_search.dart';
 
 import 'note_ids.dart';
 import 'data_source.dart';
-import 'index_builder.dart' show SkippedLine, bookLineDocuments, feedsBook, indexBookOrder, lenientBookReads, oneDatabaseReads, reportUnreadable;
+import 'index_builder.dart' show SkippedLine, bookLineDocuments, fedBookOrder, fedLineCounts, lenientBookReads, oneDatabaseReads, reportUnreadable;
 
 /// [updateChangedBooks] stopped by its `cancelled` callback (the books not
 /// committed yet are redone by the next call).
@@ -82,7 +82,7 @@ String bookOrderStamp(List<int> order) => _orderStamp(order);
 /// Whether [updateChangedBooks] would have anything to do on [index]: a book
 /// whose content hash changed, was added or removed, an unfinished update or
 /// background merge, no per-book record yet, or positions in another book
-/// order than the host's ([bookOrder], [indexBookOrder]: an index built
+/// order than the host's ([bookOrder], [fedBookOrder]: an index built
 /// before it was given, or a catalog order changed with no content change).
 /// False also when the database has no content hashes and is the one the
 /// index was built from. Reads only the payload, `book.contentHash` and the
@@ -99,13 +99,8 @@ bool bookUpdateNeeded(SeforimIndex index, SeforimDataSource db, {List<int>? book
   for (final e in hashes.entries) {
     if (recorded[e.key]?[0] != e.value) return true;
   }
-  return payload.json['order'] != _orderStamp(_fedOrder(db, bookOrder, index.info().textParts));
+  return payload.json['order'] != _orderStamp(fedBookOrder(db, bookOrder, index.info().textParts));
 }
-
-/// The books that feed lines, in the host's order ([indexBookOrder]): the
-/// order the positions follow and the payload's `"order"` stamps.
-List<int> _fedOrder(SeforimDataSource db, List<int>? bookOrder, bool textParts) =>
-    [for (final b in indexBookOrder(db, bookOrder)) if (feedsBook(b, textParts)) b];
 
 /// A stamp of the catalog book order the positions follow (FNV-1a, 32 bit).
 String _orderStamp(List<int> order) {
@@ -136,7 +131,7 @@ String _orderStamp(List<int> order) {
 /// next call redoes what is left. Counts stay "exact" meanwhile (Otzaria's
 /// behaviour, no stale flag).
 ///
-/// [bookOrder]: the host's own book order ([indexBookOrder]): the written
+/// [bookOrder]: the host's own book order ([fedBookOrder]): the written
 /// books' positions and a repack follow it, so the host needs no re-sort
 /// after an update. Null: seforim.db's catalog order. [threads] /
 /// [lowPriority]: the update writer's resources (2 threads, normal priority
@@ -182,18 +177,6 @@ BookUpdateReport _updateBooks(SeforimIndex index, SeforimDataSource db, void Fun
   final textParts = info.textParts;
   // built with the removed appended footnote layout: only a rebuild fits it
   if (info.oldNoteLayout) return notApplicable('index built with the old appended footnote layout: rebuild it');
-  final order = _fedOrder(db, bookOrder, textParts);
-  final counts = db.bookLineCounts();
-  final first = <int, int>{}; // engine positions, from 0
-  var next = 0;
-  for (final b in order) {
-    first[b] = next;
-    next += counts[b] ?? 0;
-  }
-  final current = {
-    for (final e in hashes.entries)
-      e.key: [e.value, counts[e.key] ?? 0, textParts ? 0 : counts[notesBookId(e.key)] ?? 0]
-  };
 
   final recorded = payload.books;
   if (recorded == null) {
@@ -203,19 +186,19 @@ BookUpdateReport _updateBooks(SeforimIndex index, SeforimDataSource db, void Fun
   }
 
   final todo = {...payload.pending};
-  for (final e in current.entries) {
+  for (final e in hashes.entries) {
     final was = recorded[e.key];
-    if (was == null || was[0] != e.value[0]) todo.add(e.key);
+    if (was == null || was[0] != e.value) todo.add(e.key);
   }
   for (final b in recorded.keys) {
-    if (!current.containsKey(b)) todo.add(b);
+    if (!hashes.containsKey(b)) todo.add(b);
   }
-  final orderStamp = _orderStamp(order);
   if (todo.isEmpty) {
     // the positions follow another book order (built before the host gave
     // one, or the catalog order changed with no content change): a repack
     // into the host's order, recorded with the engine first (a crash resumes
     // it), the payload stamped with the order it brings
+    final order = fedBookOrder(db, bookOrder, textParts), orderStamp = _orderStamp(order);
     final reorder = payload.json['order'] != orderStamp;
     if (reorder) {
       report.repack = true;
@@ -236,6 +219,21 @@ BookUpdateReport _updateBooks(SeforimIndex index, SeforimDataSource db, void Fun
     report.mergeStarted = index.startBackgroundMerge(reorder ? order : null);
     return report;
   }
+  // the library's lines are counted only now, with books to write; before the
+  // order: with notes books the counts tell it which books have one
+  final counts = fedLineCounts(db, textParts);
+  final order = fedBookOrder(db, bookOrder, textParts);
+  final first = <int, int>{}; // engine positions, from 0
+  var next = 0;
+  for (final b in order) {
+    first[b] = next;
+    next += counts[b] ?? 0;
+  }
+  final current = {
+    for (final e in hashes.entries)
+      e.key: [e.value, counts[e.key] ?? 0, textParts ? 0 : counts[notesBookId(e.key)] ?? 0]
+  };
+  final orderStamp = _orderStamp(order);
   for (final b in todo) {
     final now = current[b], was = recorded[b];
     if (now != null && was != null) {

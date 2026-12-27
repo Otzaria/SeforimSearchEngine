@@ -415,6 +415,9 @@ final class AsyncSearchSession {
   /// [SearchSession.hits].
   Future<List<PlacedHit>> hits(int offset, int count) => _call('hits', offset, count);
 
+  /// [SearchSession.hitLines].
+  Future<({Int64List lines, Int64List? next})> hitLines(int offset, int count) => _call('hitLines', offset, count);
+
   /// [SearchSession.locateBatch].
   Future<List<Snippet?>> locateBatch(List<String> texts) => _call('locateBatch', texts);
 
@@ -456,12 +459,12 @@ final class AsyncSearchSession {
     return (passed, flags);
   }
 
-  /// [SearchSession.countBatchPassingBytes]; updates [hitCount] and [isComplete].
-  Future<(int, List<bool>)> countBatchPassingBytes(List<Uint8List> texts) async {
-    final (passed, flags, count, complete) =
-        await _call<(int, List<bool>, int, bool)>('countBatchPassingBytes', texts);
-    _counted((passed, count, complete));
-    return (passed, flags);
+  /// [SearchSession.countLines]; updates [hitCount] and [isComplete].
+  Future<List<bool>> countLines(LineBatch batch, int first) async {
+    final (flags, count, complete) = await _call<(List<bool>, int, bool)>('countLines', batch, first);
+    hitCount = count;
+    _complete = complete;
+    return flags;
   }
 
   /// [SearchSession.countBatchPairs]; updates [hitCount] and [isComplete].
@@ -671,6 +674,8 @@ void _workerMain((SendPort, String, String?, bool, bool) args) {
           value = (session.pull(b as int, timeoutMs: c as int), session.hitCount);
         case 'hits':
           value = s().hits(b as int, c as int);
+        case 'hitLines':
+          value = s().hitLines(b as int, c as int);
         case 'locateBatch':
           value = s().locateBatch((b as List).cast<String>());
         case 'locateLines':
@@ -697,10 +702,9 @@ void _workerMain((SendPort, String, String?, bool, bool) args) {
           final session = s();
           final (passed, flags) = session.countBatchPassing((b as List).cast<String>());
           value = (passed, flags, session.hitCount, session.isComplete);
-        case 'countBatchPassingBytes':
+        case 'countLines':
           final session = s();
-          final (passed, flags) = session.countBatchPassingBytes((b as List).cast<Uint8List>());
-          value = (passed, flags, session.hitCount, session.isComplete);
+          value = (session.countLines(b as LineBatch, c as int), session.hitCount, session.isComplete);
         case 'countBatchPairs':
           final session = s();
           value = (session.countBatchPairs((b as List).cast<String>(), (c as List).cast<String?>()), session.hitCount,

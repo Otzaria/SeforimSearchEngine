@@ -47,14 +47,6 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
     /// </summary>
     public static class OtzariaBookUpdates
     {
-        /// <summary>The library books in catalog order (no virtual notes books): the order positions follow.</summary>
-        internal static List<long> BookOrder(OtzariaSeforimSource db)
-        {
-            var order = new List<long>();
-            foreach (long b in db.CatalogBookOrder()) if (!SeforimDbNoteIds.IsVirtual(b)) order.Add(b);
-            return order;
-        }
-
         /// <summary>The per-book record: id -&gt; [hash, lines, notes] (notes 0: a line's notes are its parts),
         /// Dart <c>bookRecord</c>.</summary>
         private static Dictionary<long, long[]> Record(Dictionary<long, long> hashes, Dictionary<long, long> counts)
@@ -128,17 +120,6 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
                 report.MergeStarted = index.StartBackgroundMerge();
                 return report;
             }
-            var order = BookOrder(db);
-            var counts = db.BookLineCounts();
-            var first = new Dictionary<long, long>();   // engine positions, from 0
-            long next = 0;
-            foreach (long b in order)
-            {
-                first[b] = next;
-                next += counts.TryGetValue(b, out long n) ? n : 0;
-            }
-            var current = Record(hashes, counts);
-
             // a full build records its books when the database has book.contentHash (OtzariaIndexBuilder, Dart
             // index_builder); without the record nothing tells which books changed
             var recorded = payload.Books();
@@ -148,10 +129,10 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
             var inTodo = new HashSet<long>();
             void Todo(long b) { if (inTodo.Add(b)) todo.Add(b); }
             foreach (long b in payload.Pending()) Todo(b);
-            foreach (var e in current)
-                if (!recorded.TryGetValue(e.Key, out var was) || was[0] != e.Value[0]) Todo(e.Key);
+            foreach (var e in hashes)
+                if (!recorded.TryGetValue(e.Key, out var was) || was[0] != e.Value) Todo(e.Key);
             foreach (long b in recorded.Keys)
-                if (!current.ContainsKey(b)) Todo(b);
+                if (!hashes.ContainsKey(b)) Todo(b);
             if (todo.Count == 0)
             {
                 if (dbChanged)
@@ -164,6 +145,17 @@ namespace KitveiHakodesh.SeforimDbReading.OtzariaIndex
                 report.MergeStarted = index.StartBackgroundMerge();
                 return report;
             }
+            // only now, with books to write, the library's lines are counted
+            var order = db.CatalogBookOrder();
+            var counts = db.BookLineCounts();
+            var first = new Dictionary<long, long>();   // engine positions, from 0
+            long next = 0;
+            foreach (long b in order)
+            {
+                first[b] = next;
+                next += counts.TryGetValue(b, out long n) ? n : 0;
+            }
+            var current = Record(hashes, counts);
             foreach (long b in todo)
             {
                 current.TryGetValue(b, out var now);

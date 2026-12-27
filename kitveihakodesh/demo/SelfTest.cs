@@ -54,6 +54,7 @@ namespace SeforimSearch.Demo
                 ("per-book update (issue #29): changed / grown / removed books, crash mid-update, background merge", BookUpdates),
                 ("Otzaria-format index: the build records its books, only changed books are updated, no record = rebuild", OtzariaBookRecord),
                 ("Otzaria-format index: a row that cannot be read is indexed empty and reported, the build goes on", OtzariaUnreadableRows),
+                ("footnotes read only where there are any: one count of the library per build, which books have notes read once, places of many notes", NoteReadsTest),
                 ("substring find (issue G-K1): FtsLib FindSubstringCandidates order, ranges, decline", SubstringFind),
                 ("Otzaria-format index: a build cancelled in its merge or sidecar keeps the finished index (issue #55 item 199)", OtzariaBuildCancelledLate),
                 ("build cancelled in its final merge and in its sidecar build (issue #55 item 199): the index opens, the next build finishes", BuildCancelledLate),
@@ -480,12 +481,15 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
             tx.Commit();
         }
 
+        /// <summary>The lines and notes <paramref name="corpus"/> counts, read on its connection.</summary>
+        private static long Documents(SeforimDbFtsCorpus corpus) => corpus.BookPositionRanges().Values.Sum(r => r.Count);
+
         private static void DoubleDispose(string db, string dir)
         {
             using var pool = new SeforimDbFtsCorpusPool(db);
             var a = pool.Rent();
             var first = a.Connection;
-            Check(a.CountDocuments() == 2 * LinesPerBook, "count");
+            Check(Documents(a) == 2 * LinesPerBook, "count");
             a.Dispose();
             a.Dispose(); // harmless
             Check(pool.IdleCount == 1, "returned exactly once: idle " + pool.IdleCount);
@@ -494,11 +498,11 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
             Check(ReferenceEquals(b.Connection, first), "the returned connection is reused");
             Check(!ReferenceEquals(b.Connection, c.Connection), "one connection handed out twice");
             bool threw = false;
-            try { a.CountDocuments(); } catch (ObjectDisposedException) { threw = true; }
+            try { Documents(a); } catch (ObjectDisposedException) { threw = true; }
             Check(threw, "a disposed lease must refuse calls");
             a.Dispose(); // still harmless while b holds the connection
             Check(pool.IdleCount == 0, "a stale lease returned b's connection");
-            Check(b.CountDocuments() == 2 * LinesPerBook, "b still works");
+            Check(Documents(b) == 2 * LinesPerBook, "b still works");
         }
 
         private static void AbandonedEnumerator(string db, string dir)
@@ -533,7 +537,7 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
             Parallel.For(0, n, new ParallelOptions { MaxDegreeOfParallelism = n }, i =>
             {
                 held[i] = pool.Rent();
-                Check(held[i].CountDocuments() == 2 * LinesPerBook, "count");
+                Check(Documents(held[i]) == 2 * LinesPerBook, "count");
                 barrier.SignalAndWait();
                 Check(held[i].FetchPlacedDocuments(new[] { i + 1 }).Single().Id == i + 1, "fetch");
                 barrier.SignalAndWait();
@@ -552,7 +556,7 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
             using (var a = pool.Rent())
             {
                 before = a.Connection;
-                Check(a.CountDocuments() == 2 * LinesPerBook, "count before");
+                Check(Documents(a) == 2 * LinesPerBook, "count before");
             }
             using (var w = new SqliteConnection($"Data Source={copy};Pooling=False"))
             {
@@ -564,7 +568,7 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
             File.SetLastWriteTimeUtc(copy, DateTime.UtcNow.AddMinutes(1));
             using var b = pool.Rent();
             Check(!ReferenceEquals(b.Connection, before), "not reopened after the file changed");
-            Check(b.CountDocuments() == 2 * LinesPerBook + 1, "the reopened connection sees the change");
+            Check(Documents(b) == 2 * LinesPerBook + 1, "the reopened connection sees the change");
         }
 
         /// <summary>Issue #8: a commit through the WAL leaves the main file's stamp alone; the
@@ -585,7 +589,7 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
             using (var a = pool.Rent())
             {
                 before = a.Connection;
-                Check(a.CountDocuments() == 2 * LinesPerBook, "count before");
+                Check(Documents(a) == 2 * LinesPerBook, "count before");
             }
             var length = new FileInfo(copy).Length;
             var time = File.GetLastWriteTimeUtc(copy);
@@ -598,7 +602,7 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
             Check(new FileInfo(copy).Length == length, "the WAL commit must not grow the main file");
             using var b = pool.Rent();
             Check(!ReferenceEquals(b.Connection, before), "not reopened after a WAL commit");
-            Check(b.CountDocuments() == 2 * LinesPerBook + 1, "the reopened connection sees the commit");
+            Check(Documents(b) == 2 * LinesPerBook + 1, "the reopened connection sees the commit");
         }
 
         private static byte[] TrainDictionary(int seed)
@@ -923,7 +927,6 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
                 Check(order.Where(d => SeforimDbNoteIds.IsVirtual(d.Id)).All(d => d.BookId == notesBook),
                       "notes carry the virtual book id");
                 Check(order.First(d => d.Id == n111).Text == "zetanote kappa", "BOM stripped from a note body");
-                Check(corpus.CountDocuments() == 7, "count includes notes");
                 var resumed = corpus.ReadDocumentsInResultOrder(4).Select(d => d.Id).ToList();
                 Check(resumed.Count == 3 && resumed[0] == n110, "resume skip lands inside the notes book");
                 var ranges = corpus.BookPositionRanges();

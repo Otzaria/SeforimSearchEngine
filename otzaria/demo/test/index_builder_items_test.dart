@@ -174,7 +174,7 @@ void main() {
     index = SeforimIndex.open(dir);
     expect(index.info().numLines, 13);
     index.close();
-    expect(indexBookOrder(SeforimDb.open(dbPath), [3, 99, 1]), [3, 1, 2]);
+    expect(fedBookOrder(SeforimDb.open(dbPath), [3, 99, 1], false), [3, 1, 2]);
   });
 
   test('a cancelled build keeps its committed books and the next one resumes', () {

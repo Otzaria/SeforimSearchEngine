@@ -22,9 +22,9 @@ void main(List<String> args) {
     out.writeStringSync('fingerprint\t${db.fingerprint()}\tnotes\t${db.hasNotes ? 1 : 0}\n');
     final rule = ScopeKeyRule(committedScopeOf: (_) => null, committedScopeBefore: (_, __) => null);
     var position = 0, books = 0;
-    for (final bookId in db.catalogBookOrder()) {
+    for (final bookId in fedBookOrder(db, null, true)) {
       if (maxBooks > 0 && books++ >= maxBooks) break;
-      for (final d in bookLineDocuments(db, bookId, position, textParts: true)) {
+      for (final d in bookLineDocuments(db, bookId, position, textParts: true, mayHaveNotes: db is! OwnBooksSource || (db as OwnBooksSource).bookHasNotes(bookId))) {
         position++;
         final key = rule.next(d.lineId, d.bookId, d.position, d.text, anchor: d.sectionOf, given: d.scopeKey);
         final text = base64.encode(utf8.encode(d.indexedText));

@@ -50,13 +50,29 @@ final class SkippedLine {
   String toString() => 'book $bookId line $lineId: $error';
 }
 
-/// [db]'s books in the order an index build feeds them (and a per-book
-/// update numbers and repacks them): [bookOrder], the host's own order (book
-/// ids, first first), when given - each notes book right after its book,
-/// books it leaves out after the listed ones in catalog order, ids not in
-/// the database ignored - else the catalog order.
-List<int> indexBookOrder(SeforimDataSource db, List<int>? bookOrder) {
-  final catalog = db.catalogBookOrder();
+/// [db]'s books that feed lines ([feedsBook]), in the order an index build
+/// feeds them (and a per-book update numbers and repacks them): [bookOrder],
+/// the host's own order (book ids, first first), when given - each notes book
+/// right after its book, books it leaves out after the listed ones in catalog
+/// order, ids not in the database ignored - else the catalog order. The
+/// positions follow it and the payload's `"order"` stamps it. With [textParts]
+/// no notes book is asked for ([OwnBooksSource]).
+List<int> fedBookOrder(SeforimDataSource db, List<int>? bookOrder, bool textParts) => _hostOrder(
+    !textParts
+        ? db.catalogBookOrder()
+        : switch (db) {
+            final OwnBooksSource own => own.ownBookOrder(),
+            _ => [for (final b in db.catalogBookOrder()) if (!isVirtualId(b)) b],
+          },
+    bookOrder);
+
+/// The line counts of the books that feed lines (it may hold others too).
+Map<int, int> fedLineCounts(SeforimDataSource db, bool textParts) => switch (db) {
+      final OwnBooksSource own when textParts => own.ownBookLineCounts(),
+      _ => db.bookLineCounts(),
+    };
+
+List<int> _hostOrder(List<int> catalog, List<int>? bookOrder) {
   if (bookOrder == null) return catalog;
   final rank = <int, int>{};
   for (var i = 0; i < bookOrder.length; i++) {
@@ -105,17 +121,19 @@ int lineDocumentBytes(LineDocument d) {
 /// line, one part per run of adjacent ones), its notes' `line_note` rows read
 /// per chunk of 1000 lines ([LineNotesSource.lineNoteRows], synchronous on the
 /// build isolate); the notes are not fed as notes-book lines ([feedsBook]).
+/// [mayHaveNotes] false: the caller knows the book has none
+/// ([OwnBooksSource.bookHasNotes]), so no line is looked up.
 ///
 /// [onSkip] (a build or update passes it): a line whose layout fails is fed
 /// as an empty line (its id and position kept, no words) and reported. Null:
 /// that error is thrown. An error of the source itself is always thrown: a
 /// book it could not finish is never taken as fed.
 Iterable<LineDocument> bookLineDocuments(SeforimDataSource db, int bookId, int position,
-    {bool textParts = false, void Function(SkippedLine)? onSkip}) sync* {
+    {bool textParts = false, bool mayHaveNotes = true, void Function(SkippedLine)? onSkip}) sync* {
   if (!feedsBook(bookId, textParts)) return;
   if (textParts && !isVirtualId(bookId)) {
     LineNotesSource? notes;
-    if (db.hasNotes) {
+    if (mayHaveNotes && db.hasNotes) {
       if (db is! LineNotesSource) {
         throw StateError('lines of parts: the source holds footnotes but does not read them per line '
             '(LineNotesSource)');
@@ -206,7 +224,7 @@ class IndexBuildCancelled implements Exception {
 }
 
 /// Builds a fresh index at [dir] from [db] in catalog order (or the host's
-/// [bookOrder], [indexBookOrder]): every line (and
+/// [bookOrder], [fedBookOrder]): every line (and
 /// every footnote as its virtual notes book, issue #13; with
 /// [IndexOptions.textParts], each line with its footnotes as its parts
 /// instead, [bookLineDocuments]) with its section and no-cross flag, then
@@ -342,16 +360,16 @@ void _buildLocked(
   final fingerprint = db.fingerprint();
   final hashes = maxBooks > 0 ? null : db.bookContentHashes();
   // each book's lines: as fed, once it is (the numbering the index has)
-  final counts = hashes == null ? null : Map.of(db.bookLineCounts());
-  final ordered = indexBookOrder(db, bookOrder);
+  // (counted at once for the whole library, for the record and the total)
+  final counts = maxBooks > 0 || (hashes == null && !countTotal) ? null : Map.of(fedLineCounts(db, options.textParts));
+  final ordered = fedBookOrder(db, bookOrder, options.textParts);
   final books = maxBooks > 0 ? ordered.take(maxBooks).toList() : ordered;
-  final stamp = bookOrderStamp([for (final b in ordered) if (feedsBook(b, options.textParts)) b]);
+  final stamp = bookOrderStamp(ordered);
   final key = _resumeKey(fingerprint, stamp, db.hasNotes, options, books.length);
   var total = 0;
   if (countTotal) {
     for (final b in books) {
-      if (!feedsBook(b, options.textParts)) continue;
-      total += db.bookLineCount(b);
+      total += counts == null ? db.bookLineCount(b) : counts[b] ?? 0;
     }
   }
   var firstBook = 0, position = 0;
@@ -392,7 +410,12 @@ void _buildLocked(
         final bookId = books[k];
         if (cancelled?.call() ?? false) throw const IndexBuildCancelled();
         final start = position;
-        for (final doc in bookLineDocuments(db, bookId, position, textParts: options.textParts, onSkip: skip)) {
+        final mayHaveNotes = switch (db) {
+          final OwnBooksSource own when options.textParts => own.bookHasNotes(bookId),
+          _ => true,
+        };
+        for (final doc in bookLineDocuments(db, bookId, position,
+            textParts: options.textParts, mayHaveNotes: mayHaveNotes, onSkip: skip)) {
           batch.add(doc);
           position++;
           sinceCommit++;
@@ -610,7 +633,7 @@ abstract final class SeforimIndexBuilder {
   /// [ensure] resumes it.
   ///
   /// [bookOrder]: the host's book order for the build, the written books and
-  /// a repack ([indexBookOrder]). [threads] / [lowPriority]: the writers'
+  /// a repack ([fedBookOrder]). [threads] / [lowPriority]: the writers'
   /// resources (an app's economy mode).
   static Stream<IndexBuildProgress> ensure(SeforimDataSourceOpener open, String dir,
           {IndexOptions options = const IndexOptions(),

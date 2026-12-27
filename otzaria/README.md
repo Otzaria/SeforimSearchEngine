@@ -130,9 +130,19 @@ is the `package:sqlite3` one.
 `bookLineCounts`, `bookLines`, `hasNotes`, `checkNoteIds`, `fingerprint`,
 `bookContentHashes`; `close`. A build gets a `SeforimDataSourceOpener` (a
 sendable function that opens the source on the build isolate, e.g.
-`SeforimDb.opener(path)`). `SeforimLibrary.open` takes the same opener: `Grouping.identicalText` reads
-the hits' `lineTexts` on background isolates, each through a source of its own (at most four), closed
-when the grouping ends and before `close()` completes.
+`SeforimDb.opener(path)`). `SeforimLibrary.open` takes the same opener: `Grouping.identicalText`, and
+a search whose hits the texts decide (`lineRegex`) once it goes on past its first 350 candidates, read the
+hits' texts on background isolates, each through a source of its own (at most four in all, shared by the
+searches running at once), closed when the last of them ends and before `close()` completes. An `opener`
+that fails, or a read that fails there, ends such a search with its error; rows a reader could not decode
+are in the caller's `source.unreadableLineIds`. For that check a source may also implement
+`LineBytesSource` (`lineBytes`: UTF-8 as stored, no string per line; `SeforimSqlDb` and
+`CompositeSeforimDataSource` do); any other is read with `lineTexts`. A source with footnotes may
+implement `OwnBooksSource` (`ownBookTitles`, `ownBookOrder`, `ownBookLineCounts`: the books without the
+virtual notes books; `bookHasNotes`), as these two do: then an index of lines of parts never asks which books
+have footnotes to open or to update, and its build looks for notes only in the books that have some. Of
+any other source the full answers are read. `SeforimLibrary.bookTitles()` holds the notes books only when
+the index does (not with `textParts`).
 
 ```dart
 if (SeforimLibrary.needsBuild(indexDir)) {
@@ -153,6 +163,8 @@ final hits = await lib.rows(list, 50, 50);
 // every occurrence marked (user regex); rows = groups (Otzaria's grouping, on the host)
 lib.search(options, matchMode: SnippetMatchMode.allMatches, grouping: Grouping.sameSection);
 final counts = await lib.counts(SearchOptions(query)); // exact total + per book
+// counts: where the texts decide (a line regex, two lines) it is a search like any other: it may push the
+// least recently used held one out, and throws SearchEndedError when the user index closes meanwhile
 final inBook = await lib.findInBook(bookId, words);     // every occurrence, by line
 await lib.close();
 ```
@@ -164,14 +176,16 @@ await lib.close();
   (`bookUpdateNeeded`): done at once, without the update lock. The stream
   ends when the update is committed; its background merge runs on behind it
   (searches switch to the merged segment). `bookOrder:` the host's book
-  order for the build, the update and its repack (`indexBookOrder`): an
+  order for the build, the update and its repack (`fedBookOrder`): an
   index in another order (built before it was given, or the catalog order
   changed with no content change) counts as work and is repacked into it, so
   the host never re-sorts (`SeforimLibrary.resort` is gone); `threads:` / `lowPriority:` the writers'
   resources (economy mode). The build is stamped with the database as of its
   start (fingerprint, per-book hashes, order), commits whole books and
   resumes after the last committed one when cancelled or killed (a failed
-  build removes what it built); a row it cannot decode is indexed empty and
+  build removes what it built; an unfinished `textParts` build of a database
+  with footnotes left by v0.3.4 or older starts over, once: its record counted
+  the notes books too); a row it cannot decode is indexed empty and
   reported (`SkippedLine`, `onSkip:`, `BookUpdateReport.skipped`). An error
   of the source itself (its reads throw: seforim.db is gone, or was replaced
   by another database, `SeforimDbReplacedException`) ends the build or update
@@ -275,7 +289,7 @@ await lib.close();
 | `page.groupCount` (null until known) | `list.groupCount` (so far; final when `complete`) |
 | `hit.position` (the index's position) | `hit.hitIndex` (the hit's place in the results) |
 | cancel after the first page | keep listening until `complete`; the search never waits for the host |
-| `open(source:)` | also `opener:`, the function given to `buildOrUpdateIndex` (identical-text grouping reads through it on other isolates) |
+| `open(source:)` | also `opener:`, the function given to `buildOrUpdateIndex` (identical-text grouping and long line-regex searches read through it on other isolates) |
 | `lib.worker.releaseMemory()` | `lib.releaseMemory()` (drops the held searches too) |
 | `worker.firstValues('position', ids)`, then `positionRanges` | `SearchOptions.lineRanges`: `(bookId, firstLineIndex, lastLineIndex)`, a single line `(bookId, line, line)`; no position needed |
 | a session's `groupTerms()` | `list.wordTerms` (a list per word, on the last list) |
@@ -393,7 +407,7 @@ The current Otzaria app is [github.com/Otzaria/otzaria](https://github.com/Otzar
 | שגיאות כתיב | `spellingErrors` + `typoMode`: `TypoMode.editRoots` (engine default) = edit distance 1 (a lone 4+-letter word with typo only by the edit automaton, else each single edit a root of its own; 3 letters confusions only); `TypoMode.sampledList` = exactly Otzaria 7.0.1 (its sampled list of at most `typoListMax`, then the edits), which `OtzariaSearch` sets, with `typoListMax` 64 for a word of a several-word query (its `PHRASE_BUDGET`; 128 alone); `TypoMode.fullEdit1` = edit distance 1 in every combination. |
 | קידומות / סיומות ארמיות | `aramaicPrefixes` / `aramaicSuffixes` |
 | התעלם מגרשיים | `ignoreQuotes`. Without it a word typed with no quote still finds the quoted form (רמבם → רמב"ם), as Otzaria's quote-free twin, done in the walk; `exactQuotes` turns that off. |
-| `grouping` sameSection | Host-side (`lib/grouping.dart`), as Otzaria's `GroupCollector`: groups over the raw hits, section = the same-section search's, whose key the index holds of each line (`SeforimIndex.sectionKeys`: a new section at each `<h` line, a footnote in its line's, a book without headings one section, a user document's headings and PDF pages alike; a line the index no longer holds = alone), so no `line_toc` read and never a TOC entry, of which some books have one per line (issue #76); groups in order of their first member, a row is a group, up to 10 siblings per card; the representative is the first member (a line regex: the first that passes). Demo: `--group section`. The hits are grouped as they arrive, their section keys read from the index in chunks of at most 1024, also for a line regex (`maxHits`, 100,000 in `OtzariaSearch`'s line regex as Otzaria's `MAX_LINE_HITS`, ends the search there): while the search runs a group's size and `groupCount` are those so far, exact once `complete`. |
+| `grouping` sameSection | Host-side (`lib/grouping.dart`), as Otzaria's `GroupCollector`: groups over the raw hits, section = the same-section search's, whose key the index holds of each line (`SeforimIndex.sectionKeys`: a new section at each `<h` line, a footnote in its line's, a book without headings one section, a user document's headings and PDF pages alike; a line the index no longer holds = alone), so no `line_toc` read and never a TOC entry, of which some books have one per line (issue #76); groups in order of their first member, a row is a group, up to 10 siblings per card; the representative is the first member (a line regex: the first that passes). Demo: `--group section`. The hits are grouped as they arrive, their section keys read from the index in chunks of at most 1,000, also for a line regex (`maxHits`, 100,000 in `OtzariaSearch`'s line regex as Otzaria's `MAX_LINE_HITS`, ends the search there): while the search runs a group's size and `groupCount` are those so far, exact once `complete`. |
 | `grouping` identicalText | `Grouping.identicalText`, Otzaria 7.6.2's `ResultGrouping.IdenticalText`: lines with the same text merge across books into one card ("appears in N places"), same rows, siblings and `groupCount` as sameSection. The key is 7.6.2's line hash (`lineDedupHash`: FNV-1a over the letters and digits after HTML, presentation forms and points; 0 under 12 Hebrew letters = never merged), computed by the host from the hits' texts (seforim.db, the user index's stored text), read and hashed on background isolates (`open`'s `opener`) for the hits only; only the groups are held. 7.6.2 kept it as an index column; here the index stays unchanged, so the cost follows the hit count. |
 | facets, results tree, `searchAndCount*` / SearchPageResult, count status | Host-side (`lib/facets.dart`, issue #11). `facetCounts` = Otzaria's `FacetHelper.buildFacetCountsFromBookCounts` over `HitCounts.byBook` and the category tree read from seforim.db (`Catalog.read`: a bad row, e.g. a title that is not valid UTF-8, never fails it and is told in `Catalog.problems`; keys `/`, category title paths, book facet = category path + `/` + book id). `navigationRows` = Otzaria's `SearchNavigationTree` rows (zero-count rows hidden unless selected or on the way to a selection, fixed top-category order then `normalizeOrder`, a category's books after its subcategories (the filter list: own books first, as Otzaria), filter mode from 2 chars with `normalizeBookTitle`). `SearchPage.take` = one snapshot: completes the count when it needs texts (`completeCounts`), then totals + category counts + one page grouped by book then section (`groupPage`, the same section keys, `SearchSession.sectionKeys`). `countStatus`: truncated (expansion cap hit) > partial (not every hit counted yet) > exact. Deviations: book key = book id, no dimension facets (base / era / author) or external-library roots, sort ties broken by id. |
 | ראשי תיבות | Host-side port of Otzaria's `AcronymLexicon` (`lib/acronym_lexicon.dart`) over `assets/Acronyms.json`, with its rule from `acronym_alternatives`: only when the whole query is one acronym (→ its multi-word expansions) or one known expansion (→ its acronyms). Sent as `SearchOptions.phraseAlternatives` (`PhraseOptions`). A decoded acronym gets ignore-gershayim (Otzaria's index has a quote-free twin token; ours keeps the quote). Demo: `--acronym --acronyms path`. Measured: רבי משה בן נחמן 557 → 16,781 lines. |
