@@ -163,7 +163,8 @@ void main() {
     try {
       final want = await engine(lib, one());
       final counts = await lib.counts(one());
-      expect((counts.total, counts.byBook), (want.length, {2: want.length}));
+      expect(counts.total, want.length);
+      expect(counts.byBook, {2: want.length});
       expect(source.reads, greaterThan(0));
       expect(lib.engineSearches, 0, reason: 'the count was enough');
       var reads = source.reads;
