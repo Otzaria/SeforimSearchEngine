@@ -68,6 +68,28 @@ final class SearchSession implements Finalizable {
     return _handle;
   }
 
+  /// [hits], only their line ids: each hit's, and its next line's (-1: a hit of
+  /// one line; null altogether: every hit is).
+  ({Int64List lines, Int64List? next}) hitLines(int offset, int count) {
+    if (offset < 0) throw RangeError.range(offset, 0, null, 'offset');
+    if (count < 0) throw RangeError.range(count, 0, null, 'count');
+    if (offset >= hitCount) return (lines: Int64List(0), next: null);
+    if (count > hitCount - offset) count = hitCount - offset;
+    return using((a) {
+      final raw = a<Uint64>(count == 0 ? 1 : count * 3), next = a<Uint64>(count == 0 ? 1 : count);
+      final copied = _n.searchCopyHits(_h, offset, count, raw);
+      _n.searchCopyNextLines(_h, offset, count, next);
+      final lines = Int64List(copied), nextLines = Int64List(copied);
+      var pairs = false;
+      for (var i = 0; i < copied; i++) {
+        lines[i] = raw[i * 3 + 1];
+        nextLines[i] = next[i]; // u64::MAX (none) reads as -1
+        pairs = pairs || nextLines[i] != -1;
+      }
+      return (lines: lines, next: pairs ? nextLines : null);
+    });
+  }
+
   /// Hits [offset, offset+count), in the search's order ([SearchOptions.order]; catalog by default).
   /// A negative [offset] or [count] throws [ArgumentError].
   List<PlacedHit> hits(int offset, int count) {
@@ -426,13 +448,14 @@ final class SearchSession implements Finalizable {
         _afterCount();
         return [for (var i = 0; i < n; i++) flags[i] != 0];
       }
-      if (_n.countBatchPairs(_h, ptrs, lens, nextPtrs, nextLens, n) < 0) throw _n.error();
+      final passed = _n.countBatchPairs(_h, ptrs, lens, nextPtrs, nextLens, n);
+      if (passed < 0) throw _n.error();
       _afterCount();
-      // a count of pairs does not say which passed: they are located
       final kept = (hitCount - first).clamp(0, n);
-      final located = kept == 0
-          ? const <Snippet?>[]
-          : _readPairs(_n.takeBuffer(_n.locatePairs(_h, ptrs, lens, nextPtrs, nextLens, kept)), kept);
+      if (passed == 0 || passed == kept) return [for (var i = 0; i < n; i++) passed > 0 && i < kept];
+      // some passed: the C ABI's count of pairs does not say which, so they are
+      // located
+      final located = _readPairs(_n.takeBuffer(_n.locatePairs(_h, ptrs, lens, nextPtrs, nextLens, kept)), kept);
       return [for (var i = 0; i < n; i++) i < kept && located[i] != null];
     });
   }

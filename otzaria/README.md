@@ -132,8 +132,10 @@ is the `package:sqlite3` one.
 sendable function that opens the source on the build isolate, e.g.
 `SeforimDb.opener(path)`). `SeforimLibrary.open` takes the same opener: `Grouping.identicalText`, and
 a search whose hits the texts decide (`lineRegex`) once it goes on past its first 350 candidates, read the
-hits' texts on background isolates, each through a source of its own (at most four), closed when the
-grouping or the search ends and before `close()` completes. For that check a source may also implement
+hits' texts on background isolates, each through a source of its own (at most four in all, shared by the
+searches running at once), closed when the last of them ends and before `close()` completes. An `opener`
+that fails, or a read that fails there, ends such a search with its error; rows a reader could not decode
+are in the caller's `source.unreadableLineIds`. For that check a source may also implement
 `LineBytesSource` (`lineBytes`: UTF-8 as stored, no string per line; `SeforimSqlDb` and
 `CompositeSeforimDataSource` do); any other is read with `lineTexts`.
 

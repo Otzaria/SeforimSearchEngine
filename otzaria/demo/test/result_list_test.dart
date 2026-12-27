@@ -2,10 +2,13 @@
 // and showing them (scrolling, another grouping, the same search again) reads
 // only the rows shown. Each test names the mistake it catches.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data';
 
+import 'package:otzaria_search/line_readers.dart';
 import 'package:otzaria_search/otzaria_search.dart';
 import 'package:otzaria_search/seforim_db_sqlite.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -1314,6 +1317,157 @@ void main() {
       } finally {
         await lib.close();
         events.close();
+      }
+    });
+
+    // Catches: a close that completes while the count's isolates still hold the
+    // database open.
+    test('a count is ended by close, its data sources closed', () async {
+      final events = ReceivePort();
+      var open = 0;
+      final first = Completer<void>();
+      events.listen((e) {
+        open += e == 'open' ? 1 : -1;
+        if (!first.isCompleted) first.complete();
+      });
+      final source = RecordingSource(SeforimDb.open(db));
+      final lib = await SeforimLibrary.open(plainIdx,
+          source: source,
+          opener: _noted(db, events.sendPort, delay: const Duration(milliseconds: 50)),
+          closeSource: true,
+          nativePath: native);
+      try {
+        slow(source);
+        final ended = expectLater(lib.counts(regex()), throwsA(isA<SearchEndedError>()));
+        await first.future;
+        await lib.close();
+        // only what the isolates told before their end is still on its way
+        await Future<void>.delayed(Duration.zero);
+        expect(open, 0);
+        await ended;
+      } finally {
+        await lib.close();
+        events.close();
+      }
+    });
+
+    // Catches: each search with isolates of its own; a search that ends the
+    // readers another one still uses.
+    test('searches at once share the readers', () async {
+      final events = ReceivePort();
+      var open = 0, most = 0;
+      final first = Completer<void>();
+      events.listen((e) {
+        open += e == 'open' ? 1 : -1;
+        if (open > most) most = open;
+        if (!first.isCompleted) first.complete();
+      });
+      final source = RecordingSource(SeforimDb.open(db));
+      final lib = await SeforimLibrary.open(plainIdx,
+          source: source,
+          opener: _noted(db, events.sendPort, delay: const Duration(milliseconds: 20)),
+          closeSource: true,
+          nativePath: native);
+      try {
+        final want = (await _expected(lib, regex(), null)).length;
+        final wantGroups = (await _expected(lib, words(), Grouping.identicalText)).length;
+        slow(source);
+        final token = SearchCancelToken();
+        final cancelled =
+            expectLater(lib.search(SearchOptions(lineRegex: r'/w\d+ alpha, beta$/'), cancel: token).last, throwsA(isA<SearchCancelledException>()));
+        unawaited(first.future.then((_) => token.cancel()));
+        final (whole, grouped, capped) = await (
+          lib.search(regex()).last,
+          lib.search(words(), grouping: Grouping.identicalText).last,
+          lib.search(regex(maxHits: 3500)).last,
+        ).wait;
+        await cancelled;
+        expect((whole.length, grouped.length, capped.length), (want, wantGroups, 3500));
+        await lib.close();
+        await Future<void>.delayed(Duration.zero);
+        expect((open, most), (0, inInclusiveRange(1, 4)));
+      } finally {
+        await lib.close();
+        events.close();
+      }
+    });
+
+    // Catches: a count that searches again what is held or running, and a
+    // declined search counted as an exact 0.
+    test('a count takes the totals of the same search, held or running', () async {
+      final lib = await SeforimLibrary.open(plainIdx,
+          source: SeforimDb.open(db), opener: SeforimDb.opener(db), closeSource: true, nativePath: native);
+      try {
+        final (list, counts) = await (lib.search(regex(), matchMode: SnippetMatchMode.allMatches).last, lib.counts(regex())).wait;
+        expect(lib.engineSearches, 1);
+        expect((counts.total, counts.exact), (list.hitCount, true));
+        expect((await lib.counts(regex())).total, list.hitCount);
+        expect(lib.engineSearches, 1);
+
+        // no indexable term: declined, as over an expansion cap
+        SearchOptions declined() => SearchOptions(terms: ftsTerms('!!!'), substring: true);
+        expect((await lib.worker.count(declined())).declined, isTrue);
+        expect((await lib.counts(declined())).exact, isFalse);
+        expect((await lib.search(declined()).last).counts!.exact, isFalse);
+        expect((await lib.counts(declined())).exact, isFalse, reason: 'from the held search');
+      } finally {
+        await lib.close();
+      }
+    });
+
+    // Catches: a row that cannot be decoded, read on another isolate and told
+    // to nobody.
+    test('the rows the readers could not decode are in the caller\'s source', () async {
+      final bad = '${tmp.path}/bad-rows.db';
+      _createDb(bad, (w) {
+        _fillLines(w, ['good', 'cut', 'good']);
+        w.execute("UPDATE line SET content = X'28B52FFD' WHERE id = 2"); // a zstd frame cut short
+      });
+      final both = CompositeSeforimDataSource.opener([(slot: 1, open: SeforimDb.opener(bad))]);
+      for (final opener in [SeforimDb.opener(bad), both]) {
+        final source = opener();
+        Set<int> unreadable() =>
+            source is SeforimSqlDb ? source.unreadableLineIds : (source as CompositeSeforimDataSource).unreadableLineIds;
+        final readers = LineReaders(opener, (ids) => recordUnreadable(source, ids));
+        try {
+          int id(int line) => source is SeforimSqlDb ? line : compositeLineId(1, line);
+          final lines = Int64List.fromList([id(1), id(2), id(3)]);
+          final reads = readers.open();
+          final batch = await reads.lines((lines: lines, next: null, given: const {}, textParts: false));
+          expect(batch.lengths, [4, 0, 4]);
+          expect(unreadable(), {id(2)});
+          if (source is SeforimSqlDb) source.clearUnreadable();
+          if (source is CompositeSeforimDataSource) source.clearUnreadable();
+          await reads.ofLines(lines); // the keys of a grouping
+          expect(unreadable(), {id(2)});
+        } finally {
+          await readers.close();
+          source.close();
+        }
+      }
+    });
+
+    // Catches: a next line without a text checked as an empty line; a U+FEFF of
+    // the text lost where the line is laid out.
+    test('readLines: absent lines, a next line without a text, a second BOM', () async {
+      final path = '${tmp.path}/bom.db';
+      _createDb(path, (w) => _fillLines(w, ['\uFEFF\uFEFFfootnote', 'x']));
+      final db = SeforimDb.open(path);
+      try {
+        final text = db.lineTexts([1])[1]!;
+        Future<LineBatch> read(SeforimDataSource source, bool textParts) => readLines(source, (
+              lines: Int64List.fromList([1, 2, 99]),
+              next: Int64List.fromList([2, 99, -1]),
+              given: const {},
+              textParts: textParts,
+            ));
+        for (final source in <SeforimDataSource>[db, _TextSource(db)]) {
+          for (final parts in [false, true]) {
+            expect((await read(source, parts)).lengths, [utf8.encode(text).length, 1, 1, -1, 0, -1]);
+          }
+        }
+      } finally {
+        db.close();
       }
     });
 

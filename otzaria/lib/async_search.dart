@@ -415,6 +415,9 @@ final class AsyncSearchSession {
   /// [SearchSession.hits].
   Future<List<PlacedHit>> hits(int offset, int count) => _call('hits', offset, count);
 
+  /// [SearchSession.hitLines].
+  Future<({Int64List lines, Int64List? next})> hitLines(int offset, int count) => _call('hitLines', offset, count);
+
   /// [SearchSession.locateBatch].
   Future<List<Snippet?>> locateBatch(List<String> texts) => _call('locateBatch', texts);
 
@@ -671,6 +674,8 @@ void _workerMain((SendPort, String, String?, bool, bool) args) {
           value = (session.pull(b as int, timeoutMs: c as int), session.hitCount);
         case 'hits':
           value = s().hits(b as int, c as int);
+        case 'hitLines':
+          value = s().hitLines(b as int, c as int);
         case 'locateBatch':
           value = s().locateBatch((b as List).cast<String>());
         case 'locateLines':
