@@ -871,11 +871,12 @@ void _grouped(
   List<String> Function(List<(PlacedHit, String, Snippet)>) renderAll,
 ) {
   final texts = <int, String>{};
-  // The engine returns line ids only; sections come from the DB in one pass.
-  final sections = db.sectionsOf(all.map((h) => h.lineId));
+  // the index's section keys, read in one pass
+  final keys = session.sectionKeys([for (final h in all) h.lineId]);
+  final sections = {for (var i = 0; i < all.length; i++) all[i].lineId: keys[i]};
   final groups = groupInOrder<PlacedHit>(
     all,
-    (h) => groupKey(grouping, tocEntryId: sections[h.lineId] ?? 0, lineId: h.lineId),
+    (h) => groupKey(grouping, sectionKey: sections[h.lineId] ?? 0, lineId: h.lineId),
   );
 
   final cards = <(HitGroup<PlacedHit>, PlacedHit, String, Snippet)>[];

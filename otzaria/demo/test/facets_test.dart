@@ -171,11 +171,12 @@ void main() {
     late SeforimDb db;
     late SeforimIndex index; // with positions (the default)
     late SeforimIndex noPositions; // FtsLib's flavour: no positions
-    // line id, book, line index, section, text
+    // line id, book, line index, TOC entry, text; a heading opens a section, a
+    // TOC entry does not (issue #76)
     const lines = [
       (1, 1, 0, 70, 'alpha beta gamma'),
-      (2, 1, 1, 70, 'alpha delta beta'),
-      (3, 1, 2, 71, 'alpha x x x x x x x x beta'),
+      (2, 1, 1, 72, 'alpha delta beta'),
+      (3, 1, 2, 71, '<h2>alpha x x x x x x x x beta</h2>'),
       (4, 2, 0, 80, 'beta alpha'),
       (5, 3, 0, 0, 'alpha beta'),
       (6, 5, 0, 90, 'alphabet soup'),

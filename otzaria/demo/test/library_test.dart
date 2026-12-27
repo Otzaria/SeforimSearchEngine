@@ -98,11 +98,12 @@ void main() {
       expect(all.terms, contains('alpha'));
       expect(first.single.highlights.length, 2);
 
-      // grouping by section: book 2 lines 0-2 (section 12) are one group
+      // grouping by section: no heading, so each book is one section (issue
+      // #76: its TOC entries, of lines 0-2 alone, are not)
       final (g, reps) = await searchRows(lib, SearchOptions(terms: ftsTerms('alpha')), grouping: Grouping.sameSection);
-      expect(g.groupCount, 6); // 2 sections + 4 lines without one
-      expect(reps.first.groupSize, 3);
-      expect(reps.first.siblings.map((x) => x.lineIndex), [1, 2]);
+      expect(g.groupCount, 2);
+      expect(reps.map((h) => (h.bookId, h.groupSize)), [(2, 5), (1, 5)]);
+      expect(reps.first.siblings.map((x) => x.lineIndex), [1, 2, 3, 4]);
       expect(g.counts!.total, 10);
 
       // a line regex (Otzaria's line kind): only the lines the texts pass,

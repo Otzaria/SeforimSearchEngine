@@ -943,8 +943,8 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, TocPathSource 
     };
   }
 
-  /// Each line's section (TOC entry) for grouping, straight from the DB: the
-  /// engine only returns line ids. `line_toc` is the authoritative map
+  /// Each line's TOC entry (e.g. for a result's title), straight from the DB:
+  /// the engine only returns line ids. `line_toc` is the authoritative map
   /// (`line.tocEntryId` is NULL for most lines). Lines without one are absent.
   @override
   Map<int, int> sectionsOf(Iterable<int> ids) => _readSnapshot(() {

@@ -487,8 +487,8 @@ worktree of it), because KHS's current FtsLib runs on this engine (user, 2026-12
 - The same-section scope's section is OTZARIA'S (user, 2026-11-30, ported from 5babbce
   `reference_of_line`): a new section at each heading line (`<h`), computed by the APPS
   while a book is fed in order (since ABI 44; before: Rust `SectionTracker`; C# `SectionScopeKeys` in
-  kitveihakodesh/lib), key = the opening line's id; a footnote takes its anchor's. Hosts no longer feed `line_toc` (the TOC entry
-  is still the host's display grouping, read from SQLite by line id). Since format `tantivy21`.
+  kitveihakodesh/lib), key = the opening line's id; a footnote takes its anchor's. Hosts no longer feed `line_toc`; grouping by section reads
+  the same stored key (`sectionKeys`), never a TOC entry (issue #76). Since format `tantivy21`.
 - Line index stays out of the index (host reads it from SQLite). Sections were
   first kept out too; the user later decided a per-line section fast field so the
   sameSection scope (and its negative) runs in the engine (two passes, as Otzaria).

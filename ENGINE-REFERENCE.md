@@ -1454,6 +1454,7 @@ way: every query, collector and statistic sees one index with more segments.
   - **A column's first value per hit** (ABI 86, NE-027): `LineIndex::first_values`, C ABI
     `se_index_first_values`, C# `SeforimIndex.FirstValues`, Dart `SeforimIndex.firstValues` /
     `SearchWorker.firstValues` (0 for an unknown line or no value; the peers read too).
+    Dart's section grouping reads the section keys through it (`sectionKeys`).
   - When no check is left for the text (no FtsLib distance/order, the
     proximity or phrases already ran as span queries on positions, no
     text-level negative; or a one-word query), the hit list IS the answer: counted from the
@@ -4232,10 +4233,12 @@ covers one-letter cores at the cap's cut); README "Differences from FtsLib" name
 - Otzaria gaps found by the Dart demo (see `otzaria/README.md`):
   - ראשי תיבות and תרגום ארמי are done host-side in the Dart demo
     (Otzaria's dictionary assets → phrase / word alternatives).
-  - Grouping (sameSection cards) is done host-side in the Dart demo, with
-    sections read from SQLite (`line_toc`) by the hits' line ids
-    (identicalText merging keyed on the old semantic code's `line_hash`
-    and left with it). The sameSection scope and its exclusion are the
+  - Grouping (sameSection cards) is done host-side in the Dart package
+    (`otzaria/lib/grouping.dart`), by the same-section scope's own key: Dart
+    `sectionKeys` (index, session, worker) reads it with `se_index_first_values`
+    for the hits asked for only, so a card and a same-section match are one
+    section (issue #76: `line_toc` gives every line of some books an entry of
+    its own). The sameSection scope and its exclusion are the
     engine's (Otzaria's heading sections: keys from the host rule, stored in the index).
   - Category (facet) counts, Otzaria's search navigation tree, a one-snapshot
     result page (counts + category counts + one page grouped by book then

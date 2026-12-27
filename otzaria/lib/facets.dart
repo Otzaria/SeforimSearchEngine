@@ -422,7 +422,7 @@ CountStatus countStatus(HitCounts counts, {required bool truncated}) =>
 
 // -- Page grouping: book, then section --
 
-/// The hits of one book on a page, grouped by section (`line_toc`), both in
+/// The hits of one book on a page, grouped by section, both in
 /// hit order (a group's first member is its best one).
 class BookHits {
   BookHits(this.bookId, this.sections);
@@ -432,14 +432,14 @@ class BookHits {
   final List<HitGroup<PlacedHit>> sections;
 }
 
-/// Groups a page by book, then by section ([sections]: line id -> TOC entry,
-/// from [SeforimDb.sectionsOf]; a line without one is its own group).
+/// Groups a page by book, then by section ([sections]: line id -> its key,
+/// [SearchSession.sectionKeys]; a line without one is its own group).
 List<BookHits> groupPage(List<PlacedHit> page, Map<int, int> sections) => [
       for (final g in groupInOrder<PlacedHit>(page, (h) => (0, h.bookId)))
         BookHits(
             g.key.$2,
             groupInOrder<PlacedHit>(g.members,
-                (h) => groupKey(Grouping.sameSection, tocEntryId: sections[h.lineId] ?? 0, lineId: h.lineId))),
+                (h) => groupKey(Grouping.sameSection, sectionKey: sections[h.lineId] ?? 0, lineId: h.lineId))),
     ];
 
 // -- One snapshot --
@@ -497,7 +497,8 @@ class SearchPage {
     if (exactCounts) completeCounts(db, session, textParts: textParts);
     final c = session.counts();
     final page = session.hits(offset, count);
+    final sections = session.sectionKeys([for (final h in page) h.lineId]);
     return SearchPage._(c, session.info().truncated, session.hitCount, facetCounts(c.byBook, catalog), offset, page,
-        groupPage(page, db.sectionsOf(page.map((h) => h.lineId))));
+        groupPage(page, {for (var i = 0; i < page.length; i++) page[i].lineId: sections[i]}));
   }
 }
