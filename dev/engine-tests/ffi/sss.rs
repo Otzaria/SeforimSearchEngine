@@ -253,7 +253,7 @@ fn write_mirror(env: &Env, dir: &Path) {
     std::fs::write(
         dir.join("otzaria-mirror-api.json"),
         json!({"formatVersion": 1,
-               "repositories": {"Otzaria/otzaria-semantic-search": {"releases": "releases.json"}},
+               "repositories": {(github::OWNER_REPO): {"releases": "releases.json"}},
                "files": files})
         .to_string(),
     )

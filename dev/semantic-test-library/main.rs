@@ -58,7 +58,7 @@ fn write_mirror(fixture: &fixture::Fixture, dir: &Path) {
     }
     let index = json!({
         "formatVersion": 1,
-        "repositories": {"Otzaria/otzaria-semantic-search": {"releases": "releases.json"}},
+        "repositories": {(github::OWNER_REPO): {"releases": "releases.json"}},
         "files": files,
     });
     std::fs::write(dir.join("otzaria-mirror-api.json"), index.to_string()).unwrap();
