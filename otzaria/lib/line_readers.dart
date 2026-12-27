@@ -305,13 +305,24 @@ void _read((SendPort, SeforimDataSourceOpener) args) {
   final ended = <int>{};
   var last = Future<void>.value();
 
+  // (by whichever job comes first: the one that asks for it is skipped when its search ended)
+  SeforimDataSource opened() {
+    if (source case final db?) return db;
+    final db = source = open();
+    // the lines come in reading order, each read once: no page cache of a
+    // connection's size per reader
+    if (db is SeforimSqlDb) db.leanScan(true);
+    if (db is CompositeSeforimDataSource) db.leanScan(true);
+    return db;
+  }
+
   Future<Int64List> keys(Object job) async {
     if (job is List<String?>) {
       return Int64List.fromList([for (final t in job) t == null ? 0 : lineDedupHash(t)]);
     }
     final ids = job as Int64List;
     final keys = Int64List(ids.length);
-    final db = source ??= open();
+    final db = opened();
     // in the order the lines are stored, whatever the hits' order
     final at = List.generate(ids.length, (i) => i, growable: false);
     for (var i = 1; i < ids.length; i++) {
@@ -330,14 +341,10 @@ void _read((SendPort, SeforimDataSourceOpener) args) {
   Future<Object> answer(Object job) async {
     switch (job) {
       case true:
-        final db = source ??= open();
-        // the lines come in reading order, each read once: no page cache of a
-        // connection's size per reader
-        if (db is SeforimSqlDb) db.leanScan(true);
-        if (db is CompositeSeforimDataSource) db.leanScan(true);
+        opened();
         return true;
       case final LineCheck check:
-        return readLines(source!, check);
+        return readLines(opened(), check);
       default:
         return keys(job);
     }

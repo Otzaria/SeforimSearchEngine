@@ -268,6 +268,24 @@ INSERT INTO line VALUES (1, 1, 0, 'alpha beta', NULL, NULL), (2, 1, 1, 'alpha', 
     counted.close();
   });
 
+  test('a note without an integer noteIndex is looked for only in its book', () {
+    createDb();
+    sql("INSERT INTO line_note VALUES (8, 'x', 0, 0, 'eta')");
+    int looked(_Sql log) => log.all.where((s) => s.$1.startsWith('SELECT DISTINCT l.id')).length;
+    final (db, log) = open();
+    final skipped = <SkippedLine>[];
+    buildIndexFromDb(db, '${tmp.path}/idx', onSkip: skipped.add);
+    expect([for (final s in skipped) (s.bookId, s.lineId)], [(notesBookId(3), 8)]);
+    expect(looked(log), 1); // book 3's, not book 1's
+    db.close();
+    // nothing known of the books: the book read is asked, not the whole library
+    final (alone, aloneLog) = open();
+    expect(() => alone.bookLines(notesBookId(3)).toList(), throwsFormatException);
+    expect(alone.bookLines(notesBookId(1)), hasLength(3));
+    expect((looked(aloneLog), aloneLog.noteScans - looked(aloneLog)), (2, 0));
+    alone.close();
+  });
+
   test('a composite tells its own books, of a part that does not too', () async {
     createDb();
     final src = CompositeSeforimDataSource(

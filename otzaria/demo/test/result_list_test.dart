@@ -1385,7 +1385,8 @@ void main() {
         expect((whole.length, grouped.length, capped.length), (want, wantGroups, 3500));
         await lib.close();
         await Future<void>.delayed(Duration.zero);
-        expect((open, most), (0, inInclusiveRange(1, 4)));
+        expect(open, 0);
+        expect(most, inInclusiveRange(1, 4));
       } finally {
         await lib.close();
         events.close();

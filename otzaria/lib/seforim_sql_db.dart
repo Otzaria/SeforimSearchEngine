@@ -606,9 +606,10 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
     return order;
   }
 
-  /// [booksWithNotes] of the connection that is open; a reopen
-  /// ([_ensureCurrent]: any change of the database) drops it.
-  Set<int>? _noteBooks;
+  /// Each book with `line_note` rows: how many have an integer `noteIndex`
+  /// (its notes book's lines) and how many do not. Of the connection that is
+  /// open: a reopen ([_ensureCurrent]: any change of the database) drops it.
+  Map<int, ({int lines, int unreadable})>? _noteBooks;
 
   /// Real book ids that have `line_note` rows (empty without the table). Read
   /// once per opening of the database, when first asked (or on the way by
@@ -616,17 +617,26 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
   /// is an index of its own, with the bodies in a WITHOUT ROWID table) and each
   /// note's `line` row, no query can do with less. Only what needs every book asks:
   /// a full build and an order with notes books.
-  Set<int> booksWithNotes() {
-    if (!_inReadTx) _ensureCurrent();
+  Set<int> booksWithNotes() => Set.unmodifiable(_readNoteBooks().keys);
+
+  Map<int, ({int lines, int unreadable})> _readNoteBooks() {
+    if (!_inReadTx) {
+      _ensureCurrent();
+    } else if (_readDataVersion(_db) != _dataVersion) {
+      _noteBooks = null; // the transaction reads a later commit
+    }
     if (!hasNotes) return const {};
-    return _noteBooks ??= Set.unmodifiable({
-      for (final r in _select('SELECT DISTINCT ${_intCol('l.bookId')} FROM line_note n CROSS JOIN line l ON l.id = n.lineId'))
-        if (r[0] case final int book) book
-    });
+    // the notes lead (CROSS JOIN): without statistics SQLite would look every
+    // line of the library up in line_note
+    return _noteBooks ??= {
+      for (final r in _select("SELECT ${_intCol('l.bookId')}, SUM(typeof(n.noteIndex) = 'integer'), COUNT(*)"
+          ' FROM line_note n CROSS JOIN line l ON l.id = n.lineId GROUP BY 1'))
+        if (r case [final int book, final int lines, final int all]) book: (lines: lines, unreadable: all - lines)
+    };
   }
 
   @override
-  bool bookHasNotes(int bookId) => booksWithNotes().contains(bookId);
+  bool bookHasNotes(int bookId) => _readNoteBooks().containsKey(bookId);
 
   /// The index build's loud guard (issue #13): throws, naming the id, when a
   /// real line / book id or a note does not fit the virtual id scheme.
@@ -788,6 +798,8 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
             ' AND (l.lineIndex, l.id, n.noteIndex) > (?, ?, ?) ORDER BY l.lineIndex, l.id'}, n.noteIndex LIMIT $limit",
         [src, if (!after.unplaced) after.index, after.id, after.note]),
         (r) => _fedLine(noteLineId(r[1] as int, r[2] as int), bookId, r[0], 0, r[3], r[4]));
+    // the notes of the whole book again: not when it is known that none is left out
+    if (_noteBooks?[src]?.unreadable == 0) return;
     for (final r in _select("SELECT DISTINCT l.id $from <> 'integer'", [src])) {
       if (!lenientBookLines) throw FormatException('line ${r[0]}: the noteIndex of a note is not an integer');
       unreadableLineIds.add(r[0] as int);
@@ -1162,18 +1174,8 @@ class SeforimSqlDb implements SeforimDataSource, LineNotesSource, LineBytesSourc
   @override
   Map<int, int> bookLineCounts() => _readSnapshot(() {
         final counts = ownBookLineCounts();
-        if (hasNotes) {
-          // the notes lead (CROSS JOIN): without statistics SQLite would look
-          // every line of the library up in line_note
-          final noted = <int>{};
-          for (final r in _select("SELECT ${_intCol('l.bookId')}, SUM(typeof(n.noteIndex) = 'integer')"
-              ' FROM line_note n CROSS JOIN line l ON l.id = n.lineId GROUP BY 1')) {
-            if (r[0] case final int book) {
-              noted.add(book);
-              if (r[1] case final int notes when notes > 0) counts[notesBookId(book)] = notes;
-            }
-          }
-          _noteBooks = Set.unmodifiable(noted);
+        for (final e in _readNoteBooks().entries) {
+          if (e.value.lines > 0) counts[notesBookId(e.key)] = e.value.lines;
         }
         return counts;
       });
