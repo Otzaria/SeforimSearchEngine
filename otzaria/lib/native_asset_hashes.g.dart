@@ -4,19 +4,19 @@
 // `v<package version>` and the target is listed here.
 
 // ignore: unnecessary_nullable_for_final_variable_declarations
-const String? releaseTag = 'v0.3.3';
+const String? releaseTag = 'v0.3.4';
 
 const Map<String, String> assetSha256 = {
-  'seforim_search_native-android-arm.so': '596aa5001b5a6b6d10fe33c550c2c9d0760c3e2c71630cfd0fa292c9bd865d33',
-  'seforim_search_native-android-arm64.so': 'cb7e0d3d526144c138dd08c8b092768b6da356e8628e1462c3405a3a1dd5aa0e',
-  'seforim_search_native-android-x64.so': '317e767789245bb2dc9dfbbb99c517a0f76715fc7b5b590383aacadee9adde68',
-  'seforim_search_native-ios-arm64.dylib': 'b177ef1cee6dbdc75abafe0a0da698d1645e8d3a4bf7769fa9cac46706392970',
-  'seforim_search_native-ios_sim-arm64.dylib': '9092fc00c785b44d25879c7b981d3d019a019df0bf83a83bc66c2c7619fbc1e9',
-  'seforim_search_native-ios_sim-x64.dylib': '93a0c3c62b6897e6d1820d1ca81f7a373a0e6909bd00843133fc30cc372e682c',
-  'seforim_search_native-linux-arm64.so': 'a1ebb843109cfd28731f1429ea2fd26c379699a08fbc471f6cf0411edea43683',
-  'seforim_search_native-linux-x64.so': '59fbf079805252f60ae5220c0ad2ef704ecd00dc34028506adeaccb3d8c2488a',
-  'seforim_search_native-macos-arm64.dylib': '20386c00d9dcec2e29af94c907c501a158d5fcc2dbbef0c0d156e86fc60b98ba',
-  'seforim_search_native-macos-x64.dylib': 'f0b4f2aee52e8d532c5fa68537bffef532a37b93afd93bae5d6ea5f1c3c5f0ea',
-  'seforim_search_native-windows-arm64.dll': 'e72a2e8c200fb4ccfdb39b2e45a8713448fd17141ebe1659b61526322355420b',
-  'seforim_search_native-windows-x64.dll': '43d1b13cc83a9bb01759ee16adf0030237cb3298d9397961437715db70312544',
+  'seforim_search_native-android-arm.so': '535cd2cab092fb0d5fe6b0f5ae9f242f57c51eaf5cecf3e67d5df5300acf2174',
+  'seforim_search_native-android-arm64.so': '221ad2f2108cffd2dd7646d65f5d78a94ddbc9e33ca5c0941a76c0462907b294',
+  'seforim_search_native-android-x64.so': '0b3dbf329753391200ec7c92d7a98f866645659629a9399120c7fd3cc04f0448',
+  'seforim_search_native-ios-arm64.dylib': '76d7d7bfad06476d9045fca27ecc8a9648a9c7d50d0b17223ba0cbed02319966',
+  'seforim_search_native-ios_sim-arm64.dylib': '2a17180103d7f5d1a40a1933ae78b49ba87bf66099721158554289944ca7a190',
+  'seforim_search_native-ios_sim-x64.dylib': '471ba73226a1d0ebdf9cbbe9f19d407656ad47307d47644a22f546209ec48c0d',
+  'seforim_search_native-linux-arm64.so': '80b045a425a76d47242cbcf8c68cfb5ad2db6ca097a68feda48a5e21f1a35cdf',
+  'seforim_search_native-linux-x64.so': '221333e691a284242231d11aed0f275e189d94e64db6016e10c8a850cc86115e',
+  'seforim_search_native-macos-arm64.dylib': 'ceb959d9b0458fcb46c2d01ad4c1478e2a711985bdba084f95ffaecb148d341e',
+  'seforim_search_native-macos-x64.dylib': '4f616db2ce38a1600c8b999b6aafc0d3af774085681e5de3e367c20bb2b40634',
+  'seforim_search_native-windows-arm64.dll': 'd63d06dad8b294e53256f8a6bbe0b37edd1c07bdeda7c88ec212aff177e43fb3',
+  'seforim_search_native-windows-x64.dll': '7b76c2e2c9105b70b6e13f869246894188fa3d91239e44c8cec016bffbdfd28f',
 };
