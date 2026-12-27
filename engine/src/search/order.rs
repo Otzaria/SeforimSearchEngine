@@ -214,18 +214,12 @@ fn float_key(f: Score) -> u32 {
     }
 }
 
-/// [`sort_by_score`]'s order as keys, one per hit (aligned with `hits`):
-/// in-line before cross-line, higher tier, base book, higher rest, then
-/// catalog position, then the hit's index.
-pub(crate) fn rank_keys<T: Sync>(
-    hits: &[T],
-    hit: impl Fn(&T) -> &PlacedHit + Sync,
-    scores: &[RankScore],
-    base_books: &[u64],
-) -> Vec<OrderKey> {
+/// The relevance order as keys, one per hit (aligned with `hits`): in-line before cross-line,
+/// higher tier, base book (`base_books`, the host's `isBaseBook`: first within its tier, never
+/// across tiers), higher rest (BM25 / span bonus), then catalog position, then the hit's index.
+pub(crate) fn rank_keys(hits: &[PlacedHit], scores: &[RankScore], base_books: &[u64]) -> Vec<OrderKey> {
     let base: rustc_hash::FxHashSet<u64> = base_books.iter().copied().collect();
-    let key = |i: usize, h: &T, s: &RankScore| {
-        let h = hit(h);
+    let key = |i: usize, h: &PlacedHit, s: &RankScore| {
         let not_base = base.is_empty() || !base.contains(&h.book_id);
         let hi = (u64::from(s.cross_line) << 63) | (u64::from(!float_key(s.tier)) << 31) | (u64::from(not_base) << 30);
         (hi, u64::from(!float_key(s.rest)), h.position, i as u32)
@@ -323,7 +317,8 @@ impl LazyOrder {
         LazyOrder::of(perm, keys)
     }
 
-    /// The first places, sorted (every place when the order was given no more than that many).
+    /// The first places, sorted (every place when the order was made whole: no more than that many
+    /// hits, or 0 first places asked).
     pub(crate) fn into_first_places(self) -> Vec<u32> {
         self.perm
     }
@@ -1212,7 +1207,7 @@ fn tightest_span_disjoint(slots: &[Vec<u32>]) -> Option<Option<u32>> {
     }
 }
 
-/// One hit's relevance score in its two parts (see [`sort_by_score`]).
+/// One hit's relevance score in its two parts (see [`rank_keys`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct RankScore {
     /// The constant boosts: Otzaria's tiers (1000 / 100 / 10 / 1), fuzzy
@@ -1446,7 +1441,7 @@ impl PendingScores {
     pub(crate) fn run(self, hits: &[PlacedHit]) -> Result<(Vec<OrderKey>, Vec<Score>)> {
         let mut scores = scores_with(&self.searcher, &self.plan, Some(&self.main), &self.keys, self.cancel.as_ref())?;
         scores.extend((0..self.cross).map(|_| RankScore { cross_line: true, ..Default::default() }));
-        let keys = rank_keys(hits, |h| h, &scores, &self.base_books);
+        let keys = rank_keys(hits, &scores, &self.base_books);
         Ok((keys, scores.iter().map(|s| s.total()).collect()))
     }
 }
@@ -2102,37 +2097,6 @@ fn phrase_scores(
         out.iter_mut().zip(scores).for_each(|(sum, score)| *sum += score);
     }
     Ok(out)
-}
-
-/// Orders `hits` (aligned with `scores`) by relevance: the tier (higher
-/// first), then a base book (`base_books`, the host's `isBaseBook`) before
-/// any other within that tier, then the rest (BM25 / span bonus, higher
-/// first), then catalog position. A base book never crosses a tier.
-/// Returns the hits with their total scores.
-pub(crate) fn sort_by_score<T>(
-    hits: Vec<T>,
-    scores: Vec<RankScore>,
-    hit: impl Fn(&T) -> &PlacedHit,
-    base_books: &[u64],
-) -> (Vec<T>, Vec<Score>) {
-    let base: std::collections::HashSet<u64> = base_books.iter().copied().collect();
-    let mut keyed: Vec<(T, RankScore, bool)> = hits
-        .into_iter()
-        .zip(scores)
-        .map(|(h, s)| {
-            let b = base.contains(&hit(&h).book_id);
-            (h, s, b)
-        })
-        .collect();
-    keyed.sort_unstable_by(|a, b| {
-        a.1.cross_line
-            .cmp(&b.1.cross_line)
-            .then(b.1.tier.total_cmp(&a.1.tier))
-            .then(b.2.cmp(&a.2))
-            .then(b.1.rest.total_cmp(&a.1.rest))
-            .then(hit(&a.0).position.cmp(&hit(&b.0).position))
-    });
-    keyed.into_iter().map(|(h, s, _)| (h, s.total())).unzip()
 }
 
 /// Otzaria's `quote_expansion::SharedStatistics` over several words: each

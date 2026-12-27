@@ -4208,7 +4208,7 @@ impl LineIndex {
                 // before the first page)
                 let docs = hits.iter().zip(keys.iter().chain(&cross_keys)).map(|(h, &(s, d))| (h.line_id, s, d)).collect();
                 let lazy = order::LazyOrder::new(
-                    order::rank_keys(&hits, |h| h, &scores, base_books),
+                    order::rank_keys(&hits, &scores, base_books),
                     crate::search::searcher::streamed_hits::FIRST_CHUNK,
                 );
                 let totals: Vec<Score> = scores.iter().map(|s| s.total()).collect();
@@ -4219,16 +4219,16 @@ impl LineIndex {
                     crate::search::searcher::streamed_hits::Source::Hits { hits, docs, scores: Some(totals), at: 0, order: Some(lazy) };
                 return Ok(self.stream_result(session, source, true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
             }
-            let (hits, scores) = if self.options.positions && keys.len() + cross_keys.len() == hits.len() {
-                let pairs: Vec<(PlacedHit, (u32, DocId))> =
-                    hits.into_iter().zip(keys.iter().chain(&cross_keys).copied()).collect();
-                let (pairs, scores) = order::sort_by_score(pairs, scores, |p| &p.0, base_books);
-                let (hits, docs): (Vec<PlacedHit>, Vec<(u32, DocId)>) = pairs.into_iter().unzip();
+            let places = order::LazyOrder::new(order::rank_keys(&hits, &scores, base_books), 0).into_first_places();
+            let hit_docs = (self.options.positions && keys.len() + cross_keys.len() == hits.len()).then(|| {
+                let docs: Vec<(u32, DocId)> = keys.iter().chain(&cross_keys).copied().collect();
+                places.iter().map(|&i| docs[i as usize]).collect()
+            });
+            let scores: Vec<Score> = places.iter().map(|&i| scores[i as usize].total()).collect();
+            let hits: Vec<PlacedHit> = places.iter().map(|&i| hits[i as usize]).collect();
+            if let Some(docs) = hit_docs {
                 session.set_hit_docs(&hits, docs);
-                (hits, scores)
-            } else {
-                order::sort_by_score(hits, scores, |h| h, base_books)
-            };
+            }
             if timing {
                 eprintln!("  [timing] relevance {} hits: {:.1} ms", hits.len(), t.elapsed().as_secs_f64() * 1000.0);
             }
