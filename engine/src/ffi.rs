@@ -749,7 +749,7 @@ pub unsafe extern "C" fn se_sss_cancel_free(cancel: *mut CancellationToken) {
 
 // ── Opening ─────────────────────────────────────────────────────────────
 
-/// Opens an installed set: `{"vectors_dir", "onnx_runtime"?, "scan_threads"?}`. Null on error.
+/// Opens an installed set: `{"vectors_dir", "onnx_runtime"?}`. Null on error.
 ///
 /// # Safety
 /// `request` valid for `request_len`.

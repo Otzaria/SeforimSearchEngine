@@ -429,6 +429,8 @@ impl CandidateResolver for Relocating {
 /// full-text side of a combined search reads of its lines, for the semantic side's.
 pub(crate) struct LibraryLines {
     pub(crate) searcher: tantivy::Searcher,
+    /// The host's line ids.
+    pub(crate) line_id: Field,
     /// Each book's doc range, by segment of `searcher`.
     pub(crate) books: Vec<Arc<BookDocs>>,
     pub(crate) book_id: Field,
@@ -443,48 +445,78 @@ pub(crate) struct LibraryLines {
 }
 
 impl LibraryLines {
+    /// The column `field` of each segment.
+    fn columns(&self, field: Field) -> Result<Vec<Column<u64>>, ResolveError> {
+        self.searcher
+            .segment_readers()
+            .iter()
+            .map(|s| fast_u64(s, field))
+            .collect::<tantivy::Result<Vec<_>>>()
+            .map_err(|e| ResolveError::Index {
+                reason: e.to_string(),
+            })
+    }
+
     /// Each `(book, line)`'s section and text hash; 0 for a line (or a column) the index has not.
-    /// Work: per line a binary search in each segment holding its book (a line index column: the
-    /// docs of its book are read).
     fn describe(
         &self,
         places: &[(u64, u64)],
         cancel: &CancellationToken,
     ) -> Result<Vec<(u64, u64)>, ResolveError> {
-        let index_error = |e: tantivy::TantivyError| ResolveError::Index {
-            reason: e.to_string(),
+        let sections = self.section.map(|f| self.columns(f)).transpose()?;
+        let hashes = self.line_hash.map(|f| self.columns(f)).transpose()?;
+        let value = |columns: &Option<Vec<Column<u64>>>, ord: usize, doc: DocId| {
+            columns
+                .as_ref()
+                .and_then(|c| c[ord].first(doc))
+                .unwrap_or(0)
         };
+        Ok(self
+            .docs(places, cancel)?
+            .into_iter()
+            .map(|at| {
+                at.map_or((0, 0), |(ord, doc)| {
+                    (value(&sections, ord, doc), value(&hashes, ord, doc))
+                })
+            })
+            .collect())
+    }
+
+    /// Each `(book, line)`'s line id; None for a line the index has not.
+    pub(crate) fn line_ids(
+        &self,
+        places: &[(u64, u64)],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Option<u64>>, ResolveError> {
+        let ids = self.columns(self.line_id)?;
+        Ok(self
+            .docs(places, cancel)?
+            .into_iter()
+            .map(|at| at.and_then(|(ord, doc)| ids[ord].first(doc)))
+            .collect())
+    }
+
+    /// The segment and doc of each `(book, line)`; None for a line the index has not.
+    /// Work: per line a binary search in each segment holding its book (a line index column: the
+    /// docs of its book are read).
+    fn docs(
+        &self,
+        places: &[(u64, u64)],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Option<(usize, DocId)>>, ResolveError> {
         let segments = self.searcher.segment_readers();
-        let columns = |field: Field| {
-            segments
-                .iter()
-                .map(|s| fast_u64(s, field))
-                .collect::<tantivy::Result<Vec<_>>>()
-                .map_err(index_error)
-        };
-        let book_ids = columns(self.book_id)?;
-        let positions = columns(self.position)?;
-        let line_indexes = self.line_index.map(columns).transpose()?;
-        let sections = self.section.map(columns).transpose()?;
-        let hashes = self.line_hash.map(columns).transpose()?;
+        let book_ids = self.columns(self.book_id)?;
+        let positions = self.columns(self.position)?;
+        let line_indexes = self.line_index.map(|f| self.columns(f)).transpose()?;
         let holds = |ord: usize, doc: DocId, book: u64| {
             !segments[ord].is_deleted(doc) && book_ids[ord].first(doc) == Some(book)
-        };
-        let read = |ord: usize, doc: DocId| {
-            let value = |columns: &Option<Vec<Column<u64>>>| {
-                columns
-                    .as_ref()
-                    .and_then(|c| c[ord].first(doc))
-                    .unwrap_or(0)
-            };
-            (value(&sections), value(&hashes))
         };
 
         let mut by_book: HashMap<u64, Vec<usize>> = HashMap::new();
         for (i, &(book, _)) in places.iter().enumerate() {
             by_book.entry(book).or_default().push(i);
         }
-        let mut out = vec![(0, 0); places.len()];
+        let mut out = vec![None; places.len()];
         for (book, wanted) in by_book {
             if cancel.is_cancelled() {
                 return Err(ResolveError::Cancelled);
@@ -505,7 +537,7 @@ impl LibraryLines {
                         let line = line_indexes[ord].first(doc);
                         if let Some(asked) = line.and_then(|l| at.get(&l)) {
                             for &i in asked {
-                                out[i] = read(ord, doc);
+                                out[i] = Some((ord, doc));
                             }
                         }
                     }
@@ -522,7 +554,7 @@ impl LibraryLines {
             let Some(start) = start else { continue };
             for i in wanted {
                 let position = start.saturating_add(places[i].1);
-                let doc = spans.iter().find_map(|&(ord, first, last)| {
+                out[i] = spans.iter().find_map(|&(ord, first, last)| {
                     let at = |doc: DocId| positions[ord].first(doc).unwrap_or(0);
                     let (mut lo, mut hi) = (first, last + 1);
                     while lo < hi {
@@ -539,9 +571,6 @@ impl LibraryLines {
                         .find(|&d| holds(ord, d, book))
                         .map(|d| (ord, d))
                 });
-                if let Some((ord, doc)) = doc {
-                    out[i] = read(ord, doc);
-                }
             }
         }
         Ok(out)
