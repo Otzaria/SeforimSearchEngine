@@ -2,7 +2,7 @@
 //! has four times the lines: the work follows what the search can find, not the library. In a
 //! program of its own, one test: the counts are the process's.
 
-use seforim_engine::search::_line_shape::{ShapeQuery, Terms};
+use seforim_engine::search::_line_shape::{look_up, terms_looked_up, ShapeQuery, Terms};
 use seforim_engine::search::_regex::parse_line;
 use seforim_engine::*;
 use tantivy::query::{EnableScoring, MatchedTermsSink, Query, Scorer, TermLists};
@@ -152,11 +152,12 @@ fn before_a_form(
         panic!("{pattern}: one chain");
     };
     assert_eq!(shape.atoms.len(), 2, "{pattern}");
+    let searcher = index.searcher();
+    let terms_of = |terms: Vec<Vec<u8>>| -> Terms {
+        Terms::new(look_up(&searcher, index.fields().text, terms).unwrap())
+    };
     let forms = (0..FORMS).map(|n| form(n).into_bytes()).collect();
-    let terms: Vec<Terms> = vec![
-        Terms::new([first.as_bytes().to_vec()].into()),
-        Terms::new(forms),
-    ];
+    let terms = vec![terms_of(vec![first.as_bytes().to_vec()]), terms_of(forms)];
     ShapeQuery {
         field: index.fields().text,
         line_last: None,
@@ -294,6 +295,20 @@ fn a_regex_reads_what_it_can_find() {
     println!("text at a word's start: {walked:?} terms walked");
     assert_eq!(walked[0], walked[1]);
     assert!(walked[0] <= 60, "{walked:?}");
+    // One walk for the three edges: the longer beginnings are not visited, and the terms are not
+    // looked up after it.
+    let work: Vec<(u64, u64)> = libraries
+        .iter()
+        .map(|index| {
+            let before = (MatchedTermsSink::nodes_walked(), terms_looked_up());
+            line_regex(index, "/^תני רבי/", 5);
+            let nodes = MatchedTermsSink::nodes_walked() - before.0;
+            (nodes, terms_looked_up() - before.1)
+        })
+        .collect();
+    println!("beginnings of terms walked, terms looked up: {work:?}");
+    assert_eq!(work[0], work[1]);
+    assert!(work[0].0 <= 200 && work[0].1 == 0, "{work:?}");
 
     // A regex word in one book: the book's part of its lists.
     let read: Vec<u64> = libraries

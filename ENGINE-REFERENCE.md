@@ -4027,9 +4027,10 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
 - **Known deficiency (kept by choice): no lookup of words by length.** The term dictionary is
   sorted by text, so a pattern that only asks for a length (`/[א-ת]{15,}/`: every Hebrew word of 15
   letters or more) keeps every shorter prefix alive and walks the whole dictionary once (issue #55
-  item 6; ~2.5 s on the full library before the change below). A capped walk whose matches stay
-  under the cap now reads them in one depth-first pass (tantivy `AutomatonWeight::all_under_cap`)
-  instead of the shortest-first walk, which held every level's frontier. Nothing more was built
+  item 6; ~2.5 s on the full library before the change below). A capped walk that holds
+  over 16,384 beginnings of terms and has met few terms asks once, in one depth-first pass (tantivy
+  `AutomatonWeight::all_under_cap`), whether all matches fit the cap, instead of going on with every
+  level's beginnings. Nothing more was built
   (no in-memory length list, no index change) because we know of no real-life use for searching by
   word length. If it is ever needed it must be fixed with a by-length term list, which is an index
   format change.
@@ -4090,10 +4091,10 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   given for an index are not used).
 - **Under the cap a line pattern's fixed text** keeps the whole word always (nothing that holds it
   is as short), then the shortest: `[ו]אמר` (the term ואמר) is among the first for `/אמר לו$/`. A
-  text at a word's start (`/ אמר\S*/`) takes first the words where a quote follows it. These are
-  walks of their own (`TextEdge`: the text alone, a quote after it, a letter after it) that share the
-  cap, each shortest first and over when the cap is full, so none goes over every word the text
-  begins. For a text open at its start that order would read the whole dictionary, so it stays
+  text at a word's start (`/ אמר\S*/`) takes first the words where a quote follows it. It is one
+  walk with three classes of terms (`after_text`, tantivy `set_expansion_class`: the text alone, a
+  quote after it, a letter after it), each shortest first; what is left of a class is not visited
+  once the cap has no room for it, so it does not go over every word the text begins. For a text open at its start that order would read the whole dictionary, so it stays
   shortest first, with the FM sidecar too (both give the same terms). A word whose matches are all
   of one length (`[א-ת]{9}`) has no shortest: the dictionary is walked once, in parallel, and the
   terms in the most lines are kept.
@@ -4113,7 +4114,13 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
   range and leaves out lists with nothing there. (A term's dictionary entry and the skip data of a
   list of 128 lines or more are still read for each.) `_book_regex.rs` first tries a walk worth 64
   lines; when that is not enough, the lines that hold the request's plain words, read once, are the
-  budget; and it gives only the terms that occur in the book.
+  budget of both walks together, and the second is not begun where the first shows that it would
+  stop at the same word again; and it gives only the terms that occur in the book.
+- **The words of a line pattern are looked up once**: the walk's term infos go with the terms to the
+  posting lists (`_line_shape.rs` `Terms`); only terms from the FM sidecar are looked up after it.
+  With `SEFORIM_ENGINE_TIMING` a line regex prints the terms kept, the beginnings of terms walked, the
+  lookups and what settling the cap's cut read; the book step its walks, steps, lines and texts; a
+  relevance scan the hits it read on one thread and in parts.
 - **Known deficiency: relevance reads part of a segment twice when a reader goes past the first
   places** and hits were passed over: `CompleteOrder::every_hit` goes on from the first of these,
   so it reads again those the first scan scored after it, its lists opened again: they are let go

@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use rustc_hash::{FxHashSet, FxHasher};
 use tantivy::columnar::Column;
@@ -19,7 +20,7 @@ use tantivy::query::{EnableScoring, Query};
 use tantivy::{DocId, Searcher};
 
 use crate::index::lines::fast_u64;
-use crate::search::_regex::line::library::FEW_LINES;
+use crate::search::_regex::line::library::{BookWalk, FEW_LINES};
 use crate::search::_same_section::{self as same_section, DocRanges};
 use crate::search::options::RegexTerms;
 use crate::search::searcher::pool::{parallel, search_pool, PARALLEL_MIN_BYTES};
@@ -46,6 +47,16 @@ pub struct BookRegex {
     keep_marks: bool,
     parts: bool,
     cancel: Option<CancelToken>,
+    /// For the timing line.
+    read: TextsRead,
+}
+
+/// The texts read so far.
+#[derive(Default)]
+struct TextsRead {
+    wanted: usize,
+    bytes: usize,
+    time: Duration,
 }
 
 /// `SearchRequest::regex_terms_stamp` of `request` on the index in the state `index` (its order
@@ -86,6 +97,7 @@ impl LineIndex {
         request: &SearchRequest,
         cancel: Option<CancelToken>,
     ) -> Result<Option<BookRegex>> {
+        let start = Instant::now();
         let plan = self.plan(request)?;
         let index = plan.lead.as_deref().unwrap_or(self);
         let request = &plan.request;
@@ -129,14 +141,19 @@ impl LineIndex {
             return Ok(None);
         };
         let ranges = index.regex_ranges(&searcher, request, &scope)?;
-        let walk = |words: &[RegexWord], lines: u64| {
-            index.walk_for_book(words, &searcher, lines, &ranges, cancel.as_ref())
+        let walk = |words: &[RegexWord], lines: u64, before: Option<&BookWalk>| {
+            index.walk_for_book(words, &searcher, lines, &ranges, before, cancel.as_ref())
         };
         // the lines whose texts tell the words: the book's, or those of its plain words, which are
         // looked for only when a short walk is not enough
         let mut plain = None;
         let has_plain = !plain_words(request).is_empty();
-        let mut found = walk(&words, if has_plain { FEW_LINES } else { book_lines })?;
+        let opened = start.elapsed();
+        let few = if has_plain { FEW_LINES } else { book_lines };
+        let mut first = walk(&words, few, None)?;
+        let mut found = std::mem::take(&mut first.terms);
+        let (first_end, mut plain_end) = (start.elapsed(), start.elapsed());
+        let (mut steps, mut lines) = (first.steps, few);
         if has_plain && found.len() < words.len() {
             let query = index.plain_word_lines(
                 request,
@@ -148,14 +165,29 @@ impl LineIndex {
             plain = query
                 .map(|query| docs_of(query.as_ref(), &searcher, &ranges, cancel.as_ref()))
                 .transpose()?;
-            let lines = plain.as_ref().map_or(book_lines, |docs| {
+            lines = plain.as_ref().map_or(book_lines, |docs| {
                 docs.iter().map(|docs| docs.len() as u64).sum()
             });
+            plain_end = start.elapsed();
             if lines > FEW_LINES {
-                found.extend(walk(&words[found.len()..], lines)?);
+                let next = walk(&words[found.len()..], lines, Some(&first))?;
+                steps = next.steps;
+                found.extend(next.terms);
             }
         }
         let walked = found.len();
+        if crate::engine_timing() {
+            let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+            eprintln!(
+                "  [timing] book regex: opened {:.1} ms, first walk {:.1} ms, plain words {:.1} ms, second walk {:.1} ms; {steps} steps, {walked} of {} words walked, {} terms, {lines} lines of the book's {book_lines}",
+                ms(opened),
+                ms(first_end - opened),
+                ms(plain_end - first_end),
+                ms(start.elapsed() - plain_end),
+                words.len(),
+                found.iter().map(BTreeSet::len).sum::<usize>()
+            );
+        }
         let mut terms: Vec<BTreeSet<String>> = Vec::with_capacity(words.len());
         for found in found {
             let found = found.into_iter().map(String::from_utf8);
@@ -187,6 +219,7 @@ impl LineIndex {
             keep_marks: index.options.keep_marks,
             parts: index.fields.text_parts,
             cancel,
+            read: TextsRead::default(),
         }))
     }
 
@@ -351,6 +384,7 @@ impl BookRegex {
         if ids.len() < max {
             self.lines = None;
         }
+        self.read.wanted += ids.len();
         self.open.extend(&ids);
         Ok(ids)
     }
@@ -358,6 +392,7 @@ impl BookRegex {
     /// The texts of wanted lines by line id, in any order and any portions, as the locate calls
     /// take them (None: the host has no such line any more).
     pub fn add_texts(&mut self, lines: &[(u64, Option<&str>)]) -> Result<()> {
+        let start = Instant::now();
         let texts: Vec<&str> = lines.iter().filter_map(|&(_, text)| text).collect();
         for (word, term) in self.accepted(&texts)? {
             self.terms[word].insert(term);
@@ -365,6 +400,8 @@ impl BookRegex {
         for (id, _) in lines {
             self.open.remove(id);
         }
+        self.read.bytes += texts.iter().map(|text| text.len()).sum::<usize>();
+        self.read.time += start.elapsed();
         Ok(())
     }
 
@@ -414,6 +451,16 @@ impl BookRegex {
     /// Fails while a line is still wanted: its words would be missing.
     fn check_whole(&self) -> Result<()> {
         if self.lines.is_none() && self.open.is_empty() {
+            if crate::engine_timing() {
+                let read = &self.read;
+                eprintln!(
+                    "  [timing] book regex: {} lines wanted, {} bytes of text read in {:.1} ms, {} terms",
+                    read.wanted,
+                    read.bytes,
+                    read.time.as_secs_f64() * 1000.0,
+                    self.terms.iter().map(BTreeSet::len).sum::<usize>()
+                );
+            }
             return Ok(());
         }
         Err(Error::Unsupported(format!(

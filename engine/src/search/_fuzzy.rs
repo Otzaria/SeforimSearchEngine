@@ -340,6 +340,7 @@ impl HebrewFuzzyQuery {
             rank: Some(Arc::new(move |key: &[u8]| match dfa.distance(key) {
                 Distance::Exact(d) | Distance::AtLeast(d) => d as u32,
             })),
+            class: None,
         }
     }
 

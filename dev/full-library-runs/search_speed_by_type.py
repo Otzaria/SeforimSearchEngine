@@ -31,8 +31,9 @@ process's first search; then <runs> warm runs, reported as their median):
            and placements in one statement -> LocateBatch / LocatePairs -> the short rows' context:
            from the call until the page's rows are ready (kitveihakodesh/demo/TypeSpeedCommand.cs).
   engine   the Dart request (dumped by the Dart run) through the C ABI from Python: stages
-           engine-first (se_search_stream + pull to the page + copy hits), text (Python sqlite, one
-           query), locate; rest = the stream to its end (total). For profiling only.
+           engine-first (for regex words in one book the step that finds their terms first,
+           se_book_regex_* with the book's texts, also apart as book_ms; se_search_stream + pull to the
+           page + copy hits), text (Python sqlite, one query), locate; rest = the stream to its end (total). For profiling only.
   Otzaria  one search_and_count call with limit = page (page + exact total with snippets), page
            cache cleared before every run.
 Writes <out>/typespeed.json, <out>/typespeed-report.md and per query logs <out>/q-<id>-<host>.log.
@@ -50,6 +51,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BUDGET_MS = 100.0
+# the lines a host reads for a book's regex words: the first batch, then each further one (Dart's
+# _readHere and _maxTextsRead)
+FIRST_TEXTS, MORE_TEXTS = 350, 1000
 
 
 def median(v):
@@ -95,9 +99,57 @@ def engine_one(lib, index, db, req_file, runs, page):
     d.se_search_count.restype = C.c_void_p
     d.se_search_count.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t, C.c_void_p]
     d.se_string_free.argtypes = [C.c_void_p]
+    # the step before a search with regex words in one book (as the hosts: Dart's _bookRegexes)
+    # (a baseline engine from before ABI 99 has no such step)
+    has_book_step = hasattr(d, "se_book_regex_open")
+    if has_book_step:
+        d.se_book_regex_open.restype = C.c_void_p
+        d.se_book_regex_open.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t, C.c_void_p]
+        d.se_book_regex_wanted.restype = C.c_int64
+        d.se_book_regex_wanted.argtypes = [C.c_void_p, C.POINTER(C.c_uint64), C.c_size_t]
+        d.se_book_regex_add_texts.restype = C.c_int32
+        d.se_book_regex_add_texts.argtypes = [C.c_void_p, C.POINTER(C.c_uint64), C.POINTER(C.c_char_p),
+                                              C.POINTER(C.c_size_t), C.c_size_t]
+        d.se_book_regex_request.restype = C.c_void_p; d.se_book_regex_request.argtypes = [C.c_void_p]
+        d.se_book_regex_free.argtypes = [C.c_void_p]
 
     def err():
         return (d.se_last_error() or b"").decode("utf-8", "replace").encode("ascii", "replace").decode()
+
+    def book_step(js):
+        """The request with the terms its regex words have in the one book, and the lines read for
+        them; (js, None) when there is nothing to find out."""
+        if not has_book_step:
+            return js, None
+        book = d.se_book_regex_open(ix, js, len(js), None)
+        if not book:
+            if d.se_last_error():
+                raise RuntimeError(err())
+            return js, None
+        try:
+            read, most = 0, FIRST_TEXTS
+            while True:
+                ids = (C.c_uint64 * most)()
+                n = d.se_book_regex_wanted(book, ids, most)
+                if n < 0:
+                    raise RuntimeError(err())
+                if n == 0:
+                    break
+                # (a missing line: a null text)
+                rows = [None if p is None else p.encode("utf-8") for p in texts.get_many(list(ids[:n]))]
+                ptrs = (C.c_char_p * n)(*rows)
+                lens = (C.c_size_t * n)(*[len(p or b"") for p in rows])
+                if d.se_book_regex_add_texts(book, ids, ptrs, lens, n) != 0:
+                    raise RuntimeError(err())
+                read, most = read + n, MORE_TEXTS
+            p = d.se_book_regex_request(book)
+            if not p:
+                raise RuntimeError(err())
+            filled = C.string_at(p)
+            d.se_string_free(p)
+            return filled, read
+        finally:
+            d.se_book_regex_free(book)
 
     t0 = time.perf_counter()
     ix = d.se_index_open(index.encode(), len(index.encode()))
@@ -113,7 +165,12 @@ def engine_one(lib, index, db, req_file, runs, page):
     matches_wanted = os.environ.get("SEFORIM_ENGINE_TIMING") == "1" and json.loads(js).get("line_regex")
     for r in range(runs + 1):
         a = time.perf_counter()
-        s = d.se_search_stream(ix, js, len(js), None)
+        try:
+            asked, book_lines = book_step(js)
+        except RuntimeError as e:
+            print(json.dumps({"run": r, "error": str(e)})); return 1
+        a2 = time.perf_counter()
+        s = d.se_search_stream(ix, asked, len(asked), None)
         if not s:
             print(json.dumps({"run": r, "error": err()})); return 1
         rc = d.se_search_stream_pull(s, page, -1)
@@ -159,7 +216,7 @@ def engine_one(lib, index, db, req_file, runs, page):
             extra = {"candidates": hits, "matches": matched}
         d.se_search_close(s)
         g = time.perf_counter()
-        cp = d.se_search_count(ix, js, len(js), None)
+        cp = d.se_search_count(ix, asked, len(asked), None)
         h = time.perf_counter()
         if cp:
             counted = json.loads(C.string_at(cp).decode("utf-8"))
@@ -168,6 +225,8 @@ def engine_one(lib, index, db, req_file, runs, page):
         else:
             extra["count_error"] = err()
         ms = lambda x, y: (y - x) * 1000
+        if book_lines is not None:
+            extra.update({"book_ms": ms(a, a2), "book_lines": book_lines})
         print(json.dumps({"run": r, "hits": hits, "page": k, "engine_first_ms": ms(a, b), "text_ms": ms(b, c),
                           "locate_ms": ms(c, e), "first_ms": ms(a, e), "rest_ms": ms(e, f), "total_ms": ms(a, f), **extra}),
               flush=True)

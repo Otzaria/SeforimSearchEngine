@@ -405,6 +405,14 @@ impl<'a> SegmentReading<'a> {
             left = read(&mut hits, docs, from, end, &mut places);
             CancelToken::check(cancel)?;
             places.looks.set(None);
+            if let Some(board) = board.filter(|_| crate::engine_timing()) {
+                eprintln!(
+                    "  [timing] ranked scan, one thread: docs {from}..{left} of {}, {} hits read, {} places at the best score",
+                    segment.reader.max_doc(),
+                    places.gate.visited,
+                    board.at_best()
+                );
+            }
         }
         let is_known = places.known.is_some();
         let (before, until) = places.take_known(start, left);
@@ -442,6 +450,14 @@ impl<'a> SegmentReading<'a> {
             }
         }
         CancelToken::check(cancel)?;
+        if crate::engine_timing() {
+            eprintln!(
+                "  [timing] ranked scan: {} parts started, {} hits read by this one, {} by all that ended",
+                ranges.len(),
+                places.gate.visited,
+                places.gate.all_visited.load(Ordering::Relaxed)
+            );
+        }
         self.last = Some((hits, TERMINATED));
         read_parts.insert(0, places.take_known(left, TERMINATED));
         // the parts one after the other, as far as nothing is missing between them
@@ -592,6 +608,15 @@ impl Board {
         let is_enough =
             taken.found >= self.size * FOUND_PER_PLACE || last.rank.score() == self.best;
         is_enough.then_some(*last)
+    }
+
+    /// The places taken by hits that score the most there is (for the timing line).
+    fn at_best(&self) -> usize {
+        let taken = self.taken();
+        let places = taken.places.iter();
+        places
+            .filter(|place| place.rank.score() == self.best)
+            .count()
     }
 
     /// Takes `place` if it is one of the first. Returns the bar.

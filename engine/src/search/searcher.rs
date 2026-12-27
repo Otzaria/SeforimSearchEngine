@@ -5411,6 +5411,7 @@ pub(crate) fn produce(
 ) {
     let timing = crate::engine_timing();
     let t = Instant::now();
+    let postings = tantivy::query::TermLists::postings_read();
     // a filter opens every matched term's postings for each chunk: one first chunk then
     let mut chunk = if filter.is_none() && source.reads_in_parts() { FIRST_PART } else { FIRST_CHUNK };
     // the candidates asked of the source so far
@@ -5489,7 +5490,8 @@ pub(crate) fn produce(
     }
     if timing {
         eprintln!(
-            "  [timing] stream: {candidates} candidates, {kept} hits, {:.1} ms",
+            "  [timing] stream: {candidates} candidates, {kept} hits, {} postings read, {:.1} ms",
+            tantivy::query::TermLists::postings_read() - postings,
             t.elapsed().as_secs_f64() * 1000.0
         );
     }

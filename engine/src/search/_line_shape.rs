@@ -815,8 +815,54 @@ pub struct ShapeQuery {
     pub cancel: Option<CancelToken>,
 }
 
-/// Index terms (their bytes), shared by the conditions that name the same ones.
-pub type Terms = std::sync::Arc<std::collections::BTreeSet<Vec<u8>>>;
+/// Index terms (their bytes), each with its info in every segment that has it, as the walk that found
+/// them read it: they are not looked up again. Shared by the conditions that name the same ones.
+pub type Terms = std::sync::Arc<std::collections::BTreeMap<Vec<u8>, SegmentInfos>>;
+
+/// A term's info in each segment that has it.
+pub type SegmentInfos = Vec<(tantivy::index::SegmentId, TermInfo)>;
+
+/// Those of `terms` that `searcher`'s segments have, looked up in their dictionaries.
+#[doc(hidden)]
+pub fn look_up(
+    searcher: &tantivy::Searcher,
+    field: tantivy::schema::Field,
+    terms: impl IntoIterator<Item = Vec<u8>>,
+) -> tantivy::Result<std::collections::BTreeMap<Vec<u8>, SegmentInfos>> {
+    let mut segments = Vec::new();
+    for segment in searcher.segment_readers() {
+        segments.push((segment.segment_id(), segment.inverted_index(field)?));
+    }
+    let mut found = std::collections::BTreeMap::new();
+    let mut looked_up = 0;
+    for term in terms {
+        let mut infos = Vec::new();
+        for (id, inverted) in &segments {
+            looked_up += 1;
+            infos.extend(inverted.terms().get(&term)?.map(|info| (*id, info)));
+        }
+        if !infos.is_empty() {
+            found.insert(term, infos);
+        }
+    }
+    LOOKED_UP.fetch_add(looked_up, Ordering::Relaxed);
+    Ok(found)
+}
+
+static LOOKED_UP: AtomicU64 = AtomicU64::new(0);
+
+/// The dictionary lookups of line regexes' terms so far in this process ([`look_up`]), for tests and
+/// timing.
+#[doc(hidden)]
+pub fn terms_looked_up() -> u64 {
+    LOOKED_UP.load(Ordering::Relaxed)
+}
+
+/// The infos of `terms` in `segment`.
+pub(crate) fn infos_in(terms: &Terms, segment: &tantivy::SegmentReader) -> Vec<TermInfo> {
+    let id = segment.segment_id();
+    terms.values().flatten().filter(|(own, _)| *own == id).map(|(_, info)| info.clone()).collect()
+}
 
 impl tantivy::query::Query for ShapeQuery {
     fn weight(&self, _: tantivy::query::EnableScoring<'_>) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
@@ -853,10 +899,7 @@ impl ShapeQuery {
         let own = self.own_terms();
         let mut words = Vec::with_capacity(own.len());
         for terms in own.into_iter().map(|i| &self.terms[i]) {
-            let mut infos = Vec::with_capacity(terms.len());
-            for t in terms.iter() {
-                infos.extend(inverted.terms().get(t)?);
-            }
+            let infos = infos_in(terms, reader);
             if infos.is_empty() {
                 return Ok(None);
             }
