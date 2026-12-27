@@ -937,7 +937,7 @@ fn the_letters_hash_keys_letters_only() {
     assert_ne!(a, letters_hash("שמע שמע שמע מאימתי קורא"));
     assert_eq!(letters_hash("שמע ישראל"), 0);
     // a line's notes, its text's further parts, are not of its key
-    let noted = seforim_engine::tokenizer::join_parts("שמע שמע שמע מאימתי קורין", &["הערה ראשונה", "שניה"]);
+    let noted = seforim_engine::join_parts("שמע שמע שמע מאימתי קורין", &["הערה ראשונה", "שניה"]);
     assert_eq!(a, letters_hash(&noted));
 }
 
