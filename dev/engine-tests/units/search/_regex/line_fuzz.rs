@@ -381,7 +381,7 @@ fn line_regex_candidates_hold_every_match_with_words_dropped() {
         return;
     }
     let (patterns, lines) = sizes();
-    seforim_engine::search::_regex::line::set_word_bounds_for_tests(3, 40);
+    seforim_engine::search::_regex::line::library::set_word_bounds_for_tests(3, 40);
     fuzz(0x5555_AAAA_3333_CCCC, IndexOptions { positions: true, keep_marks: false }, 1, true, patterns, lines);
     fuzz(0x7777_1111_9999_EEEE, IndexOptions { positions: true, keep_marks: false }, 2, false, patterns, lines);
     fuzz_on(0x3333_BBBB_7777_DDDD, IndexOptions { positions: true, keep_marks: false }, true, 1, true, patterns, lines);
@@ -507,7 +507,7 @@ fn line_regex_without_a_cap_reads_a_rare_word_of_many_terms() {
         assert!(status.success(), "the check in its own process failed");
         return;
     }
-    seforim_engine::search::_regex::line::set_word_bounds_for_tests(3, 40);
+    seforim_engine::search::_regex::line::library::set_word_bounds_for_tests(3, 40);
     let (found, truncated) = candidates(&index, pattern, 0);
     assert_eq!((found.len(), truncated), (10, false));
 }
@@ -560,7 +560,7 @@ fn line_regex_words_take_the_expansion_cap() {
         let (found, truncated) = candidates(&index, pattern, 5);
         assert_eq!((found, truncated), ([100, 103, 105, 108, 111, 113].into(), true), "segments {segments}");
         let declining = SearchOptions { max_expanded_terms: 5, decline_over_cap: true, ..regex(pattern) };
-        let declined = index.search_options(&declining, None).unwrap();
+        let declined = index.search_options(&declining).unwrap();
         assert!(declined.declined() && declined.hits.is_empty(), "segments {segments}");
         for cap in [0, DEFAULT_MAX_EXPANDED_TERMS] {
             let (found, truncated) = candidates(&index, pattern, cap);
