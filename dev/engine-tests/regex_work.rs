@@ -183,7 +183,7 @@ fn postings_of(index: &LineIndex, query: &ShapeQuery, read: impl FnOnce(&mut dyn
 fn a_cancel_ends_it(index: &LineIndex, lines: usize) {
     let to_the_end = |scorer: &mut dyn Scorer| while scorer.advance() != TERMINATED {};
     // no line has a form after אמר: the first hit is looked for to the segment's end
-    let nothing = "/אמר [א-י][א-י]ש/";
+    let nothing = "/אמר[ ,]+[א-י][א-י]ש/";
     let running = CancelToken::new();
     let query = before_a_form(index, nothing, "אמר", &running);
     let whole = postings_of(index, &query, |scorer| assert_eq!(scorer.doc(), TERMINATED));
@@ -195,7 +195,7 @@ fn a_cancel_ends_it(index: &LineIndex, lines: usize) {
     assert!(ended * 4 < whole, "{ended} of {whole}");
 
     // cancelled after the first hit
-    let four = "/פרק [א-י][א-י]ש/";
+    let four = "/פרק[ ,]+[א-י][א-י]ש/";
     let query = before_a_form(index, four, "פרק", &running);
     let whole = postings_of(index, &query, to_the_end);
     let token = CancelToken::new();
@@ -242,7 +242,7 @@ fn groups_look_for_the_first_hit_once(index: &LineIndex, lines: usize) {
     let books = lines.div_ceil(BOOK) as u64;
     let search = |order: ResultsOrder| {
         let request = SearchRequest {
-            line_regex: Some("/אמר [א-י][א-י]ש/".into()),
+            line_regex: Some("/אמר[ ,]+[א-י][א-י]ש/".into()),
             order,
             book_generations: (1..=books).map(|book| (book, book as u32)).collect(),
             ..Default::default()
