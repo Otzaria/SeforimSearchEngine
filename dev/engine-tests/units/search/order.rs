@@ -211,6 +211,70 @@ fn relevance_params_default_and_changed() {
     assert_eq!((b.tiers, b.fuzzy_lexical, b.fuzzy_exact), ([1.0, 2.0, 3.0, 4.0], 5.0, FUZZY_BOOST_EXACT));
 }
 
+/// JSON's 1e39 is infinity in 32 bits: such parameters are refused, not scored with.
+#[test]
+fn relevance_params_that_are_not_finite_are_refused() {
+    let (_d, index) = build(IndexOptions::default(), &[(1, A), (1, B)]);
+    let search = |json: &str| {
+        let o: SearchOptions = serde_json::from_str(json).unwrap();
+        index.search_options(&o).map(|r| r.hits.len())
+    };
+    let with = |params: &str| format!(r#"{{"terms":[{{"text":"{A}"}}],"order":"relevance","relevance_params":{params}}}"#);
+    assert_eq!(search(&with(r#"{"fuzzy_exact":1e38}"#)).unwrap(), 1);
+    for params in [
+        r#"{"tier_boosts":[1000,1e39,10,1]}"#,
+        r#"{"fuzzy_exact":1e39}"#,
+        r#"{"fuzzy_exact_bm25":-1e39}"#,
+        r#"{"fuzzy_lexical":1e39}"#,
+        r#"{"fuzzy_edit":1e39}"#,
+        r#"{"fuzzy_phrase":1e39}"#,
+        r#"{"typed_phrase":1e39}"#,
+    ] {
+        let error = search(&with(params)).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)), "{params}: {error}");
+    }
+}
+
+/// A search the filters leave no hit reports no cap that only the collecting of the scores' terms
+/// would reach: here the phrase's second word, which no segment's scorer walks (none has the first).
+#[test]
+fn a_cap_is_not_reported_for_scores_of_no_hit() {
+    let forms = ['\u{05D1}', '\u{05D2}', '\u{05D3}', '\u{05D6}', '\u{05D7}'].map(|c| format!("{X}{c}"));
+    let dir = tempfile::tempdir().unwrap();
+    let index = LineIndex::create_sample(dir.path(), IndexOptions::default()).unwrap();
+    let mut w = index.writer(50_000_000, 1).unwrap();
+    let mut add = |id: u64, book_id: u64, text: &str| {
+        w.add(&LineDoc { line_id: 100 + id, position: id, book_id, text: text.into(), scope_key: None, no_cross: false, extra: Vec::new() })
+            .unwrap();
+    };
+    add(0, 2, A);
+    for (id, form) in (1..).zip(&forms) {
+        add(id, 1, form);
+    }
+    w.commit(None).unwrap();
+    w.add(&LineDoc { line_id: 110, position: 10, book_id: 1, text: B.into(), scope_key: None, no_cross: false, extra: Vec::new() })
+        .unwrap();
+    w.commit(None).unwrap();
+    assert_eq!(index.reader().unwrap().searcher().segment_readers().len(), 2);
+
+    let wildcard = GroupSpec::Wildcard { pattern: format!("{X}*"), ignore_quotes: false };
+    let request = |books: Option<Vec<u64>>, decline_over_cap: bool| SearchRequest {
+        phrase_alternatives: vec![vec![word(Y), wildcard.clone()]],
+        max_expanded_terms: 3,
+        books,
+        decline_over_cap,
+        ..relevance(vec![word(A)])
+    };
+    // with a hit the words are collected for its score
+    let all = index.search(&request(None, false)).unwrap();
+    assert_eq!((ids(&all), all.truncated()), (vec![0], true));
+    // the only line is in another book
+    for decline_over_cap in [false, true] {
+        let none = index.search(&request(Some(vec![1]), decline_over_cap)).unwrap();
+        assert_eq!((ids(&none), none.truncated(), none.info().declined), (vec![], false, false));
+    }
+}
+
 #[test]
 fn fuzzy_params_change_the_floors() {
     let shalom = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";

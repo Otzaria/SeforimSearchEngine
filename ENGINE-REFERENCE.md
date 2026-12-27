@@ -227,7 +227,7 @@ whose constants are host parameters: search option `relevance_params` (Rust
 `relevance::RelevanceParams`, Dart `RelevanceParams`; not in C#, which has no relevance order)
 with `tier_boosts` (four values, default 1000 / 100 / 10 / 1), `fuzzy_exact` (1000),
 `fuzzy_exact_bm25` (1), `fuzzy_lexical` (30), `fuzzy_edit` (1), `fuzzy_phrase` (2000), each
-optional: unset = the previous ranking exactly. The per-group rank was already the host's
+optional: unset = the previous ranking exactly (a value that is not a finite 32-bit number is refused). The per-group rank was already the host's
 (`base_books`, `book_generations`).
 Stage 9 (no ABI change): cleanup. `schema::sample_line_spec` holds no app columns, two
 unused imports gone, core doc comments keep Otzaria only where they cite a ported algorithm.
@@ -1819,13 +1819,19 @@ way: every query, collector and statistic sees one index with more segments.
     scored as the query's scorers find them, clause by clause, by the tantivy fork's
     `PrunedScan` (`query/pruned_scan.rs`). Each clause (`order.rs`, `PartKind`) knows
     the most it can add. Once 1,024 places are taken, only the lines of the clauses
-    that can still beat the last place are looked at, the filters and the clauses that
+    that can still beat the last place are looked at (or the query's own, where it holds
+    fewer), the filters and the clauses that
     read positions come last, and a line is given up as soon as the rest can't reach a
-    place. The base books are read first, then the others; the segments (attached
-    indexes too) and the threads share the places. A segment is read on one thread for
+    place. The segments (attached indexes too) are read one after the other, those with the
+    most lines of base books first, in each the base books and then the others; they and the
+    threads share the places. A segment's posting lists, the query's and the score's, are
+    opened when its scan starts, not at all when its best score could take no place, and freed
+    when it ends, so nothing of them is held while the host has only the first places; the
+    next scan opens them again. A segment is read on one thread for
     its first 16,384 docs looked at (most scans end there), then in parts by what is
     left to read (`parts_worth`). The score only sets the order: when the host goes
     past those places (or asks the total), one more scan with a place for every hit
+    (the only one for the blocking `search`, which takes every hit)
     gives all of them, scored by the same clauses, and then the cross-line pairs, which
     come after every in-line hit. Fewer than 1,024 in-line hits: the first scan had them
     all, no second one. A clause every hit of the main query holds (a word's all matched
@@ -2718,7 +2724,8 @@ stay available):
 - A collected or counted segment, and a word read for the section scope, is split over the search
   pool by the docs of the clause that drives the scorer (its `cost`: of an AND the rarest word's
   postings), at least 32K a part and at most 2 parts a thread (`searcher.rs`, `parts_worth`): each
-  part has its own cursor per word, and building its scorer reads up to the query's first hit.
+  part has its own cursor per word, and building its scorer reads up to the query's first hit
+  (`read_to_first`; not a word's or a union's, whose postings start there).
   A search with scores scores its hits in ranges of at least 8K (`order.rs`, `scored_in_ranges`).
 - Memory of a search that expands words (issue #75): every range of a segment reads with
   its own cursors over posting lists opened once per word and segment (`TermLists`), in the

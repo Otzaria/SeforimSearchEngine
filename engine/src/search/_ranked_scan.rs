@@ -6,6 +6,10 @@
 //! - [`RankedScan::every_hit`]: the same scan with a place for every hit, for the complete order
 //!   ([`CompleteOrder`]): run once, when a reader goes past the first places.
 //!
+//! Both read the segments one after the other: a segment's posting lists, the search's and the
+//! score's, are opened when its scan starts and freed when it ends. Between the two scans none is
+//! held.
+//!
 //! The order is [`order::rank_key`]'s, then the catalog position, then the doc order. What a clause
 //! scores is in [`crate::search::order`]. Every segment sorts its docs by position
 //! (`crate::index::schema`): of docs that score the same, a segment's first comes first.
@@ -21,12 +25,12 @@ use tantivy::fastfield::AliveBitSet;
 use tantivy::query::{FirstPlaces, PrunedScan, Scorer, TieredScore, Weight};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED};
 
-use crate::search::order::{self, LazyOrder, RankScore, ScoreParts, ScorePlan};
+use crate::search::order::{self, LazyOrder, RankScore, ScoreParts, ScorePlan, ScoreSpecs};
 use crate::search::searcher::pool::search_pool;
 use crate::search::searcher::streamed_hits::{Batch, CrossRun, Source};
 use crate::search::searcher::{
-    parts_worth, scan_parts, CancelToken, HitScope, OrderGroups, PlacedCollector, PlacedHit,
-    PlacedSegmentCollector, SegmentRanges,
+    parts_worth, read_to_first, scan_parts, CancelToken, HitScope, OrderGroup, OrderGroups,
+    PlacedCollector, PlacedHit, PlacedSegmentCollector, SegmentRanges,
 };
 use crate::Result;
 
@@ -39,22 +43,35 @@ type DocRanges = Vec<(DocId, DocId)>;
 /// have to read then.
 const LOOKS_ON_ONE_THREAD: u32 = 16;
 
-/// A segment with a hit, and what its scans share.
+/// A segment with a hit.
 struct Segment {
     ord: u32,
     reader: SegmentReader,
     /// The first doc read.
     start: DocId,
-    /// The search's first hit in the segment, and the docs its scorer reads.
+    /// The search's first hit in the segment, the docs its scorer reads, and how many of them
+    /// building one reads.
     first_hit: DocId,
     cost: u64,
-    /// The scorer the walks ran in. It is not read: it holds the posting lists, which the scans'
-    /// scorers share.
+    to_first: u64,
+    /// The scorer the walks ran in, until the segment's first scan ([`RankedScan::open`]).
+    walked: Mutex<Option<Box<dyn Scorer>>>,
+}
+
+/// The posting lists of a segment, which its scans share.
+struct Opened {
+    /// The search's: a scorer that is not read holds them.
     _held: Mutex<Box<dyn Scorer>>,
+    /// The score's.
     parts: ScoreParts,
 }
 
 impl Segment {
+    fn walked(&self) -> Option<Box<dyn Scorer>> {
+        let mut walked = self.walked.lock().unwrap_or_else(PoisonError::into_inner);
+        walked.take()
+    }
+
     /// The docs to read of `ranges` (None: of all).
     fn docs(&self, ranges: &Option<DocRanges>) -> DocRanges {
         match ranges {
@@ -72,7 +89,7 @@ impl Segment {
             .map(|&(first, last)| u64::from(last - first.max(from)) + 1)
             .sum();
         let threads = search_pool().current_num_threads();
-        let parts = parts_worth(cost, self.first_hit, left, max_doc, threads);
+        let parts = parts_worth(cost, self.to_first, left, max_doc, threads);
         scan_parts(from, max_doc, Some(docs.as_slice()), parts)
             .into_iter()
             .filter_map(|(_, _, part)| part)
@@ -122,16 +139,17 @@ fn line_docs(hits: &[PlacedHit], docs: &[(u32, DocId)]) -> Vec<(u64, u32, DocId)
         .collect()
 }
 
-/// A search's scorers with the score's clauses, in every segment with a hit.
+/// A search and its score, over every segment with a hit.
 pub(crate) struct RankedScan {
     weight: Arc<dyn Weight>,
+    specs: ScoreSpecs,
     collector: PlacedCollector,
     segments: Vec<Segment>,
 }
 
 impl RankedScan {
     /// `scorers`: each segment's, just built, and the first doc read there. Also the words of the
-    /// adjacency boost left to the texts ([`order::score_parts`]).
+    /// adjacency boost left to the texts ([`ScoreSpecs::new`]).
     #[allow(clippy::type_complexity)]
     pub(crate) fn new(
         weight: Arc<dyn Weight>,
@@ -139,38 +157,47 @@ impl RankedScan {
         collector: PlacedCollector,
         scorers: Vec<(Box<dyn Scorer>, DocId)>,
         plan: &ScorePlan<'_>,
-        cancel: Option<&CancelToken>,
     ) -> Result<(RankedScan, Option<Vec<Vec<String>>>)> {
-        let mut found = Vec::with_capacity(scorers.len());
+        let (specs, text_phrase) = ScoreSpecs::new(searcher, plan)?;
+        let mut segments = Vec::with_capacity(scorers.len());
         for (ord, (scorer, start)) in (0u32..).zip(scorers) {
-            let max_doc = searcher.segment_reader(ord).max_doc();
-            if scorer.doc() != TERMINATED && start < max_doc {
-                found.push((ord, scorer, start));
+            let reader = searcher.segment_reader(ord).clone();
+            if scorer.doc() != TERMINATED && start < reader.max_doc() {
+                segments.push(Segment {
+                    ord,
+                    start,
+                    first_hit: scorer.doc(),
+                    cost: scorer.cost(),
+                    to_first: read_to_first(scorer.as_ref(), reader.max_doc()),
+                    reader,
+                    walked: Mutex::new(Some(scorer)),
+                });
             }
         }
-        let ords: Vec<u32> = found.iter().map(|&(ord, ..)| ord).collect();
-        let (parts, text_phrase) = order::score_parts(searcher, plan, &ords, cancel)?;
-        let segments = found.into_iter().zip(parts);
-        let segments = segments.map(|((ord, scorer, start), parts)| Segment {
-            ord,
-            reader: searcher.segment_reader(ord).clone(),
-            start,
-            first_hit: scorer.doc(),
-            cost: scorer.cost(),
-            _held: Mutex::new(scorer),
-            parts,
-        });
         let scan = RankedScan {
             weight,
+            specs,
             collector,
-            segments: segments.collect(),
+            segments,
         };
         Ok((scan, text_phrase))
     }
 
-    fn scan(&self, segment: &Segment) -> Result<PrunedScan> {
+    /// The posting lists of `segment`, the walks' scorer's where it is still there.
+    fn open(&self, segment: &Segment) -> Result<Opened> {
+        let held = match segment.walked() {
+            Some(scorer) => scorer,
+            None => search_pool().install(|| self.weight.scorer(&segment.reader, 1.0))?,
+        };
+        Ok(Opened {
+            _held: Mutex::new(held),
+            parts: self.specs.open(&segment.reader)?,
+        })
+    }
+
+    fn scan(&self, segment: &Segment, opened: &Opened) -> Result<PrunedScan> {
         let hits = self.weight.scorer(&segment.reader, 1.0)?;
-        segment.parts.scan(&segment.reader, hits)
+        opened.parts.scan(&segment.reader, hits)
     }
 
     /// The columns and filters of a segment's hits (`scope`: the books and positions).
@@ -216,58 +243,104 @@ impl RankedScan {
             size,
             places: Mutex::default(),
         };
-        // (a group's place among them stands for its base books: it is the same for its hits)
-        for (at, group) in groups.iter().enumerate() {
-            for segment in &self.segments {
-                let docs = segment.docs(&group.ranges[segment.ord as usize]);
-                if docs.is_empty() {
-                    continue;
-                }
-                let candidates = |looks: Option<u32>| -> Result<Candidates<'_>> {
-                    let candidates = Candidates {
-                        board: &board,
-                        bar: Cell::new(None),
-                        base_book: at == 0,
-                        ord: segment.ord,
-                        max_doc: segment.reader.max_doc(),
-                        gate: self.gate(segment, &group.scan, cancel)?,
-                        looks: Cell::new(looks),
-                    };
-                    candidates.look();
-                    Ok(candidates)
-                };
-                let mut scan = search_pool().install(|| self.scan(segment))?;
-                let mut places = candidates(Some(LOOKS_ON_ONE_THREAD))?;
-                let left = read(&mut scan, &docs, segment.start, &mut places);
+        // the segments with the most docs of base books first: once these take the places, the rest
+        // is passed over
+        let mut segments: Vec<&Segment> = self.segments.iter().collect();
+        segments.sort_by_cached_key(|segment| {
+            let docs = groups
+                .front()
+                .map(|group| segment.docs(&group.ranges[segment.ord as usize]));
+            let docs = docs.iter().flatten().map(|&(first, last)| last - first);
+            std::cmp::Reverse(docs.map(u64::from).sum::<u64>())
+        });
+        for segment in segments {
+            let mut opened = None;
+            for (at, group) in groups.iter().enumerate() {
                 CancelToken::check(cancel)?;
-                if left == TERMINATED {
-                    continue;
-                }
-                places.looks.set(None);
-                let cost = scan.cost(left, &places);
-                let parts = segment.in_parts(&docs, left, cost);
-                // the scan so far goes on with the first part
-                let Some((first, others)) = parts.split_first() else {
-                    continue;
-                };
-                let mut go_on = || {
-                    read(&mut scan, first, left, &mut places);
-                };
-                if others.is_empty() {
-                    go_on();
-                } else {
-                    let part = |docs: &DocRanges| -> Result<()> {
-                        let mut places = candidates(None)?;
-                        read(&mut self.scan(segment)?, docs, 0, &mut places);
-                        Ok(())
-                    };
-                    let others = || others.par_iter().try_for_each(part);
-                    search_pool().install(|| rayon::join(go_on, others)).1?;
-                }
-                CancelToken::check(cancel)?;
+                self.first_of_group(&board, segment, group, at == 0, &mut opened, cancel)?;
             }
+            // (never opened: no hit of it takes a place)
+            drop(segment.walked());
         }
         self.placed(board)
+    }
+
+    /// Offers `board` the hits of `group` in `segment`, whose posting lists are `opened` for the
+    /// first group with a hit that may take a place.
+    fn first_of_group(
+        &self,
+        board: &Board,
+        segment: &Segment,
+        group: &OrderGroup,
+        base_books: bool,
+        opened: &mut Option<Opened>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        let docs = segment.docs(&group.ranges[segment.ord as usize]);
+        let from = segment.start.max(segment.first_hit);
+        let Some(first) = docs.iter().find(|&&(_, last)| last >= from) else {
+            return Ok(());
+        };
+        let from = first.0.max(from);
+        // the best its hits could score: the columns are not opened for less than the last place
+        // (a group's place among them stands for its base books: it is the same for its hits)
+        let bound = self.specs.bound();
+        let bar = board.bar(&board.places());
+        if bar.is_some_and(|bar| order::rank_key(in_line(bound), base_books) > bar.rank) {
+            return Ok(());
+        }
+        let candidates = |looks: Option<u32>| -> Result<Candidates<'_>> {
+            let candidates = Candidates {
+                board,
+                bar: Cell::new(None),
+                base_book: base_books,
+                ord: segment.ord,
+                max_doc: segment.reader.max_doc(),
+                gate: self.gate(segment, &group.scan, cancel)?,
+                looks: Cell::new(looks),
+            };
+            candidates.look();
+            Ok(candidates)
+        };
+        let mut places = candidates(Some(LOOKS_ON_ONE_THREAD))?;
+        // (the same score, but a later position)
+        if !places.admits(from, bound) {
+            return Ok(());
+        }
+        if opened.is_none() {
+            *opened = Some(self.open(segment)?);
+        }
+        let Some(opened) = opened.as_ref() else {
+            return Ok(());
+        };
+        let mut scan = search_pool().install(|| self.scan(segment, opened))?;
+        let left = read(&mut scan, &docs, from, &mut places);
+        CancelToken::check(cancel)?;
+        if left == TERMINATED {
+            return Ok(());
+        }
+        places.looks.set(None);
+        let cost = scan.cost(left, &places);
+        let parts = segment.in_parts(&docs, left, cost);
+        // the scan so far goes on with the first part
+        let Some((first, others)) = parts.split_first() else {
+            return Ok(());
+        };
+        let mut go_on = || {
+            read(&mut scan, first, left, &mut places);
+        };
+        if others.is_empty() {
+            go_on();
+        } else {
+            let part = |docs: &DocRanges| -> Result<()> {
+                let mut places = candidates(None)?;
+                read(&mut self.scan(segment, opened)?, docs, 0, &mut places);
+                Ok(())
+            };
+            let others = || others.par_iter().try_for_each(part);
+            search_pool().install(|| rayon::join(go_on, others)).1?;
+        }
+        CancelToken::check(cancel)
     }
 
     /// The hits of the places on `board`.
@@ -304,12 +377,13 @@ impl RankedScan {
             CancelToken::check(cancel)?;
             let docs = segment.docs(&ranges[segment.ord as usize]);
             let from = segment.start.max(segment.first_hit);
+            let opened = self.open(segment)?;
             let part = |docs: &DocRanges| -> Result<(Vec<PlacedHit>, Vec<DocId>, Vec<RankScore>)> {
                 let mut every = EveryHit {
                     gate: self.gate(segment, &self.collector.scope, cancel)?,
                     scores: Vec::new(),
                 };
-                read(&mut self.scan(segment)?, docs, 0, &mut every);
+                read(&mut self.scan(segment, &opened)?, docs, 0, &mut every);
                 CancelToken::check(cancel)?;
                 let (hits, docs) = every.gate.filter.drain();
                 Ok((hits, docs, every.scores))
@@ -564,7 +638,7 @@ impl CompleteOrder {
             Some(hits) => hits.in_doc_order(),
             None => self.scan.every_hit(&self.ranges, cancel)?,
         };
-        // (its posting lists are not needed any more)
+        // (what its walks found is not needed any more)
         drop(self.scan);
         let mut needs_text = false;
         if let Some(open) = self.cross {

@@ -4180,11 +4180,50 @@ fn a_scan_is_split_by_the_docs_that_drive_it() {
     assert!((2..=4).contains(&some), "{some}");
     // a common word in few of its docs
     assert_eq!(parts_worth(3_000_000, 0, 50_000, MAX, 4), 1);
-    // the first hit in the middle: every part would read half the docs again
-    assert_eq!(parts_worth(3_000_000, MAX / 2, all / 2, MAX, 4), 1);
+    // the first hit in the middle: every part would read half the docs again, unless building a
+    // scorer reads none
+    assert_eq!(parts_worth(3_000_000, 1_500_000, all / 2, MAX, 4), 1);
+    assert_eq!(parts_worth(3_000_000, 0, all / 2, MAX, 4), 8);
     // a cost above the segment's docs (a phrase's) counts as all of them; an empty segment
     assert_eq!(parts_worth(u64::MAX, 0, all, MAX, 4), 8);
     assert_eq!(parts_worth(0, 0, 0, 0, 4), 1);
+}
+
+/// Building a scorer reads up to the first hit where it has to look for it, and nothing for a word
+/// or a union of words, whose postings start there.
+///
+/// Catches: a word whose lines are all in the second half of a segment read by one thread.
+#[test]
+fn a_words_scorer_reads_nothing_up_to_its_first_hit() {
+    use seforim_engine::search::searcher::read_to_first;
+    use tantivy::query::{BooleanQuery, EnableScoring, Query};
+    // A and C from the middle on, B in every line but the last
+    let text = |i: u64| match i {
+        0..500 => XB.to_string(),
+        999 => format!("{XA} {XC}"),
+        _ => format!("{XA} {XB} {XC}"),
+    };
+    let docs: Vec<LineDoc> = (0..1000).map(|i| xline(i, 1, &text(i), false)).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let index = build(dir.path(), IndexOptions { positions: true, keep_marks: false }, &docs);
+    let searcher = index.reader().unwrap().searcher();
+    let word = |word: &str| -> Box<dyn Query> {
+        let term = tantivy::Term::from_field_text(index.fields().text, word);
+        Box::new(tantivy::query::TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic))
+    };
+    let read = |query: Box<dyn Query>| {
+        let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher)).unwrap();
+        let mut read = 0;
+        for segment in searcher.segment_readers() {
+            let scorer = weight.scorer(segment, 1.0).unwrap();
+            read += read_to_first(scorer.as_ref(), segment.max_doc());
+        }
+        read
+    };
+    assert_eq!(searcher.segment_readers().len(), 1);
+    assert_eq!(read(word(XA)), 0);
+    assert_eq!(read(Box::new(BooleanQuery::union(vec![word(XA), word(XC)]))), 0);
+    assert!(read(Box::new(BooleanQuery::intersection(vec![word(XA), word(XB)]))) > 0);
 }
 
 /// An index with positions whose segment lost its positions file is refused

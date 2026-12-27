@@ -194,21 +194,37 @@ const SCAN_PART_MIN_DOCS: u64 = 32 * 1024;
 /// In how many parts a scan of `reads` docs of a segment is worth reading on `threads` threads (at
 /// most 2 each). What it costs follows the docs of the clause that drives the scorer (its `cost`:
 /// of an AND the rarest word's), not the segment's: they are taken to be spread evenly over it.
-/// `first`: the scorer's first hit. Building a scorer reads up to there, so every part does, and
-/// so does the scorer that holds the lists ([`held_lists`]). (Public for the tests.)
+/// `to_first`: the docs building a scorer reads ([`read_to_first`]): every part builds one, and so
+/// does what holds the lists ([`held_lists`]). (Public for the tests.)
 #[doc(hidden)]
-pub fn parts_worth(cost: u64, first: DocId, reads: u64, max_doc: DocId, threads: usize) -> usize {
-    let max_doc = u64::from(max_doc.max(1));
-    let driving = |docs: u64| cost.min(max_doc) * docs.min(max_doc) / max_doc;
-    let part = SCAN_PART_MIN_DOCS + 2 * driving(u64::from(first));
+pub fn parts_worth(cost: u64, to_first: u64, reads: u64, max_doc: DocId, threads: usize) -> usize {
+    let part = SCAN_PART_MIN_DOCS + 2 * to_first;
     let most = if threads > 1 { threads * 2 } else { 1 };
-    ((driving(reads) / part) as usize).clamp(1, most)
+    ((driving_docs(cost, reads, max_doc) / part) as usize).clamp(1, most)
+}
+
+/// The docs of a clause of `cost` docs in `docs` of a segment's.
+fn driving_docs(cost: u64, docs: u64, max_doc: DocId) -> u64 {
+    let max_doc = u64::from(max_doc.max(1));
+    cost.min(max_doc) * docs.min(max_doc) / max_doc
+}
+
+/// The docs of its driving clause that building `scorer`, which is at its first hit, read: up to
+/// there where it looks for it (an AND, a phrase), none where its postings start there (a word).
+/// (Public for the tests.)
+#[doc(hidden)]
+pub fn read_to_first(scorer: &dyn tantivy::query::Scorer, max_doc: DocId) -> u64 {
+    if scorer.reads_to_first() {
+        driving_docs(scorer.cost(), u64::from(scorer.doc()), max_doc)
+    } else {
+        0
+    }
 }
 
 /// [`parts_worth`] on the search pool, for a scorer just built.
 pub(crate) fn parts_for(scorer: &dyn tantivy::query::Scorer, reads: u64, max_doc: DocId) -> usize {
     let threads = crate::search::searcher::pool::search_pool().current_num_threads();
-    parts_worth(scorer.cost(), scorer.doc(), reads, max_doc, threads)
+    parts_worth(scorer.cost(), read_to_first(scorer, max_doc), reads, max_doc, threads)
 }
 
 /// The parts a segment's docs from `start` on are collected or counted in by `first`, a scorer just
@@ -1755,7 +1771,7 @@ impl LineIndex {
         request: &SearchRequest,
         cancel: Option<&CancelToken>,
     ) -> Result<streamed_hits::Source> {
-        let first = self.first_scorers(weight.as_ref(), searcher, request.after_position, cancel)?;
+        let first = self.first_scorers(weight.as_ref(), searcher, request.after_position, false, cancel)?;
         let (first, starts): (Vec<_>, Vec<DocId>) = first.into_iter().map(|(scorer, start)| (Some(scorer), start)).unzip();
         let scope = collector.scope.as_ref();
         let (groups, generations) = if request.order == ResultsOrder::Generation {
@@ -1769,13 +1785,15 @@ impl LineIndex {
     }
 
     /// Each segment's scorer, the walks run in it, and the first doc to read (`after`: the
-    /// request's `after_position`).
+    /// request's `after_position`). `skip_passed`: a segment whose docs are all before it is not
+    /// walked.
     #[allow(clippy::type_complexity)]
     fn first_scorers(
         &self,
         weight: &dyn tantivy::query::Weight,
         searcher: &tantivy::Searcher,
         after: Option<u64>,
+        skip_passed: bool,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<(Box<dyn tantivy::query::Scorer>, DocId)>> {
         let first = |segment: &SegmentReader| -> Result<(Box<dyn tantivy::query::Scorer>, DocId)> {
@@ -1784,10 +1802,50 @@ impl LineIndex {
                 Some(after) => self.first_doc_after(segment, after)?,
                 None => 0,
             };
+            if skip_passed && start > 0 && start >= segment.max_doc() {
+                return Ok((Box::new(tantivy::query::EmptyScorer), start));
+            }
             // on the search pool: a broad walk splits its dictionary walk there
             Ok((pool::search_pool().install(|| weight.scorer(segment, 1.0))?, start))
         };
         searcher.segment_readers().iter().map(first).collect()
+    }
+
+    /// Whether one of `scorers` ([`first_scorers`](Self::first_scorers)) has a hit in `ranges` that
+    /// `collector`'s filters keep. The docs the scorers pass up to it are no hits.
+    fn finds_a_hit(
+        searcher: &tantivy::Searcher,
+        collector: &PlacedCollector,
+        scorers: &mut [(Box<dyn tantivy::query::Scorer>, DocId)],
+        ranges: &SegmentRanges,
+        cancel: Option<&CancelToken>,
+    ) -> Result<bool> {
+        for (ord, (scorer, start)) in scorers.iter_mut().enumerate() {
+            if scorer.doc() == tantivy::TERMINATED {
+                continue;
+            }
+            let segment = searcher.segment_reader(ord as SegmentOrdinal);
+            let filter = collector.for_segment(ord as SegmentOrdinal, segment)?;
+            let every = [(0, segment.max_doc() - 1)];
+            for &(first, last) in ranges[ord].as_deref().unwrap_or(&every) {
+                let from = first.max(*start);
+                if scorer.doc() < from {
+                    scorer.seek(from);
+                }
+                let mut seen = 0u32;
+                while scorer.doc() <= last {
+                    if segment.alive_bitset().is_none_or(|alive| alive.is_alive(scorer.doc())) && filter.admits(scorer.doc()) {
+                        return Ok(true);
+                    }
+                    scorer.advance();
+                    seen = seen.wrapping_add(1);
+                    if seen % 4096 == 0 {
+                        CancelToken::check(cancel)?;
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The request's whole scope as one group: the catalog order.
@@ -2637,7 +2695,7 @@ impl LineIndex {
             return Err(Error::StaleResume);
         }
         let token = cancel.clone();
-        let mut result = self.search_unstamped(request, peers, cancel)?;
+        let mut result = self.search_unstamped(request, peers, true, cancel)?;
         result.order_stamp = stamp;
         result.set_max_hits(request.max_hits);
         // a streamed search (an index with positions) is complete on return
@@ -2673,7 +2731,7 @@ impl LineIndex {
             return Err(Error::StaleResume);
         }
         let token = cancel.clone();
-        let mut result = self.search_unstamped(request, peers, cancel)?;
+        let mut result = self.search_unstamped(request, peers, false, cancel)?;
         result.order_stamp = stamp;
         result.set_max_hits(request.max_hits);
         result.pull(1, None)?;
@@ -2828,7 +2886,14 @@ impl LineIndex {
         format!("{h:016x}")
     }
 
-    fn search_unstamped(&self, request: &SearchRequest, peers: &[Arc<LineIndex>], cancel: Option<CancelToken>) -> Result<SearchResult> {
+    /// `whole`: every hit is taken at once, so a relevance order has no first places of its own.
+    fn search_unstamped(
+        &self,
+        request: &SearchRequest,
+        peers: &[Arc<LineIndex>],
+        whole: bool,
+        cancel: Option<CancelToken>,
+    ) -> Result<SearchResult> {
         CancelToken::check(cancel.as_ref())?;
         if let Some(pattern) = &request.line_regex {
             // Otzaria's line kind: candidates the host's texts decide (`_regex::line::library`)
@@ -2951,6 +3016,9 @@ impl LineIndex {
         let mut relevance = request.order == ResultsOrder::Relevance;
         if request.with_scores && relevance {
             return Err(Error::Unsupported("with_scores is BM25; order \"relevance\" has its own scores: use one".into()));
+        }
+        if relevance {
+            request.relevance_params.check()?;
         }
         let bm25_scoring = request.with_scores;
         // The request groups the main sinks belong to, when not all of them
@@ -3517,7 +3585,7 @@ impl LineIndex {
         let mut ahead = None;
         if relevance {
             let t_scorer = std::time::Instant::now();
-            ahead = Some(self.first_scorers(weight.as_ref(), &searcher, request.after_position, cancel.as_ref())?);
+            ahead = Some(self.first_scorers(weight.as_ref(), &searcher, request.after_position, true, cancel.as_ref())?);
             if timing {
                 eprintln!("  [timing] scorers (postings read): {:.1} ms", t_scorer.elapsed().as_secs_f64() * 1000.0);
             }
@@ -3609,8 +3677,12 @@ impl LineIndex {
         // On the search pool: a broad walk splits its dictionary walk there.
         let pool = crate::search::searcher::pool::search_pool();
         let segments = searcher.segment_readers();
-        let found = !hits.is_empty() || ahead.iter().flatten().any(|(scorer, _)| scorer.doc() != tantivy::TERMINATED);
-        if cross || (found && (bm25_scoring || (relevance && segments.len() > 1))) {
+        let every_term = match &mut ahead {
+            _ if cross => true,
+            Some(scorers) => segments.len() > 1 && Self::finds_a_hit(&searcher, &collector, scorers, &read_docs, cancel.as_ref())?,
+            None => bm25_scoring && !hits.is_empty(),
+        };
+        if every_term {
             pool.install(|| segments.iter().try_for_each(|segment| weight.collect_matched_terms(segment)))?;
         }
         let mut truncated = watched.iter().any(|s| s.is_truncated());
@@ -4035,9 +4107,9 @@ impl LineIndex {
                 let source = Source::groups(scan, groups, Vec::new(), Some(score));
                 return Ok(self.stream_result(session, source, true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
             }
-            let (scan, text_phrase) = RankedScan::new(weight.clone(), &searcher, collector.clone(), scorers, &plan, cancel.as_ref())?;
+            let (scan, text_phrase) = RankedScan::new(weight.clone(), &searcher, collector.clone(), scorers, &plan)?;
             if timing {
-                eprintln!("  [timing] relevance score parts opened: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+                eprintln!("  [timing] relevance score parts: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
             }
             let order = CompleteOrder {
                 scan,
@@ -4050,7 +4122,7 @@ impl LineIndex {
             // in-line hit may also go on in the next line, its positions decide which: the cross-line
             // pass has to come first, and it needs every in-line hit.)
             let mut in_line = None;
-            if stream && !(cross && session.count_needs_text) {
+            if stream && !whole && !(cross && session.count_needs_text) {
                 let first = order.scan.first_places(&groups, FIRST_CHUNK, cancel.as_ref())?;
                 if timing {
                     eprintln!("  [timing] relevance first {} places: {:.1} ms", first.hits.len(), t.elapsed().as_secs_f64() * 1000.0);
@@ -4070,7 +4142,7 @@ impl LineIndex {
                 // (fewer than that: every in-line hit)
                 in_line = Some(first);
             }
-            let (ordered, needs_text) = order.read(in_line, if stream { FIRST_CHUNK } else { 0 }, cancel.as_ref())?;
+            let (ordered, needs_text) = order.read(in_line, if stream && !whole { FIRST_CHUNK } else { 0 }, cancel.as_ref())?;
             session.count_needs_text |= needs_text;
             if timing {
                 eprintln!("  [timing] relevance complete order: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
