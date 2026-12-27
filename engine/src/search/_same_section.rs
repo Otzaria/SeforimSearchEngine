@@ -636,4 +636,8 @@ impl DocSet for SortedDocs {
     fn size_hint(&self) -> u32 {
         (self.docs.len() - self.cursor) as u32
     }
+
+    fn reads_to_first(&self) -> bool {
+        false
+    }
 }

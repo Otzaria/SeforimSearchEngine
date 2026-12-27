@@ -6,11 +6,15 @@
 //! - [`RankedScan::every_hit`]: the same scan with a place for every hit, for the complete order
 //!   ([`CompleteOrder`]): run once, when a reader goes past the first places.
 //!
-//! Both read the segments one after the other: a segment's posting lists, the search's and the
-//! score's, are opened when its scan starts and freed when it ends. Between the two scans none is
-//! held.
+//! Both read the segments one after the other. A segment's score lists are opened when its scan
+//! starts and freed when it ends. The search's lists are opened in every segment by the walks,
+//! which come before any score is known; each segment's are held until its turn and freed with the
+//! others. Between the two scans none is held.
 //!
-//! The order is [`order::rank_key`]'s, then the catalog position, then the doc order. What a clause
+//! The complete order holds a hit as its doc and its score, 12 bytes ([`RankedDoc`]): its line, its
+//! book and its position are read when a reader takes it ([`OrderedHits::next`]).
+//!
+//! The order is [`Rank`]'s, then the catalog position, then the doc order. What a clause
 //! scores is in [`crate::search::order`]. Every segment sorts its docs by position
 //! (`crate::index::schema`): of docs that score the same, a segment's first comes first.
 
@@ -20,17 +24,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tantivy::collector::Collector;
 use tantivy::fastfield::AliveBitSet;
 use tantivy::query::{FirstPlaces, PrunedScan, Scorer, TieredScore, Weight};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED};
 
-use crate::search::order::{self, LazyOrder, RankScore, ScoreParts, ScorePlan, ScoreSpecs};
+use crate::search::_cross_line::InLine;
+use crate::search::order::{parallel_order, Rank, ScoreKey, ScoreParts, ScorePlan, ScoreSpecs};
 use crate::search::searcher::pool::search_pool;
-use crate::search::searcher::streamed_hits::{Batch, CrossRun, Source};
+use crate::search::searcher::streamed_hits::{Batch, CrossRun};
 use crate::search::searcher::{
-    parts_worth, read_to_first, scan_parts, CancelToken, HitScope, OrderGroup, OrderGroups,
-    PlacedCollector, PlacedHit, PlacedSegmentCollector, SegmentRanges,
+    parts_worth, scan_parts, CancelToken, HitScope, OrderGroup, OrderGroups, PlacedCollector,
+    PlacedHit, PlacedSegmentCollector, SegmentRanges, WalkedScorer,
 };
 use crate::Result;
 
@@ -97,48 +103,6 @@ impl Segment {
     }
 }
 
-/// Hits with their docs (segment, doc) and scores.
-#[derive(Default)]
-pub(crate) struct RankedHits {
-    pub(crate) hits: Vec<PlacedHit>,
-    docs: Vec<(u32, DocId)>,
-    scores: Vec<RankScore>,
-}
-
-impl RankedHits {
-    fn push(&mut self, hit: PlacedHit, doc: (u32, DocId), score: RankScore) {
-        self.hits.push(hit);
-        self.docs.push(doc);
-        self.scores.push(score);
-    }
-
-    fn in_doc_order(self) -> RankedHits {
-        let mut order: Vec<usize> = (0..self.docs.len()).collect();
-        order.sort_unstable_by_key(|&at| self.docs[at]);
-        let mut sorted = RankedHits::default();
-        for at in order {
-            sorted.push(self.hits[at], self.docs[at], self.scores[at]);
-        }
-        sorted
-    }
-
-    /// The hits as they are, for a reader.
-    pub(crate) fn batch(self) -> Batch {
-        Batch {
-            docs: line_docs(&self.hits, &self.docs),
-            scores: Some(self.scores.iter().map(|score| score.total()).collect()),
-            hits: self.hits,
-            windows: None,
-        }
-    }
-}
-
-fn line_docs(hits: &[PlacedHit], docs: &[(u32, DocId)]) -> Vec<(u64, u32, DocId)> {
-    let docs = hits.iter().zip(docs);
-    docs.map(|(hit, &(ord, doc))| (hit.line_id, ord, doc))
-        .collect()
-}
-
 /// A search and its score, over every segment with a hit.
 pub(crate) struct RankedScan {
     weight: Arc<dyn Weight>,
@@ -148,19 +112,24 @@ pub(crate) struct RankedScan {
 }
 
 impl RankedScan {
-    /// `scorers`: each segment's, just built, and the first doc read there. Also the words of the
+    /// `scorers`: each segment's. Also the words of the
     /// adjacency boost left to the texts ([`ScoreSpecs::new`]).
     #[allow(clippy::type_complexity)]
     pub(crate) fn new(
         weight: Arc<dyn Weight>,
         searcher: &Searcher,
         collector: PlacedCollector,
-        scorers: Vec<(Box<dyn Scorer>, DocId)>,
+        scorers: Vec<WalkedScorer>,
         plan: &ScorePlan<'_>,
     ) -> Result<(RankedScan, Option<Vec<Vec<String>>>)> {
         let (specs, text_phrase) = ScoreSpecs::new(searcher, plan)?;
         let mut segments = Vec::with_capacity(scorers.len());
-        for (ord, (scorer, start)) in (0u32..).zip(scorers) {
+        for (ord, walked) in (0u32..).zip(scorers) {
+            let WalkedScorer {
+                scorer,
+                start,
+                to_first,
+            } = walked;
             let reader = searcher.segment_reader(ord).clone();
             if scorer.doc() != TERMINATED && start < reader.max_doc() {
                 segments.push(Segment {
@@ -168,7 +137,7 @@ impl RankedScan {
                     start,
                     first_hit: scorer.doc(),
                     cost: scorer.cost(),
-                    to_first: read_to_first(scorer.as_ref(), reader.max_doc()),
+                    to_first,
                     reader,
                     walked: Mutex::new(Some(scorer)),
                 });
@@ -238,7 +207,7 @@ impl RankedScan {
         groups: &OrderGroups,
         size: usize,
         cancel: Option<&CancelToken>,
-    ) -> Result<RankedHits> {
+    ) -> Result<Vec<Place>> {
         let board = Board {
             size,
             places: Mutex::default(),
@@ -262,7 +231,10 @@ impl RankedScan {
             // (never opened: no hit of it takes a place)
             drop(segment.walked());
         }
-        self.placed(board)
+        let places = board.places.into_inner();
+        Ok(places
+            .unwrap_or_else(PoisonError::into_inner)
+            .into_sorted_vec())
     }
 
     /// Offers `board` the hits of `group` in `segment`, whose posting lists are `opened` for the
@@ -286,7 +258,7 @@ impl RankedScan {
         // (a group's place among them stands for its base books: it is the same for its hits)
         let bound = self.specs.bound();
         let bar = board.bar(&board.places());
-        if bar.is_some_and(|bar| order::rank_key(in_line(bound), base_books) > bar.rank) {
+        if bar.is_some_and(|bar| ScoreKey::of(bound).rank(base_books) > bar.rank) {
             return Ok(());
         }
         let candidates = |looks: Option<u32>| -> Result<Candidates<'_>> {
@@ -343,63 +315,113 @@ impl RankedScan {
         CancelToken::check(cancel)
     }
 
-    /// The hits of the places on `board`.
-    fn placed(&self, board: Board) -> Result<RankedHits> {
-        let places = board
-            .places
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut columns: Vec<Option<PlacedSegmentCollector>> =
-            self.segments.iter().map(|_| None).collect();
-        let mut ranked = RankedHits::default();
-        for (Place { ord, doc, .. }, score) in places.into_sorted_vec() {
-            let at = self.segments.partition_point(|segment| segment.ord < ord);
-            if columns[at].is_none() {
-                columns[at] = Some(self.filter(&self.segments[at], &None)?);
-            }
-            if let Some(columns) = &columns[at] {
-                ranked.push(columns.hit(doc), (ord, doc), score.score());
-            }
-        }
-        let read = ranked.hits.len() as u64;
-        self.collector.read.fetch_add(read, Ordering::Relaxed);
-        Ok(ranked)
+    /// The columns of every segment's hits.
+    fn columns(&self) -> Result<Vec<PlacedSegmentCollector>> {
+        let segments = self.segments.iter();
+        segments
+            .map(|segment| self.filter(segment, &None))
+            .collect()
     }
 
-    /// Every hit in doc order, scored. `ranges`: the docs to read of each segment.
-    pub(crate) fn every_hit(
+    /// The hits of `places`, for a reader.
+    pub(crate) fn batch(&self, places: &[Place]) -> Result<Batch> {
+        let taken: Vec<(u32, RankedDoc)> = places
+            .iter()
+            .map(|place| (self.segment_of(place), place.ranked()))
+            .collect();
+        let lines = Lines {
+            columns: self.columns()?,
+            ords: self.ords(),
+            next: FxHashMap::default(),
+        };
+        self.count_read(taken.len());
+        Ok(lines.batch(&taken))
+    }
+
+    fn ords(&self) -> Vec<u32> {
+        self.segments.iter().map(|segment| segment.ord).collect()
+    }
+
+    fn segment_of(&self, place: &Place) -> u32 {
+        self.segments
+            .partition_point(|segment| segment.ord < place.ord) as u32
+    }
+
+    fn count_read(&self, hits: usize) {
+        self.collector
+            .read
+            .fetch_add(hits as u64, Ordering::Relaxed);
+    }
+
+    /// `places`, which are every hit, in doc order.
+    fn as_docs(&self, places: &[Place]) -> RankedDocs {
+        let mut runs = Vec::new();
+        for (at, segment) in self.segments.iter().enumerate() {
+            for base_book in [false, true] {
+                let own = places.iter().filter(|place| {
+                    place.ord == segment.ord && place.rank.base_book() == base_book
+                });
+                let mut docs: Vec<RankedDoc> = own.map(Place::ranked).collect();
+                docs.sort_unstable_by_key(|ranked| ranked.doc);
+                runs.push(Run::new(at, segment.ord, base_book, docs));
+            }
+        }
+        RankedDocs::of(runs)
+    }
+
+    /// Every hit, scored, in doc order. `ranges`: the docs to read of each segment.
+    fn every_hit(
         &self,
         ranges: &SegmentRanges,
+        base_books: &FxHashSet<u64>,
         cancel: Option<&CancelToken>,
-    ) -> Result<RankedHits> {
-        let mut all = RankedHits::default();
-        for segment in &self.segments {
+    ) -> Result<RankedDocs> {
+        let mut runs = Vec::new();
+        for (at, segment) in self.segments.iter().enumerate() {
             CancelToken::check(cancel)?;
             let docs = segment.docs(&ranges[segment.ord as usize]);
             let from = segment.start.max(segment.first_hit);
+            if !docs.iter().any(|&(_, last)| last >= from) {
+                drop(segment.walked());
+                continue;
+            }
             let opened = self.open(segment)?;
-            let part = |docs: &DocRanges| -> Result<(Vec<PlacedHit>, Vec<DocId>, Vec<RankScore>)> {
+            let part = |docs: &DocRanges| -> Result<[Vec<RankedDoc>; 2]> {
                 let mut every = EveryHit {
                     gate: self.gate(segment, &self.collector.scope, cancel)?,
-                    scores: Vec::new(),
+                    base_books,
+                    docs: Default::default(),
                 };
                 read(&mut self.scan(segment, &opened)?, docs, 0, &mut every);
                 CancelToken::check(cancel)?;
-                let (hits, docs) = every.gate.filter.drain();
-                Ok((hits, docs, every.scores))
+                Ok(every.docs)
             };
             let parts = segment.in_parts(&docs, from, segment.cost);
             let read = || parts.par_iter().map(part).collect::<Result<Vec<_>>>();
             let parts = search_pool().install(read)?;
-            for (hits, docs, scores) in parts {
-                all.hits.extend(hits);
-                all.docs
-                    .extend(docs.into_iter().map(|doc| (segment.ord, doc)));
-                all.scores.extend(scores);
-            }
+            drop(opened);
+            let (others, based) = parts
+                .into_iter()
+                .map(|[others, based]| (others, based))
+                .unzip();
+            runs.push(Run::new(at, segment.ord, false, joined(others)));
+            runs.push(Run::new(at, segment.ord, true, joined(based)));
         }
-        Ok(all)
+        Ok(RankedDocs::of(runs))
     }
+}
+
+/// `parts` one after the other; each is freed when it is copied.
+fn joined(mut parts: Vec<Vec<RankedDoc>>) -> Vec<RankedDoc> {
+    parts.retain(|part| !part.is_empty());
+    if parts.len() == 1 {
+        return parts.swap_remove(0);
+    }
+    let mut all = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for part in parts {
+        all.extend_from_slice(&part);
+    }
+    all
 }
 
 /// Offers `places` the docs of `ranges` from `from` on. Returns the doc it was stopped at, or
@@ -453,7 +475,9 @@ impl Drop for HitGate<'_> {
 /// A place for every hit.
 struct EveryHit<'a> {
     gate: HitGate<'a>,
-    scores: Vec<RankScore>,
+    base_books: &'a FxHashSet<u64>,
+    /// The hits of the other books, and those of the base books.
+    docs: [Vec<RankedDoc>; 2],
 }
 
 impl FirstPlaces for EveryHit<'_> {
@@ -466,8 +490,12 @@ impl FirstPlaces for EveryHit<'_> {
     }
 
     fn offer(&mut self, doc: DocId, score: TieredScore) -> bool {
-        self.gate.filter.keep(doc);
-        self.scores.push(in_line(score));
+        let base_book =
+            !self.base_books.is_empty() && self.base_books.contains(&self.gate.filter.book(doc));
+        self.docs[usize::from(base_book)].push(RankedDoc {
+            score: ScoreKey::of(score),
+            doc,
+        });
         false
     }
 
@@ -480,38 +508,29 @@ impl FirstPlaces for EveryHit<'_> {
     }
 }
 
-/// The score of a hit a scan finds.
-fn in_line(TieredScore { tier, rest }: TieredScore) -> RankScore {
-    RankScore {
-        tier,
-        rest,
-        cross_line: false,
-    }
+/// A hit of a segment, by its doc and its score alone. The better, the less; of hits that score the
+/// same, the segment's first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RankedDoc {
+    score: ScoreKey,
+    doc: DocId,
 }
 
 /// A hit's place in the order: the better, the less.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
-    rank: (u64, u64),
+pub(crate) struct Place {
+    rank: Rank,
     position: u64,
     ord: u32,
     doc: DocId,
 }
 
-/// The bits of a hit's score (its place is in its key).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct ScoreBits(u32, u32);
-
-impl ScoreBits {
-    fn of(score: TieredScore) -> ScoreBits {
-        ScoreBits(score.tier.to_bits(), score.rest.to_bits())
-    }
-
-    fn score(self) -> RankScore {
-        in_line(TieredScore {
-            tier: Score::from_bits(self.0),
-            rest: Score::from_bits(self.1),
-        })
+impl Place {
+    fn ranked(&self) -> RankedDoc {
+        RankedDoc {
+            score: self.rank.score(),
+            doc: self.doc,
+        }
     }
 }
 
@@ -519,18 +538,18 @@ impl ScoreBits {
 struct Board {
     size: usize,
     /// The last of them on top.
-    places: Mutex<BinaryHeap<(Place, ScoreBits)>>,
+    places: Mutex<BinaryHeap<Place>>,
 }
 
 impl Board {
-    fn places(&self) -> MutexGuard<'_, BinaryHeap<(Place, ScoreBits)>> {
+    fn places(&self) -> MutexGuard<'_, BinaryHeap<Place>> {
         self.places.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The last place, once all are taken: a further hit has to come before it.
-    fn bar(&self, places: &BinaryHeap<(Place, ScoreBits)>) -> Option<Place> {
+    fn bar(&self, places: &BinaryHeap<Place>) -> Option<Place> {
         let last = places.peek().filter(|_| places.len() == self.size);
-        last.map(|&(place, _)| place)
+        last.copied()
     }
 }
 
@@ -554,7 +573,7 @@ impl Candidates<'_> {
 
     fn place(&self, doc: DocId, score: TieredScore) -> Place {
         Place {
-            rank: order::rank_key(in_line(score), self.base_book),
+            rank: ScoreKey::of(score).rank(self.base_book),
             position: self.gate.filter.position(doc),
             ord: self.ord,
             doc,
@@ -567,7 +586,7 @@ impl FirstPlaces for Candidates<'_> {
         let Some(bar) = self.bar.get() else {
             return true;
         };
-        let rank = order::rank_key(in_line(bound), self.base_book);
+        let rank = ScoreKey::of(bound).rank(self.base_book);
         // (the segment's docs after `doc` are on its position or later ones)
         rank < bar.rank || (rank == bar.rank && doc < self.max_doc && self.place(doc, bound) < bar)
     }
@@ -587,7 +606,7 @@ impl FirstPlaces for Candidates<'_> {
             if places.len() == self.board.size {
                 places.pop();
             }
-            places.push((place, ScoreBits::of(score)));
+            places.push(place);
         }
         let bar = self.board.bar(&places);
         self.bar.set(bar);
@@ -630,70 +649,299 @@ impl CompleteOrder {
     /// order at once (0: all). Also whether the texts have to decide some of the cross-line hits.
     pub(crate) fn read(
         self,
-        in_line: Option<RankedHits>,
+        in_line: Option<Vec<Place>>,
         first: usize,
         cancel: Option<&CancelToken>,
     ) -> Result<(OrderedHits, bool)> {
-        let mut all = match in_line {
-            Some(hits) => hits.in_doc_order(),
-            None => self.scan.every_hit(&self.ranges, cancel)?,
+        let mut docs = match in_line {
+            Some(places) => self.scan.as_docs(&places),
+            None => {
+                let base_books = self.base_books.iter().copied().collect();
+                self.scan.every_hit(&self.ranges, &base_books, cancel)?
+            }
         };
+        let mut lines = Lines {
+            columns: self.scan.columns()?,
+            ords: self.scan.ords(),
+            next: FxHashMap::default(),
+        };
+        let read = self.scan.collector.read.clone();
         // (what its walks found is not needed any more)
         drop(self.scan);
-        let mut needs_text = false;
+        let (mut cross, mut needs_text) = (Vec::new(), false);
         if let Some(open) = self.cross {
-            let pairs = open()?.pairs(None, &mut all.hits, cancel)?;
+            let pairs = open()?.find(None, InLine::Docs(&docs), cancel)?;
             needs_text = pairs.needs_text;
-            for (hit, doc) in pairs.hits {
-                if self.after.is_none_or(|after| hit.position > after) {
-                    let score = RankScore {
-                        cross_line: true,
-                        ..Default::default()
-                    };
-                    all.push(hit, doc, score);
-                }
-            }
+            let next = pairs.inline_next.iter();
+            lines.next = next.map(|hit| (hit.doc, hit.next_line_id)).collect();
+            cross = pairs.hits;
+            cross.retain(|(hit, _)| self.after.is_none_or(|after| hit.position > after));
         }
         CancelToken::check(cancel)?;
-        let keys = order::rank_keys(&all.hits, &all.scores, &self.base_books);
+        docs.sort(first);
         let ordered = OrderedHits {
-            order: LazyOrder::new(keys, first),
-            all,
+            docs,
+            lines,
+            cross: cross.into_iter(),
+            read,
         };
         Ok((ordered, needs_text))
     }
 }
 
-/// Every hit, and their order.
-pub(crate) struct OrderedHits {
-    all: RankedHits,
-    order: LazyOrder,
+/// The hits of one segment, of its base books or of the others: with that and their scores alone
+/// each has its place among them.
+struct Run {
+    /// The segment, among those with a hit and in the searcher.
+    segment: usize,
+    ord: u32,
+    base_book: bool,
+    /// In doc order; once [`RankedDocs::sort`] ran, the first `sorted` are the best, in order.
+    docs: Vec<RankedDoc>,
+    sorted: usize,
+    /// Those before were taken.
+    at: usize,
 }
 
-impl OrderedHits {
-    /// A source of the places from `at` on.
-    pub(crate) fn source(self, at: usize) -> Source {
-        let Batch {
-            hits, docs, scores, ..
-        } = self.all.batch();
-        Source::Hits {
-            hits,
+/// A run lets the hits already taken go once these are half of it and at least so many: a result
+/// read whole does not hold them twice, here and as lines.
+const RELEASE_MIN_HITS: usize = 64 * 1024;
+
+fn sort_docs(docs: &mut [RankedDoc]) {
+    if parallel_order(docs.len()) {
+        search_pool().install(|| docs.par_sort_unstable());
+    } else {
+        docs.sort_unstable();
+    }
+}
+
+impl Run {
+    fn new(segment: usize, ord: u32, base_book: bool, docs: Vec<RankedDoc>) -> Run {
+        Run {
+            segment,
+            ord,
+            base_book,
             docs,
-            scores,
-            at,
-            order: Some(self.order),
+            sorted: 0,
+            at: 0,
         }
     }
 
-    /// The hits, their docs and their scores in order (which was made whole).
+    /// The best hit left. Sorts the rest when the first ones are taken.
+    fn head(&mut self) -> Option<RankedDoc> {
+        if self.at == self.sorted && self.sorted < self.docs.len() {
+            sort_docs(&mut self.docs[self.sorted..]);
+            self.sorted = self.docs.len();
+        }
+        self.docs.get(self.at).copied()
+    }
+
+    fn release(&mut self) {
+        if self.at >= RELEASE_MIN_HITS && self.at * 2 >= self.docs.len() {
+            self.docs = self.docs.split_off(self.at);
+            self.sorted -= self.at;
+            self.at = 0;
+        }
+    }
+}
+
+/// Every in-line hit of a search, in [`Run`]s.
+pub(crate) struct RankedDocs {
+    runs: Vec<Run>,
+}
+
+impl RankedDocs {
+    fn of(mut runs: Vec<Run>) -> RankedDocs {
+        runs.retain(|run| !run.docs.is_empty());
+        RankedDocs { runs }
+    }
+
+    /// Whether (segment, doc) is one of them. Before [`sort`](Self::sort).
+    pub(crate) fn holds(&self, (ord, doc): (u32, DocId)) -> bool {
+        self.runs.iter().filter(|run| run.ord == ord).any(|run| {
+            let found = run.docs.binary_search_by_key(&doc, |ranked| ranked.doc);
+            found.is_ok()
+        })
+    }
+
+    /// Puts the hits in order: the first `first` places now (0: all), the others when a reader
+    /// takes them.
+    fn sort(&mut self, first: usize) {
+        for run in &mut self.runs {
+            if first == 0 || first >= run.docs.len() {
+                sort_docs(&mut run.docs);
+                run.sorted = run.docs.len();
+            } else {
+                run.docs.select_nth_unstable(first - 1);
+                run.docs[..first].sort_unstable();
+                run.sorted = first;
+            }
+        }
+    }
+
+    /// The next `most` hits in order, each with its segment (among those with a hit).
+    fn take(&mut self, most: usize, lines: &Lines) -> Vec<(u32, RankedDoc)> {
+        let mut taken = Vec::with_capacity(most.min(self.left()));
+        while taken.len() < most {
+            // the run with the best hit gives its hits up to the next one's
+            let mut best: Option<(usize, Head)> = None;
+            let mut next: Option<Head> = None;
+            for (at, run) in self.runs.iter_mut().enumerate() {
+                let Some(ranked) = run.head() else { continue };
+                let head = Head::of(run, ranked);
+                match &best {
+                    Some((_, first)) if !head.is_before(first, lines) => {
+                        if next.as_ref().is_none_or(|next| head.is_before(next, lines)) {
+                            next = Some(head);
+                        }
+                    }
+                    _ => next = best.replace((at, head)).map(|(_, head)| head),
+                }
+            }
+            let Some((at, _)) = best else { break };
+            let run = &mut self.runs[at];
+            while taken.len() < most {
+                let Some(ranked) = run.head() else { break };
+                let head = Head::of(run, ranked);
+                if next
+                    .as_ref()
+                    .is_some_and(|next| !head.is_before(next, lines))
+                {
+                    break;
+                }
+                taken.push((run.segment as u32, ranked));
+                run.at += 1;
+            }
+        }
+        self.runs.iter_mut().for_each(Run::release);
+        taken
+    }
+
+    fn left(&self) -> usize {
+        self.runs.iter().map(|run| run.docs.len() - run.at).sum()
+    }
+}
+
+/// The best hit left of a run.
+struct Head {
+    rank: Rank,
+    segment: usize,
+    doc: DocId,
+}
+
+impl Head {
+    fn of(run: &Run, ranked: RankedDoc) -> Head {
+        Head {
+            rank: ranked.score.rank(run.base_book),
+            segment: run.segment,
+            doc: ranked.doc,
+        }
+    }
+
+    /// Their positions are read only where the scores leave it to them.
+    fn is_before(&self, other: &Head, lines: &Lines) -> bool {
+        let position = |head: &Head| (lines.columns[head.segment].position(head.doc), head.segment);
+        let ranks = self.rank.cmp(&other.rank);
+        ranks
+            .then_with(|| position(self).cmp(&position(other)))
+            .is_lt()
+    }
+}
+
+/// Fewer hits than this are read on one thread.
+const PARALLEL_LINES_MIN: usize = 16 * 1024;
+
+/// Where the lines of the hits are read.
+struct Lines {
+    /// Per segment with a hit: its columns, and its place in the searcher.
+    columns: Vec<PlacedSegmentCollector>,
+    ords: Vec<u32>,
+    /// The next line's id of the hits (segment in the searcher, doc) that may go on in it.
+    next: FxHashMap<(u32, DocId), u64>,
+}
+
+impl Lines {
+    fn batch(&self, taken: &[(u32, RankedDoc)]) -> Batch {
+        let ord = |segment: u32| self.ords[segment as usize];
+        let line = |&(segment, ranked): &(u32, RankedDoc)| {
+            let mut hit = self.columns[segment as usize].hit(ranked.doc);
+            if !self.next.is_empty() {
+                hit.next_line_id = self.next.get(&(ord(segment), ranked.doc)).copied();
+            }
+            hit
+        };
+        let hits: Vec<PlacedHit> = if taken.len() >= PARALLEL_LINES_MIN {
+            let read = || taken.par_iter().with_min_len(4096).map(line).collect();
+            search_pool().install(read)
+        } else {
+            taken.iter().map(line).collect()
+        };
+        let docs = hits.iter().zip(taken);
+        Batch {
+            docs: docs
+                .map(|(hit, &(segment, ranked))| (hit.line_id, ord(segment), ranked.doc))
+                .collect(),
+            scores: Some(
+                taken
+                    .iter()
+                    .map(|(_, ranked)| ranked.score.total())
+                    .collect(),
+            ),
+            hits,
+            windows: None,
+        }
+    }
+}
+
+/// Every hit in order: the in-line ones, then the cross-line ones, which are held as lines (each
+/// has its next line, and there is no score to order them by).
+pub(crate) struct OrderedHits {
+    docs: RankedDocs,
+    lines: Lines,
+    cross: std::vec::IntoIter<(PlacedHit, (u32, DocId))>,
+    /// Counts the hits whose lines were read.
+    read: Arc<AtomicU64>,
+}
+
+impl OrderedHits {
+    /// Passes over the next `places`.
+    pub(crate) fn skip(&mut self, places: usize) {
+        let passed = self.docs.take(places, &self.lines).len();
+        self.cross.by_ref().take(places - passed).for_each(drop);
+    }
+
+    /// The next `most` hits, and whether they are the last.
+    pub(crate) fn next(&mut self, most: usize) -> (Batch, bool) {
+        let taken = self.docs.take(most, &self.lines);
+        self.read.fetch_add(taken.len() as u64, Ordering::Relaxed);
+        let mut batch = self.lines.batch(&taken);
+        for (hit, (ord, doc)) in self.cross.by_ref().take(most - taken.len()) {
+            batch.hits.push(hit);
+            batch.docs.push((hit.line_id, ord, doc));
+            batch.scores.get_or_insert_default().push(0.0);
+        }
+        (batch, self.left() == 0)
+    }
+
+    fn left(&self) -> usize {
+        self.docs.left() + self.cross.len()
+    }
+
+    /// All of them at once, with their docs (segment, doc) and their scores.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn sorted(self) -> (Vec<PlacedHit>, Vec<(u32, DocId)>, Vec<Score>) {
-        let places = self.order.into_first_places();
-        let places = || places.iter().map(|&at| at as usize);
-        (
-            places().map(|at| self.all.hits[at]).collect(),
-            places().map(|at| self.all.docs[at]).collect(),
-            places().map(|at| self.all.scores[at].total()).collect(),
-        )
+    pub(crate) fn all(mut self) -> (Vec<PlacedHit>, Vec<(u32, DocId)>, Vec<Score>) {
+        let left = self.left();
+        let mut hits = Vec::with_capacity(left);
+        let mut docs = Vec::with_capacity(left);
+        let mut scores = Vec::with_capacity(left);
+        loop {
+            let (batch, done) = self.next(RELEASE_MIN_HITS);
+            hits.extend(batch.hits);
+            docs.extend(batch.docs.into_iter().map(|(_, ord, doc)| (ord, doc)));
+            scores.extend(batch.scores.into_iter().flatten());
+            if done {
+                return (hits, docs, scores);
+            }
+        }
     }
 }

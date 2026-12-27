@@ -4115,6 +4115,18 @@ fn a_search_in_one_book_reads_that_book_alone() {
         assert_eq!(index.docs_visited() - visited, LONG, "read in book {book} alone");
         assert_eq!(index.hits_read() - taken, LONG);
 
+        // a list cut within the first places reads no more than these
+        for (max_hits, read) in [(10, 1024), (1023, 1024), (1024, LONG)] {
+            let visited = index.docs_visited();
+            let cut = index.search_options(&SearchOptions { max_hits: Some(max_hits), ..limited.clone() }).unwrap();
+            let got: Vec<u64> = cut.hits.iter().map(|h| h.line_id).collect();
+            assert_eq!((&got[..], cut.truncated()), (&ids[..max_hits as usize], true));
+            // (the search's thread, were it to read on, is done by then)
+            drop(cut);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(index.docs_visited() - visited, read, "at most {max_hits} hits");
+        }
+
         // a page alone: the scan ends when the first places are taken (every hit scores alike
         // here); past them every hit is read, once
         let visited = index.docs_visited();

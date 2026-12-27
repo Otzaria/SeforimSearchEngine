@@ -103,12 +103,38 @@ pub(crate) struct CrossMatcher<'a> {
     pub matcher: &'a crate::search::snippets::session::Matcher,
 }
 
+/// The in-line hits of the lines a cross-line pass decides.
+pub(crate) enum InLine<'a> {
+    /// A chunk's or a collected list's, by position and line id (two books' lines may share a
+    /// position until a repack: the id tells them apart).
+    Lines(HashSet<(u64, u64)>),
+    /// Every hit of a relevance order, by doc.
+    Docs(&'a crate::search::_ranked_scan::RankedDocs),
+}
+
+impl InLine<'_> {
+    fn holds(&self, position: u64, line_id: u64, doc: (u32, DocId)) -> bool {
+        match self {
+            InLine::Lines(lines) => lines.contains(&(position, line_id)),
+            InLine::Docs(docs) => docs.holds(doc),
+        }
+    }
+}
+
+/// An in-line hit that may go on in the next line ([`CrossOutput::inline_next`]).
+pub(crate) struct InlineNext {
+    pub position: u64,
+    pub line_id: u64,
+    pub doc: (u32, DocId),
+    pub next_line_id: u64,
+}
+
 /// What the cross-line pass needs from the search.
 pub(crate) struct CrossInput<'a> {
     pub matchers: Vec<CrossMatcher<'a>>,
     /// The in-line hits, and whether every one of them is exact (no text
     /// check left).
-    pub inline: &'a [PlacedHit],
+    pub inline: InLine<'a>,
     pub inline_exact: bool,
     pub books: Option<&'a crate::search::searcher::HitScope>,
     /// The query-level negative query (lines it finds are dropped).
@@ -183,8 +209,8 @@ pub(crate) struct CrossOutput {
     /// and its (segment ordinal, doc).
     pub hits: Vec<(PlacedHit, (u32, DocId))>,
     /// In-line hits still to be checked on the text that may also continue
-    /// onto the next line: (position, line id) -> next line id.
-    pub inline_next: HashMap<(u64, u64), u64>,
+    /// onto the next line.
+    pub inline_next: Vec<InlineNext>,
     /// Some cross-line hits are candidates the texts must confirm.
     pub needs_text: bool,
 }
@@ -285,9 +311,7 @@ pub(crate) fn find(
         Some((lo, hi)) => (lo, hi),
         None => (0, max_position + 1),
     };
-    // (two books' lines may share a position until a repack: the id tells them apart)
-    let inline: HashSet<(u64, u64)> = input.inline.iter().map(|h| (h.position, h.line_id)).collect();
-    let pass = Pass { ix, searcher, columns, base, end, inline: &inline, input };
+    let pass = Pass { ix, searcher, columns, base, end, input };
     let found = slots_found(&pass, ways, boundary)?;
 
     let mut out = CrossOutput::default();
@@ -296,9 +320,9 @@ pub(crate) fn find(
         let left = &columns[pair.left.0 as usize];
         let line_id = left.line_id.first(pair.left.1).unwrap_or(0);
         let next_line = columns[pair.right.0 as usize].line_id.first(pair.right.1).unwrap_or(0);
-        if inline.contains(&(position, line_id)) {
+        if input.inline.holds(position, line_id, pair.left) {
             // the text check tries the line alone first (in-line wins)
-            out.inline_next.insert((position, line_id), next_line);
+            out.inline_next.push(InlineNext { position, line_id, doc: pair.left, next_line_id: next_line });
             continue;
         }
         out.needs_text |= !exact;
@@ -324,8 +348,6 @@ struct Pass<'a, 'b> {
     /// The positions `base..=end` (the lines L and L + 1 in range).
     base: u64,
     end: u64,
-    /// The in-line hits: (position, line id).
-    inline: &'a HashSet<(u64, u64)>,
     input: &'a CrossInput<'b>,
 }
 
@@ -854,7 +876,7 @@ impl Way {
                 {
                     let pair = Pair { position, left: (ord as u32, doc), right: (ord as u32, next) };
                     slots_on(&ws.left, &ws.right, &pair, pass.columns, shape.span, on_left, on_right, positions);
-                    if shape.passes(on_left, on_right) && line_checks(&pair, pass.columns, pass.inline, pass.input) {
+                    if shape.passes(on_left, on_right) && line_checks(&pair, pass.columns, pass.input) {
                         out.push(pair);
                     }
                 }
@@ -1028,7 +1050,7 @@ fn boundary_pairs(pass: &Pass<'_, '_>, boundary: &Boundary, terms: &[SlotTerms],
         let Some(right) = line_at(pass, p + 1, (ord, doc)) else { continue };
         let pair = Pair { position: p, left: (ord, doc), right };
         // before any postings are read for it
-        if line_checks(&pair, pass.columns, pass.inline, pass.input) {
+        if line_checks(&pair, pass.columns, pass.input) {
             pairs.push(pair);
         }
     }
@@ -1107,7 +1129,7 @@ fn boundary_pairs(pass: &Pass<'_, '_>, boundary: &Boundary, terms: &[SlotTerms],
 /// The line checks of a candidate pair: `L` not an exact in-line hit,
 /// `L + 1` in the same book, neither line flagged, a content word on each
 /// side of the break, `L`'s book in the filter and its section not dropped.
-fn line_checks(pair: &Pair, columns: &[LineColumns], inline: &HashSet<(u64, u64)>, input: &CrossInput<'_>) -> bool {
+fn line_checks(pair: &Pair, columns: &[LineColumns], input: &CrossInput<'_>) -> bool {
     let Pair { position, left, right } = *pair;
     let (lc, rc) = (&columns[left.0 as usize], &columns[right.0 as usize]);
     let book = lc.book_id.first(left.1).unwrap_or(0);
@@ -1132,7 +1154,7 @@ fn line_checks(pair: &Pair, columns: &[LineColumns], inline: &HashSet<(u64, u64)
             return false;
         }
     }
-    !(input.inline_exact && inline.contains(&(position, lc.line_id.first(left.1).unwrap_or(0))))
+    !(input.inline_exact && input.inline.holds(position, lc.line_id.first(left.1).unwrap_or(0), left))
 }
 
 /// True when no enumerator sits at the pair's break (`L` ends and `L + 1`

@@ -1824,16 +1824,19 @@ way: every query, collector and statistic sees one index with more segments.
     read positions come last, and a line is given up as soon as the rest can't reach a
     place. The segments (attached indexes too) are read one after the other, those with the
     most lines of base books first, in each the base books and then the others; they and the
-    threads share the places. A segment's posting lists, the query's and the score's, are
-    opened when its scan starts, not at all when its best score could take no place, and freed
-    when it ends, so nothing of them is held while the host has only the first places; the
-    next scan opens them again. A segment is read on one thread for
+    threads share the places. A segment's score lists are opened when its scan starts, not at
+    all when its best score could take no place, and freed when it ends, with the query's (the
+    walks opened these, in every segment), so no list is held while the host has only the
+    first places; the next scan opens them again. A segment is read on one thread for
     its first 16,384 docs looked at (most scans end there), then in parts by what is
     left to read (`parts_worth`). The score only sets the order: when the host goes
     past those places (or asks the total), one more scan with a place for every hit
-    (the only one for the blocking `search`, which takes every hit)
+    (the only one for the blocking `search`, which takes every hit, unless `max_hits` is
+    below 1,024)
     gives all of them, scored by the same clauses, and then the cross-line pairs, which
-    come after every in-line hit. Fewer than 1,024 in-line hits: the first scan had them
+    come after every in-line hit. An in-line hit is held as its doc and its score, 12 bytes,
+    sorted in place per segment, its base books' hits apart from the others'; the segments are
+    merged, and a hit's line, book and position read, as the reader takes them. Fewer than 1,024 in-line hits: the first scan had them
     all, no second one. A clause every hit of the main query holds (a word's all matched
     terms, when all the words are needed) is a constant and opens no posting list. Every hit is read before the first
     page only on an index without positions, and for a cross-line search with FtsLib's

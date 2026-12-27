@@ -209,8 +209,13 @@ pub(crate) fn sort_hits<T>(
     }
 }
 
+/// The f32 of a [`float_key`].
+fn key_float(key: u32) -> Score {
+    Score::from_bits(if key >> 31 == 1 { key & 0x7FFF_FFFF } else { !key })
+}
+
 /// One hit's place in a requested order as plain integers, compared in
-/// tuple order (see [`rank_keys`]); the last is the
+/// tuple order (see [`score_keys`]); the last is the
 /// hit's index, so no two keys tie (an in-line hit and a cross-line pair
 /// share their line's position) and every way of sorting them agrees.
 pub(crate) type OrderKey = (u64, u64, u64, u32);
@@ -225,28 +230,47 @@ fn float_key(f: Score) -> u32 {
     }
 }
 
-/// The relevance order, the best least: in-line before cross-line, higher tier, base book (first
-/// within its tier, never across tiers), higher rest (BM25 / span bonus). Then the catalog position
-/// and the doc order decide.
-pub(crate) fn rank_key(score: RankScore, base_book: bool) -> (u64, u64) {
-    let tier = u64::from(!float_key(score.tier));
-    ((u64::from(score.cross_line) << 63) | (tier << 31) | (u64::from(!base_book) << 30), u64::from(!float_key(score.rest)))
+/// An in-line hit's relevance score as integers that compare in its order, the best least: higher
+/// tier, then higher rest. It gives the score back to the bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ScoreKey {
+    tier: u32,
+    rest: u32,
 }
 
-/// The relevance order ([`rank_key`]) as keys, one per hit (aligned with `hits`, in doc order).
-/// `base_books`: the host's `isBaseBook`.
-pub(crate) fn rank_keys(hits: &[PlacedHit], scores: &[RankScore], base_books: &[u64]) -> Vec<OrderKey> {
-    let base: rustc_hash::FxHashSet<u64> = base_books.iter().copied().collect();
-    let key = |i: usize, h: &PlacedHit, s: &RankScore| {
-        let (tier, rest) = rank_key(*s, base.contains(&h.book_id));
-        (tier, rest, h.position, i as u32)
-    };
-    if parallel_order(hits.len()) {
-        use rayon::prelude::*;
-        crate::search::searcher::pool::search_pool()
-            .install(|| hits.par_iter().zip(scores).enumerate().with_min_len(4096).map(|(i, (h, s))| key(i, h, s)).collect())
-    } else {
-        hits.iter().zip(scores).enumerate().map(|(i, (h, s))| key(i, h, s)).collect()
+/// A hit's place in the relevance order by its score, the best least: higher tier, base book (first
+/// within its tier, never across tiers), higher rest (BM25 / span bonus). Then the catalog position
+/// and the doc order decide. The cross-line hits, which have no score, come after all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Rank {
+    tier: u32,
+    not_base_book: bool,
+    rest: u32,
+}
+
+impl ScoreKey {
+    pub(crate) fn of(score: TieredScore) -> ScoreKey {
+        ScoreKey { tier: !float_key(score.tier), rest: !float_key(score.rest) }
+    }
+
+    pub(crate) fn rank(self, base_book: bool) -> Rank {
+        Rank { tier: self.tier, not_base_book: !base_book, rest: self.rest }
+    }
+
+    /// Otzaria's score: the constant boosts (its tiers 1000 / 100 / 10 / 1, fuzzy floors and
+    /// adjacency boost, word counts) and the rest.
+    pub(crate) fn total(self) -> Score {
+        key_float(!self.tier) + key_float(!self.rest)
+    }
+}
+
+impl Rank {
+    pub(crate) fn score(self) -> ScoreKey {
+        ScoreKey { tier: self.tier, rest: self.rest }
+    }
+
+    pub(crate) fn base_book(self) -> bool {
+        !self.not_base_book
     }
 }
 
@@ -269,14 +293,15 @@ pub(crate) fn score_keys(hits: &[PlacedHit], scores: &[Score], order: ResultsOrd
 
 /// Whether an order over `n` hits builds its keys and first places on the
 /// search pool (below this one thread is faster).
-fn parallel_order(n: usize) -> bool {
+pub(crate) fn parallel_order(n: usize) -> bool {
     n >= PARALLEL_SCORE_MIN && crate::search::searcher::pool::search_pool().current_num_threads() > 1
 }
 
 /// A requested order kept as a permutation of the hits, sorted only as far
 /// as it is read: the first `first` places at once (a selection, then a sort
-/// of those few), the rest the first time a reader goes past them. The first
-/// page of a relevance order search so waits for no full sort.
+/// of those few), the rest the first time a reader goes past them. For the combined search's
+/// full-text side ([`score_keys`]); a relevance order sorts its hits themselves
+/// (`crate::search::_ranked_scan::RankedDocs`).
 pub(crate) struct LazyOrder {
     /// The first places, sorted; every place once `whole`.
     perm: Vec<u32>,
@@ -1246,25 +1271,6 @@ fn tightest_span_disjoint(slots: &[Vec<u32>]) -> Option<Option<u32>> {
         if at[low_slot] == slots[low_slot].len() {
             return Some(Some(best));
         }
-    }
-}
-
-/// One hit's relevance score in its two parts (see [`rank_keys`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct RankScore {
-    /// The constant boosts: Otzaria's tiers (1000 / 100 / 10 / 1), fuzzy
-    /// floors and adjacency boost, word counts.
-    pub tier: Score,
-    /// The rest: BM25 (phrase, fuzzy exact word) or the span bonus.
-    pub rest: Score,
-    /// A cross-line hit: after every in-line hit, base book or not.
-    pub cross_line: bool,
-}
-
-impl RankScore {
-    /// The total, Otzaria's score.
-    pub(crate) fn total(self) -> Score {
-        self.tier + self.rest
     }
 }
 

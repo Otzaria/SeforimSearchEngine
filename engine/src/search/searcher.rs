@@ -221,6 +221,15 @@ pub fn read_to_first(scorer: &dyn tantivy::query::Scorer, max_doc: DocId) -> u64
     }
 }
 
+/// A segment's scorer the walks ran in ([`LineIndex::first_scorers`]).
+pub(crate) struct WalkedScorer {
+    pub(crate) scorer: Box<dyn tantivy::query::Scorer>,
+    /// The first doc read.
+    pub(crate) start: DocId,
+    /// [`read_to_first`] of it.
+    pub(crate) to_first: u64,
+}
+
 /// [`parts_worth`] on the search pool, for a scorer just built.
 pub(crate) fn parts_for(scorer: &dyn tantivy::query::Scorer, reads: u64, max_doc: DocId) -> usize {
     let threads = crate::search::searcher::pool::search_pool().current_num_threads();
@@ -680,6 +689,13 @@ impl SearchResult {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
+        // Hits no text decides end past `max_hits` (`cut_to_max_hits`): the producer is asked for the
+        // one more, not for the rest it would read until the cut.
+        let last = match self.max_hits {
+            Some(max) if !self.session.count_needs_text && self.counted.is_none() => max.saturating_add(1),
+            _ => u64::MAX,
+        };
+        let asked = min_hits.min(usize::try_from(last).unwrap_or(usize::MAX));
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
         let mut took = false;
         while let Some(stream) = &mut self.stream {
@@ -697,7 +713,7 @@ impl SearchResult {
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => Ok(None),
                 }
             } else {
-                stream.recv(min_hits, deadline)
+                stream.recv(asked, deadline)
             };
             match got {
                 Ok(Some(batch)) => {
@@ -1442,12 +1458,17 @@ impl PlacedSegmentCollector {
         self.columns[0].first(doc).unwrap_or(0)
     }
 
+    /// The book of `doc`.
+    pub(crate) fn book(&self, doc: DocId) -> u64 {
+        self.columns[2].first(doc).unwrap_or(0)
+    }
+
     /// `doc` with its columns (many docs: [`drain`](Self::drain) reads them in bulk).
     pub(crate) fn hit(&self, doc: DocId) -> PlacedHit {
         PlacedHit {
             position: self.position(doc),
             line_id: self.columns[1].first(doc).unwrap_or(0),
-            book_id: self.columns[2].first(doc).unwrap_or(0),
+            book_id: self.book(doc),
             next_line_id: None,
         }
     }
@@ -1772,7 +1793,7 @@ impl LineIndex {
         cancel: Option<&CancelToken>,
     ) -> Result<streamed_hits::Source> {
         let first = self.first_scorers(weight.as_ref(), searcher, request.after_position, false, cancel)?;
-        let (first, starts): (Vec<_>, Vec<DocId>) = first.into_iter().map(|(scorer, start)| (Some(scorer), start)).unzip();
+        let (first, starts): (Vec<_>, Vec<DocId>) = first.into_iter().map(|walked| (Some(walked.scorer), walked.start)).unzip();
         let scope = collector.scope.as_ref();
         let (groups, generations) = if request.order == ResultsOrder::Generation {
             let generations = &request.book_generations;
@@ -1784,10 +1805,8 @@ impl LineIndex {
         Ok(streamed_hits::Source::groups(scan, groups, generations, None))
     }
 
-    /// Each segment's scorer, the walks run in it, and the first doc to read (`after`: the
-    /// request's `after_position`). `skip_passed`: a segment whose docs are all before it is not
-    /// walked.
-    #[allow(clippy::type_complexity)]
+    /// Each segment's scorer, the walks run in it (`after`: the request's `after_position`).
+    /// `skip_passed`: a segment whose docs are all before it is not walked.
     fn first_scorers(
         &self,
         weight: &dyn tantivy::query::Weight,
@@ -1795,18 +1814,19 @@ impl LineIndex {
         after: Option<u64>,
         skip_passed: bool,
         cancel: Option<&CancelToken>,
-    ) -> Result<Vec<(Box<dyn tantivy::query::Scorer>, DocId)>> {
-        let first = |segment: &SegmentReader| -> Result<(Box<dyn tantivy::query::Scorer>, DocId)> {
+    ) -> Result<Vec<WalkedScorer>> {
+        let first = |segment: &SegmentReader| -> Result<WalkedScorer> {
             CancelToken::check(cancel)?;
             let start = match after {
                 Some(after) => self.first_doc_after(segment, after)?,
                 None => 0,
             };
             if skip_passed && start > 0 && start >= segment.max_doc() {
-                return Ok((Box::new(tantivy::query::EmptyScorer), start));
+                return Ok(WalkedScorer { scorer: Box::new(tantivy::query::EmptyScorer), start, to_first: 0 });
             }
             // on the search pool: a broad walk splits its dictionary walk there
-            Ok((pool::search_pool().install(|| weight.scorer(segment, 1.0))?, start))
+            let scorer = pool::search_pool().install(|| weight.scorer(segment, 1.0))?;
+            Ok(WalkedScorer { to_first: read_to_first(scorer.as_ref(), segment.max_doc()), scorer, start })
         };
         searcher.segment_readers().iter().map(first).collect()
     }
@@ -1816,11 +1836,11 @@ impl LineIndex {
     fn finds_a_hit(
         searcher: &tantivy::Searcher,
         collector: &PlacedCollector,
-        scorers: &mut [(Box<dyn tantivy::query::Scorer>, DocId)],
+        scorers: &mut [WalkedScorer],
         ranges: &SegmentRanges,
         cancel: Option<&CancelToken>,
     ) -> Result<bool> {
-        for (ord, (scorer, start)) in scorers.iter_mut().enumerate() {
+        for (ord, WalkedScorer { scorer, start, .. }) in scorers.iter_mut().enumerate() {
             if scorer.doc() == tantivy::TERMINATED {
                 continue;
             }
@@ -2695,7 +2715,9 @@ impl LineIndex {
             return Err(Error::StaleResume);
         }
         let token = cancel.clone();
-        let mut result = self.search_unstamped(request, peers, true, cancel)?;
+        // (a list of `max_hits` needs one hit more, to know that there is one)
+        let whole = request.max_hits.is_none_or(|max| max >= streamed_hits::FIRST_CHUNK as u64);
+        let mut result = self.search_unstamped(request, peers, whole, cancel)?;
         result.order_stamp = stamp;
         result.set_max_hits(request.max_hits);
         // a streamed search (an index with positions) is complete on return
@@ -2886,7 +2908,8 @@ impl LineIndex {
         format!("{h:016x}")
     }
 
-    /// `whole`: every hit is taken at once, so a relevance order has no first places of its own.
+    /// `whole`: more hits than a relevance order's first places are taken at once, so it does not
+    /// look for these alone.
     fn search_unstamped(
         &self,
         request: &SearchRequest,
@@ -4102,7 +4125,7 @@ impl LineIndex {
             // Every hit scores alike: the base books' hits, then the others', each group in catalog
             // order, streamed as the scan reads them: no hit is held, no sort.
             if let Some(score) = order::uniform_score(&plan).filter(|_| stream && !cross) {
-                let (first, starts) = scorers.into_iter().map(|(scorer, start)| (Some(scorer), start)).unzip();
+                let (first, starts) = scorers.into_iter().map(|walked| (Some(walked.scorer), walked.start)).unzip();
                 let scan = streamed_hits::Scan::new(weight.clone(), segments.to_vec(), collector.clone(), starts, first);
                 let source = Source::groups(scan, groups, Vec::new(), Some(score));
                 return Ok(self.stream_result(session, source, true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
@@ -4125,18 +4148,20 @@ impl LineIndex {
             if stream && !whole && !(cross && session.count_needs_text) {
                 let first = order.scan.first_places(&groups, FIRST_CHUNK, cancel.as_ref())?;
                 if timing {
-                    eprintln!("  [timing] relevance first {} places: {:.1} ms", first.hits.len(), t.elapsed().as_secs_f64() * 1000.0);
+                    eprintln!("  [timing] relevance first {} places: {:.1} ms", first.len(), t.elapsed().as_secs_f64() * 1000.0);
                 }
-                if first.hits.len() == FIRST_CHUNK {
+                if first.len() == FIRST_CHUNK {
+                    let first = order.scan.batch(&first)?;
                     let rest = move |cancel: Option<&CancelToken>| -> Result<Source> {
                         let t = std::time::Instant::now();
-                        let source = order.read(None, 0, cancel)?.0.source(FIRST_CHUNK);
+                        let mut hits = order.read(None, 0, cancel)?.0;
+                        hits.skip(FIRST_CHUNK);
                         if timing {
                             eprintln!("  [timing] relevance complete order: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
                         }
-                        Ok(source)
+                        Ok(Source::Ranked(hits))
                     };
-                    let source = Source::Deferred { first: Some(first.batch()), rest: Some(Box::new(rest)), inner: None };
+                    let source = Source::Deferred { first: Some(first), rest: Some(Box::new(rest)), inner: None };
                     return Ok(self.stream_result(session, source, true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
                 }
                 // (fewer than that: every in-line hit)
@@ -4148,9 +4173,9 @@ impl LineIndex {
                 eprintln!("  [timing] relevance complete order: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
             }
             if stream {
-                return Ok(self.stream_result(session, ordered.source(0), true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
+                return Ok(self.stream_result(session, Source::Ranked(ordered), true)?.with_notices(with_fm_notice(notices)).with_truncated(truncated));
             }
-            let (hits, docs, scores) = ordered.sorted();
+            let (hits, docs, scores) = ordered.all();
             if self.options.positions {
                 session.set_hit_docs(&hits, docs);
             }
@@ -4473,7 +4498,7 @@ use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED};
 
 use std::sync::Arc;
 
-use crate::search::_cross_line::{CrossIndex, CrossInput, CrossMatcher, CrossOutput, CrossRule};
+use crate::search::_cross_line::{CrossIndex, CrossInput, CrossMatcher, CrossOutput, CrossRule, InLine};
 use crate::search::snippets::from_positions::{DocKey, PositionSource};
 use crate::search::searcher::{CancelToken, OrderGroup, OrderGroups, PlacedHit, PlacedSegmentCollector};
 use crate::search::snippets::session::{decide_tokenized, HitWindows, Matcher, NegativeFilter, TermMaps};
@@ -4553,8 +4578,8 @@ pub(crate) enum Source {
     /// time: nothing is collected ahead.
     Merge { parts: Vec<MergePart> },
     /// Hits already collected, in the requested order, or in any order with
-    /// that order as a permutation sorted as far as it is read
-    /// (`crate::search::order::LazyOrder`).
+    /// that order as a permutation sorted as far as it is read (the combined
+    /// search's full-text side, `crate::search::order::LazyOrder`).
     Hits {
         hits: Vec<PlacedHit>,
         docs: Vec<(u64, u32, DocId)>,
@@ -4562,6 +4587,8 @@ pub(crate) enum Source {
         at: usize,
         order: Option<crate::search::order::LazyOrder>,
     },
+    /// Every hit of a relevance order; its lines are read as they are handed out.
+    Ranked(crate::search::_ranked_scan::OrderedHits),
     /// An order made of whole groups of books, each group in catalog order (a catalog order: one
     /// group; a generation order: one generation's books, or a `mixed` band of small ones; a
     /// relevance order whose hits all score `score`: the base books, then the others): each group
@@ -4790,7 +4817,7 @@ impl Source {
         match self {
             Source::Groups { cross, .. } => cross.as_ref().is_none_or(CrossRun::reads_in_parts),
             Source::Scorer { .. } | Source::Merge { .. } => true,
-            Source::Hits { .. } | Source::Deferred { .. } => false,
+            Source::Hits { .. } | Source::Ranked(_) | Source::Deferred { .. } => false,
         }
     }
 
@@ -4905,6 +4932,7 @@ impl Source {
                 let done = parts.iter().all(|p| p.spent && p.buffered.is_empty());
                 Ok((Batch { hits, docs, scores: None, windows: None }, done))
             }
+            Source::Ranked(hits) => Ok(hits.next(chunk)),
             Source::Hits { hits, docs, scores, at, order } => {
                 let end = (*at + chunk).min(hits.len());
                 let batch = match order {
@@ -5028,17 +5056,33 @@ impl CrossRun {
     /// The pairs of the lines `L` in `range` (None: of every line). `in_line`: the in-line hits
     /// there; those that may go on in the next line get their `next_line_id`.
     pub(crate) fn pairs(&mut self, range: Option<(u64, u64)>, in_line: &mut [PlacedHit], cancel: Option<&CancelToken>) -> Result<CrossOutput> {
+        let lines = in_line.iter().map(|h| (h.position, h.line_id)).collect();
+        let out = self.find(range, InLine::Lines(lines), cancel)?;
+        if !out.inline_next.is_empty() {
+            let next: std::collections::HashMap<(u64, u64), u64> =
+                out.inline_next.iter().map(|n| ((n.position, n.line_id), n.next_line_id)).collect();
+            for h in in_line {
+                if let Some(&next) = next.get(&(h.position, h.line_id)) {
+                    h.next_line_id = Some(next);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The pairs of the lines `L` in `range` (None: of every line); `inline`: the in-line hits there.
+    pub(crate) fn find(&mut self, range: Option<(u64, u64)>, inline: InLine<'_>, cancel: Option<&CancelToken>) -> Result<CrossOutput> {
         let matchers: Vec<CrossMatcher<'_>> = self
             .ways
             .iter()
             .map(|(terms, m, rule)| CrossMatcher { terms, prepared: &m.prepared, rule: rule.clone(), matcher: m })
             .collect();
-        let out = crate::search::_cross_line::find(
+        crate::search::_cross_line::find(
             &self.ix,
             &self.searcher,
             &CrossInput {
                 matchers,
-                inline: in_line,
+                inline,
                 inline_exact: self.inline_exact,
                 books: self.books.as_deref(),
                 negative: self.negative.as_deref(),
@@ -5049,13 +5093,7 @@ impl CrossRun {
                 docs: &self.ranges,
             },
             Some(&mut self.columns),
-        )?;
-        for h in in_line {
-            if let Some(&next) = out.inline_next.get(&(h.position, h.line_id)) {
-                h.next_line_id = Some(next);
-            }
-        }
-        Ok(out)
+        )
     }
 }
 
