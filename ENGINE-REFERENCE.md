@@ -1845,7 +1845,7 @@ way: every query, collector and statistic sees one index with more segments.
     the same 12 bytes as long as it passed none over, per segment and group (`Candidates::known`):
     the complete order reads the others alone. So a search with at most 2,048 in-line hits, and
     one whose scores never let a hit be passed over (an ordered phrase: BM25 does not reach its
-    bound), scores each hit once. A clause every hit of the main query holds (a word's all matched
+    bound), scores each hit once; its 12 bytes a hit are then held from the first page on. A clause every hit of the main query holds (a word's all matched
     terms, when all the words are needed) is a constant and opens no posting list. Every hit is read before the first
     page only on an index without positions, and for a cross-line search with FtsLib's
     distance or order, where the pairs decide which in-line hits go on in the next line.

@@ -4163,7 +4163,7 @@ fn a_scan_that_passes_no_hit_over_is_the_complete_order() {
     assert_eq!(several.reader().unwrap().searcher().segment_readers().len(), 3);
     let words = ftslib_query_syntax::opts_plain(&format!("{XA} {XF}"));
     let any = SearchOptions { order: ResultsOrder::Relevance, ..words };
-    let phrase = SearchOptions { require_ordered: true, max_word_distance: Some(2), ..any.clone() };
+    let phrase = SearchOptions { proximity: Some(ProximitySpec::Ordered { gaps: vec![0] }), ..any.clone() };
     let few = SearchOptions { books: Some(vec![1, 3, 4]), ..any };
     for index in [&one, &several] {
         for (o, hits) in [(&phrase, LINES), (&few, 1500)] {
