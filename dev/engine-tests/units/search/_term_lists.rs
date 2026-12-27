@@ -20,10 +20,10 @@ const LETTERS: [char; 8] = [
     '\u{05d1}', '\u{05d2}', '\u{05d3}', '\u{05d6}', '\u{05d7}', '\u{05d8}', '\u{05e1}', '\u{05e8}',
 ];
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -172,10 +172,10 @@ fn queries() -> Vec<Vec<Asked>> {
 
 /// One word's postings, its terms' put together: the reference for a phrase's score. The size hint is
 /// the doc count of the most frequent term, by which a phrase orders its words.
-struct Merged {
-    docs: Vec<(u32, Vec<u32>)>,
-    at: usize,
-    size_hint: u32,
+pub(super) struct Merged {
+    pub(super) docs: Vec<(u32, Vec<u32>)>,
+    pub(super) at: usize,
+    pub(super) size_hint: u32,
 }
 
 impl DocSet for Merged {

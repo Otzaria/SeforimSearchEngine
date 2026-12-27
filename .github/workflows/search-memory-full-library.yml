@@ -21,6 +21,7 @@ concurrency:
 
 env:
   OUT: C:/bench
+  GH_TOKEN: ${{ github.token }} # find_or_download_seforim_db.py
   PYTHONUTF8: "1"
   DB_TAG: ${{ inputs.db_tag || 'v44-20261218123905' }}
   # on a branch: the master commit it left from
@@ -74,3 +75,6 @@ jobs:
       - name: this commit on one thread (what the doc ranges side by side gain)
         timeout-minutes: 35
         run: '"$RUNNER_TEMP/new.exe" C:/bench/indexes/ours-pos 1'
+      - name: where the time goes (this commit, the engine's own stage timings)
+        timeout-minutes: 35
+        run: 'SEFORIM_ENGINE_TIMING=1 "$RUNNER_TEMP/new.exe" C:/bench/indexes/ours-pos 2>&1'

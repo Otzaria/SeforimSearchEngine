@@ -31,6 +31,7 @@ pub mod search {
     pub mod _grammar;
     pub mod _hybrid;
     pub mod _line_shape;
+    pub(crate) mod _ranked_scan;
     pub mod _regex;
     pub(crate) mod _same_section;
     pub mod _saved_matcher;

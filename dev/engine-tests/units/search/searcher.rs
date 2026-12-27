@@ -4098,9 +4098,8 @@ fn a_search_in_one_book_reads_that_book_alone() {
     }
     assert_eq!(visits[0], visits[1]);
 
-    // Relevance order past its first places (1,024, by a bounded scan): the rest is collected in
-    // the searched book alone.
-    const LONG: u64 = 1500;
+    // Relevance order: a search of one book reads that book's hits, once.
+    const LONG: u64 = 3000;
     let dir = tempfile::tempdir().unwrap();
     let docs: Vec<LineDoc> =
         (0..3 * LONG).map(|i| line(i, i, i / LONG, &format!("{XA} {XF} {XC}"))).collect();
@@ -4112,9 +4111,117 @@ fn a_search_in_one_book_reads_that_book_alone() {
         let r = index.search_options(&limited).unwrap();
         let ids: Vec<u64> = r.hits.iter().map(|h| h.line_id).collect();
         assert_eq!(ids, (book * LONG..(book + 1) * LONG).collect::<Vec<_>>());
-        assert_eq!(index.docs_visited() - visited, LONG, "the rest read in book {book} alone");
-        assert!(index.hits_read() - taken > LONG, "the bounded scan read no hit first");
+        // (every hit is asked for at once: no scan for the first places before)
+        assert_eq!(index.docs_visited() - visited, LONG, "read in book {book} alone");
+        assert_eq!(index.hits_read() - taken, LONG);
+
+        // a list cut within the first places reads no more than twice as many hits as these
+        for (max_hits, read) in [(10, 2048), (1023, 2048), (1024, LONG)] {
+            let visited = index.docs_visited();
+            let cut = index.search_options(&SearchOptions { max_hits: Some(max_hits), ..limited.clone() }).unwrap();
+            let got: Vec<u64> = cut.hits.iter().map(|h| h.line_id).collect();
+            assert_eq!((&got[..], cut.truncated()), (&ids[..max_hits as usize], true));
+            // (the search's thread, were it to read on, is done by then)
+            drop(cut);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(index.docs_visited() - visited, read, "at most {max_hits} hits");
+        }
+
+        // a page alone: the scan ends when the first places are taken and as many more hits found
+        // (every hit scores alike here); past them every hit is read, once
+        let visited = index.docs_visited();
+        let mut paged = index.search_options_streaming(&limited, None).unwrap();
+        paged.pull(50, None).unwrap();
+        assert_eq!(index.docs_visited() - visited, 2048);
+        paged.pull(usize::MAX, None).unwrap();
+        assert_eq!(index.docs_visited() - visited, 2048 + LONG);
+        assert_eq!(paged.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), ids);
     }
+}
+
+/// A relevance search whose scan passes no hit over scores each hit once, however far it is paged:
+/// a phrase (its bound is not reached), and any search with few more hits than places.
+///
+/// Catches: the complete order read again after the first places; hits lost or doubled where the
+/// base books and the others are read apart, or in several segments.
+#[test]
+fn a_scan_that_passes_no_hit_over_is_the_complete_order() {
+    const LINES: u64 = 6000;
+    let long = format!("{XA} {XF} {}", vec![XC; 40].join(" "));
+    let text = |i: u64| if i % 3 == 0 { long.clone() } else { format!("{XA} {XF} {XC}") };
+    let docs: Vec<LineDoc> = (0..LINES).map(|i| line(i, i, i / 500, &text(i))).collect();
+    let options = IndexOptions { positions: true, keep_marks: false };
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let one = build_one_segment(dirs[0].path(), options, &docs);
+    let several = LineIndex::create_sample(dirs[1].path(), options).unwrap();
+    for part in docs.chunks(2500) {
+        let mut writer = several.writer(50_000_000, 1).unwrap();
+        writer.no_merges();
+        part.iter().for_each(|doc| writer.add(doc).unwrap());
+        writer.commit(None).unwrap();
+    }
+    assert_eq!(several.reader().unwrap().searcher().segment_readers().len(), 3);
+    let words = ftslib_query_syntax::opts_plain(&format!("{XA} {XF}"));
+    let any = SearchOptions { order: ResultsOrder::Relevance, ..words };
+    let phrase = SearchOptions { proximity: Some(ProximitySpec::Ordered { gaps: vec![0] }), ..any.clone() };
+    let few = SearchOptions { books: Some(vec![1, 3, 4]), ..any };
+    for index in [&one, &several] {
+        for (o, hits) in [(&phrase, LINES), (&few, 1500)] {
+            for base_books in [vec![], vec![3, 4], vec![999]] {
+                let o = SearchOptions { base_books, ..o.clone() };
+                let want: Vec<u64> = index.search_options(&o).unwrap().hits.iter().map(|h| h.line_id).collect();
+                assert_eq!(want.len() as u64, hits);
+                let visited = index.docs_visited();
+                let mut paged = index.search_options_streaming(&o, None).unwrap();
+                paged.pull(50, None).unwrap();
+                paged.pull(usize::MAX, None).unwrap();
+                assert_eq!(paged.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), want);
+                // (base books that take all the places leave the others for later: 1,000 do not)
+                assert_eq!(index.docs_visited() - visited, hits, "{:?}", o.base_books);
+            }
+        }
+    }
+}
+
+/// A relevance order past its first places waits as docs and scores: its lines are read as the
+/// host asks for them, a chunk ahead at most.
+///
+/// Catches: every hit of a large result made into a line, and queued, for one more page.
+#[test]
+fn a_relevance_page_reads_the_lines_of_a_chunk_alone() {
+    const LINES: u64 = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let docs: Vec<LineDoc> = (0..LINES).map(|i| xline(i, 1, &format!("{XA} {XF} {XC}"), false)).collect();
+    let index = build_one_segment(dir.path(), IndexOptions { positions: true, keep_marks: false }, &docs);
+    let o = SearchOptions { order: ResultsOrder::Relevance, ..ftslib_query_syntax::opts_plain(&format!("{XA} {XF}")) };
+    // (the search's thread, were it to read on, has the time to)
+    let settled = || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        index.hits_read()
+    };
+    let before = settled();
+    let mut r = index.search_options_streaming(&o, None).unwrap();
+    // the first places, then chunks of 2,048, 4,096, ...
+    for (upto, read) in [(50, 1024), (1030, 1024 + 2048), (1100, 1024 + 2048), (3073, 1024 + 2048 + 4096)] {
+        r.pull(upto, None).unwrap();
+        assert!(r.hits.len() >= upto && !r.is_complete());
+        assert_eq!(settled() - before, read, "a page up to {upto}");
+    }
+    // a host that polls, or that asks for all, gets all
+    while !r.pull(0, Some(std::time::Duration::ZERO)).unwrap() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(r.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), (0..LINES).collect::<Vec<_>>());
+    assert_eq!(index.hits_read() - before, LINES);
+
+    // polling asks for no more than `max_hits` leaves
+    let (before, max_hits) = (settled(), 2000);
+    let mut cut = index.search_options_streaming(&SearchOptions { max_hits: Some(max_hits), ..o }, None).unwrap();
+    while !cut.pull(0, Some(std::time::Duration::ZERO)).unwrap() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!((cut.hits.len() as u64, cut.truncated()), (max_hits, true));
+    assert_eq!(settled() - before, 1024 + 2048);
 }
 
 /// The parts a scan is split into hold each doc to read once, in order.
@@ -4123,7 +4230,8 @@ fn a_search_in_one_book_reads_that_book_alone() {
 /// the start.
 #[test]
 fn scan_parts_hold_each_doc_once() {
-    use seforim_engine::search::searcher::{pool::search_pool, scan_parts};
+    use seforim_engine::search::searcher::scan_parts;
+    const PARTS: usize = 8;
     const MAX: u32 = 3_000_000;
     let long: Vec<(u32, u32)> = vec![(5, 5), (10, 400_000), (400_002, 900_000), (2_000_000, MAX - 1)];
     let many: Vec<(u32, u32)> = (0..MAX / 3).map(|i| (i * 3, i * 3 + 1)).collect();
@@ -4132,7 +4240,7 @@ fn scan_parts_hold_each_doc_once() {
         for start in [0, 8, 400_001, 500_000, MAX - 1] {
             let left: Vec<(u32, u32)> =
                 docs.iter().filter(|r| r.1 >= start).map(|r| (r.0.max(start), r.1)).collect();
-            let parts = scan_parts(start, MAX, Some(&docs));
+            let parts = scan_parts(start, MAX, Some(&docs), PARTS);
             let mut joined: Vec<(u32, u32)> = Vec::new();
             let mut end = start;
             for (lo, hi, own) in &parts {
@@ -4150,15 +4258,79 @@ fn scan_parts_hold_each_doc_once() {
             }
             assert!(joined == left, "from {start}: {} ranges, {} wanted", joined.len(), left.len());
             let wanted: u32 = left.iter().map(|r| r.1 - r.0 + 1).sum();
-            if wanted >= 1_000_000 && search_pool().current_num_threads() > 1 {
-                assert!(parts.len() > 1, "from {start}: {wanted} docs in one part");
-            }
+            assert_eq!(parts.len(), PARTS.min(wanted.div_ceil(wanted.div_ceil(PARTS as u32).max(1)) as usize), "from {start}");
         }
     }
     // every doc: the parts meet
-    let parts = scan_parts(8, MAX, None);
+    let parts = scan_parts(8, MAX, None, PARTS);
+    assert_eq!(parts.len(), PARTS);
     assert_eq!((parts[0].0, parts[parts.len() - 1].1), (8, MAX));
     assert!(parts.windows(2).all(|w| w[0].1 == w[1].0) && parts.iter().all(|p| p.2.is_none()));
+}
+
+/// A scan is split by what it costs, the docs of the clause that drives it, not by the segment.
+///
+/// Catches: a rare word's scan split over every thread (issue #72: slower with 4 threads than with
+/// one), parts whose scorers each read again up to a first hit far away, a common word read by one
+/// thread.
+#[test]
+fn a_scan_is_split_by_the_docs_that_drive_it() {
+    use seforim_engine::search::searcher::parts_worth;
+    const MAX: u32 = 8_000_000;
+    let all = u64::from(MAX);
+    // a rare word, whatever the threads; a common one: 2 parts a thread; one thread: one part
+    assert_eq!(parts_worth(20_000, 0, all, MAX, 16), 1);
+    assert_eq!(parts_worth(3_000_000, 0, all, MAX, 4), 8);
+    assert_eq!(parts_worth(3_000_000, 0, all, MAX, 1), 1);
+    // between them, by its docs
+    let some = parts_worth(130_000, 0, all, MAX, 16);
+    assert!((2..=4).contains(&some), "{some}");
+    // a common word in few of its docs
+    assert_eq!(parts_worth(3_000_000, 0, 50_000, MAX, 4), 1);
+    // the first hit in the middle: every part would read half the docs again, unless building a
+    // scorer reads none
+    assert_eq!(parts_worth(3_000_000, 1_500_000, all / 2, MAX, 4), 1);
+    assert_eq!(parts_worth(3_000_000, 0, all / 2, MAX, 4), 8);
+    // a cost above the segment's docs (a phrase's) counts as all of them; an empty segment
+    assert_eq!(parts_worth(u64::MAX, 0, all, MAX, 4), 8);
+    assert_eq!(parts_worth(0, 0, 0, 0, 4), 1);
+}
+
+/// Building a scorer reads up to the first hit where it has to look for it, and nothing for a word
+/// or a union of words, whose postings start there.
+///
+/// Catches: a word whose lines are all in the second half of a segment read by one thread.
+#[test]
+fn a_words_scorer_reads_nothing_up_to_its_first_hit() {
+    use seforim_engine::search::searcher::read_to_first;
+    use tantivy::query::{BooleanQuery, EnableScoring, Query};
+    // A and C from the middle on, B in every line but the last
+    let text = |i: u64| match i {
+        0..500 => XB.to_string(),
+        999 => format!("{XA} {XC}"),
+        _ => format!("{XA} {XB} {XC}"),
+    };
+    let docs: Vec<LineDoc> = (0..1000).map(|i| xline(i, 1, &text(i), false)).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_one_segment(dir.path(), IndexOptions { positions: true, keep_marks: false }, &docs);
+    let searcher = index.reader().unwrap().searcher();
+    let word = |word: &str| -> Box<dyn Query> {
+        let term = tantivy::Term::from_field_text(index.fields().text, word);
+        Box::new(tantivy::query::TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic))
+    };
+    let read = |query: Box<dyn Query>| {
+        let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher)).unwrap();
+        let mut read = 0;
+        for segment in searcher.segment_readers() {
+            let scorer = weight.scorer(segment, 1.0).unwrap();
+            read += read_to_first(scorer.as_ref(), segment.max_doc());
+        }
+        read
+    };
+    assert_eq!(searcher.segment_readers().len(), 1);
+    assert_eq!(read(word(XA)), 0);
+    assert_eq!(read(Box::new(BooleanQuery::union(vec![word(XA), word(XC)]))), 0);
+    assert!(read(Box::new(BooleanQuery::intersection(vec![word(XA), word(XB)]))) > 0);
 }
 
 /// An index with positions whose segment lost its positions file is refused

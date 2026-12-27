@@ -397,7 +397,7 @@ pub struct LineIndex {
     pub(crate) boundary_docs: std::sync::Arc<crate::search::_cross_line::BoundaryDocs>,
     /// Docs the same-section searches read so far (for the tests).
     pub(crate) section_docs_read: std::sync::atomic::AtomicU64,
-    /// Hits this index's searches took from their scans (for the tests).
+    /// Hits whose lines this index's searches read (for the tests).
     pub(crate) hits_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Docs this index's collecting and cross-line passes went over (for the tests).
     pub(crate) docs_visited: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1142,8 +1142,10 @@ impl LineIndex {
         self.section_docs_read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Tests only: hits this index's searches took from their scans so far,
-    /// before any decision on the positions (a cross-line pair not counted).
+    /// Tests only: hits whose lines (their line, book and position columns) this
+    /// index's searches read so far, before any decision on the positions: as a
+    /// scan takes them, a relevance order's as they are handed out (a cross-line
+    /// pair not counted).
     #[doc(hidden)]
     pub fn hits_read(&self) -> u64 {
         self.hits_read.load(std::sync::atomic::Ordering::Relaxed)

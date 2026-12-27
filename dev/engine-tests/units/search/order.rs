@@ -4,6 +4,8 @@ use seforim_engine::search::order::*;
 use seforim_engine::*;
 use tantivy::{Score, Term};
 
+mod complete;
+
 #[test]
 fn match_tiers_as_otzaria() {
     // Otzaria's own test (`match_tiers_order_exact_affix_spelling_typo`), its words escaped.
@@ -207,6 +209,99 @@ fn relevance_params_default_and_changed() {
     .unwrap();
     let b = o.to_request(false).unwrap().relevance_params.resolve();
     assert_eq!((b.tiers, b.fuzzy_lexical, b.fuzzy_exact), ([1.0, 2.0, 3.0, 4.0], 5.0, FUZZY_BOOST_EXACT));
+}
+
+/// JSON's 1e39 is infinity in 32 bits: such parameters are refused, not scored with.
+#[test]
+fn relevance_params_that_are_not_finite_are_refused() {
+    let (_d, index) = build(IndexOptions::default(), &[(1, A), (1, B)]);
+    let search = |json: &str| {
+        let o: SearchOptions = serde_json::from_str(json).unwrap();
+        index.search_options(&o).map(|r| r.hits.len())
+    };
+    let with = |params: &str| format!(r#"{{"terms":[{{"text":"{A}"}}],"order":"relevance","relevance_params":{params}}}"#);
+    assert_eq!(search(&with(r#"{"fuzzy_exact":1e38}"#)).unwrap(), 1);
+    for params in [
+        r#"{"tier_boosts":[1000,1e39,10,1]}"#,
+        r#"{"fuzzy_exact":1e39}"#,
+        r#"{"fuzzy_exact_bm25":-1e39}"#,
+        r#"{"fuzzy_lexical":1e39}"#,
+        r#"{"fuzzy_edit":1e39}"#,
+        r#"{"fuzzy_phrase":1e39}"#,
+        r#"{"typed_phrase":1e39}"#,
+    ] {
+        let error = search(&with(params)).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)), "{params}: {error}");
+    }
+}
+
+/// A search the filters leave no hit reports no cap that only the collecting of the scores' terms
+/// would reach: here the phrase's second word, which no segment's scorer walks (none has the first).
+#[test]
+fn a_cap_is_not_reported_for_scores_of_no_hit() {
+    let forms = ['\u{05D1}', '\u{05D2}', '\u{05D3}', '\u{05D6}', '\u{05D7}'].map(|c| format!("{X}{c}"));
+    let dir = tempfile::tempdir().unwrap();
+    let index = LineIndex::create_sample(dir.path(), IndexOptions::default()).unwrap();
+    let mut w = index.writer(50_000_000, 1).unwrap();
+    let mut add = |id: u64, book_id: u64, text: &str| {
+        w.add(&LineDoc { line_id: 100 + id, position: id, book_id, text: text.into(), scope_key: None, no_cross: false, extra: Vec::new() })
+            .unwrap();
+    };
+    add(0, 2, A);
+    for (id, form) in (1..).zip(&forms) {
+        add(id, 1, form);
+    }
+    w.commit(None).unwrap();
+    w.add(&LineDoc { line_id: 110, position: 10, book_id: 1, text: B.into(), scope_key: None, no_cross: false, extra: Vec::new() })
+        .unwrap();
+    w.commit(None).unwrap();
+    assert_eq!(index.reader().unwrap().searcher().segment_readers().len(), 2);
+
+    let wildcard = GroupSpec::Wildcard { pattern: format!("{X}*"), ignore_quotes: false };
+    let request = |books: Option<Vec<u64>>, decline_over_cap: bool| SearchRequest {
+        phrase_alternatives: vec![vec![word(Y), wildcard.clone()]],
+        max_expanded_terms: 3,
+        books,
+        decline_over_cap,
+        ..relevance(vec![word(A)])
+    };
+    // with a hit the words are collected for its score
+    let all = index.search(&request(None, false)).unwrap();
+    assert_eq!((ids(&all), all.truncated()), (vec![0], true));
+    // the only line is in another book
+    for decline_over_cap in [false, true] {
+        let none = index.search(&request(Some(vec![1]), decline_over_cap)).unwrap();
+        assert_eq!((ids(&none), none.truncated(), none.info().declined), (vec![], false, false));
+    }
+}
+
+/// The hits found with the next line come after the others, and among themselves a base book's
+/// first, then by position.
+#[test]
+fn base_books_come_first_among_cross_line_hits() {
+    let (start, end) = (format!("{C} {A}"), format!("{B} {C}"));
+    let both = format!("{A} {C} {B}");
+    let texts = [(1, &start), (1, &end), (2, &start), (2, &end), (3, &start), (3, &end), (4, &start), (4, &end), (5, &both)];
+    for positions in [true, false] {
+        let (_d, index) = build(IndexOptions { positions, keep_marks: false }, &texts.map(|(book, text)| (book, text.as_str())));
+        let request = |base_books: Vec<u64>, bm25_relevance: bool| SearchRequest {
+            cross_line: true,
+            base_books,
+            bm25_relevance,
+            ..relevance(vec![word(A), word(B)])
+        };
+        for (request, want) in [
+            (request(vec![], false), [8, 0, 2, 4, 6]),
+            (request(vec![4, 2], false), [8, 2, 6, 0, 4]),
+            // (no base books first in the plain BM25 order)
+            (request(vec![4, 2], true), [8, 0, 2, 4, 6]),
+        ] {
+            assert_eq!(ids(&index.search(&request).unwrap()), want, "positions={positions}");
+            let mut paged = index.search_streaming(&request, None).unwrap();
+            paged.pull(usize::MAX, None).unwrap();
+            assert_eq!(ids(&paged), want, "positions={positions}, streamed");
+        }
+    }
 }
 
 #[test]
@@ -722,65 +817,6 @@ fn stream_pauses_when_the_asked_hits_are_in() {
     }
 }
 
-/// Any-order words and words anywhere in relevance order, streamed: the
-/// first places come from a bounded scan of the first hits (the best score
-/// is adjacency, or every word), the rest are scored when read. The same
-/// hits and scores as the full sort: with many best-scoring hits (the scan
-/// finds the first page), with too few (the whole sort), and with base books
-/// (their hits first).
-#[test]
-fn bounded_relevance_first_places_equal_the_full_sort() {
-    let texts: Vec<(u64, String)> = (0..40_000u64)
-        .map(|i| {
-            let text = match i % 7 {
-                0 => format!("{A} {B} {C}"),
-                1 => format!("{B} {C} {A}"),
-                2 => format!("{A} {C} {D} {B}"),
-                3 => format!("{B} {A}"),
-                4 => format!("{C} {D}"),
-                5 => format!("{A} {C} {B} {A}"),
-                _ => format!("{B} {C} {D} {E} {A}"),
-            };
-            (i % 23, text)
-        })
-        .collect();
-    // few adjacent pairs: only every 100th line holds one (any order: the
-    // scan gives up, every hit is scored)
-    let sparse: Vec<(u64, String)> = (0..40_000u64)
-        .map(|i| (i % 23, if i % 100 == 0 { format!("{A} {B}") } else { format!("{A} {C} {D} {B}") }))
-        .collect();
-    let mut any_order = relevance(vec![word(A), word(B)]);
-    any_order.proximity = Some(ProximitySpec::AnyOrder { distance: 40 });
-    // words anywhere in the line (the count shape)
-    let anywhere = relevance(vec![word(A), word(B)]);
-    for texts in [texts, sparse] {
-        let refs: Vec<(u64, &str)> = texts.iter().map(|(b, t)| (*b, t.as_str())).collect();
-        let (_d, index) = build(IndexOptions { positions: true, keep_marks: false }, &refs);
-        for any in [any_order.clone(), anywhere.clone()] {
-            // no base book, two, one (the sparse lines: fewer base hits at
-            // the bound than a page, the base group is scored whole)
-            for request in [any.clone(), SearchRequest { base_books: vec![3, 8], ..any.clone() }, SearchRequest { base_books: vec![22], ..any.clone() }] {
-                // the reference: every hit scored (the bounded scan turned off;
-                // the other tests' searches give the same results either way)
-                index.set_search_paths(SearchPaths { bounded_scan: false, ..Default::default() });
-                let reference = index.search(&request).unwrap();
-                index.set_search_paths(SearchPaths::default());
-                let full = index.search(&request).unwrap();
-                assert!(full.hits.len() > 20_000, "{}", full.hits.len());
-                assert_eq!(ids(&full), ids(&reference));
-                assert_eq!(full.scores(), reference.scores());
-                let mut streamed = index.search_streaming(&request, None).unwrap();
-                let first = streamed.hits.len();
-                assert_eq!(ids(&streamed), ids(&full)[..first], "first page");
-                assert_eq!(streamed.scores().unwrap(), &full.scores().unwrap()[..first], "first page scores");
-                streamed.pull(usize::MAX, None).unwrap();
-                assert_eq!(ids(&streamed), ids(&full));
-                assert_eq!(streamed.scores(), full.scores());
-            }
-        }
-    }
-}
-
 /// BM25 scores of many hits (scored in ranges on the search pool) equal the
 /// scores of the same lines searched alone in a narrow position range
 /// (scored on one thread), in catalog order and best score first.
@@ -963,11 +999,9 @@ fn otzaria_relevance_ranks_as_otzaria() {
 }
 
 /// Orders made of whole groups of books stream group by group from the scorer, with no
-/// collect: a generation order (one group per generation, the books with none last) and a
-/// relevance order whose hits all score alike (one word, one tier: the base books, then the
-/// others). The same hits, order and scores as the full sort (the references: the catalog
-/// hits sorted here by generation then position; relevance with the scan ahead turned off),
-/// for books in runs (no range overlaps: no per-hit book check) and interleaved (every group's
+/// collect: a generation order (one group per generation, the books with none last; a relevance
+/// order whose hits all score alike does too: `complete.rs`). The same hits and order as the full
+/// sort (the catalog hits sorted here by generation then position), for books in runs (no range overlaps: no per-hit book check) and interleaved (every group's
 /// ranges overlap), with a book filter, a resume bound, and more generations than stream by
 /// groups (then collected and sorted).
 #[test]
@@ -1016,25 +1050,6 @@ fn group_orders_equal_the_full_sort() {
                 streamed.pull(usize::MAX, None).unwrap();
                 assert_eq!(ids(&streamed), expected);
             }
-        }
-        for request in [
-            relevance(vec![word(A)]),
-            SearchRequest { base_books: vec![3, 8, 40], ..relevance(vec![word(A)]) },
-            SearchRequest { base_books: vec![2], books: Some(vec![1, 2, 4, 7, 60]), ..relevance(vec![word(A)]) },
-        ] {
-            index.set_search_paths(SearchPaths { bounded_scan: false, ..Default::default() });
-            let reference = index.search(&request).unwrap();
-            index.set_search_paths(SearchPaths::default());
-            assert!(reference.scores().unwrap().iter().all(|&s| s == TIER_BOOSTS[0]));
-            let full = index.search(&request).unwrap();
-            assert_eq!(ids(&full), ids(&reference));
-            assert_eq!(full.scores(), reference.scores());
-            let mut streamed = index.search_streaming(&request, None).unwrap();
-            let first = streamed.hits.len();
-            assert_eq!(ids(&streamed), ids(&reference)[..first], "first page");
-            streamed.pull(usize::MAX, None).unwrap();
-            assert_eq!(ids(&streamed), ids(&reference));
-            assert_eq!(streamed.scores(), reference.scores());
         }
     }
 }
