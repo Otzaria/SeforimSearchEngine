@@ -1,5 +1,5 @@
 //! `seforim_engine::search::_doc_union`: the union of many terms' postings
-//! (one dominant spelling asked outside the heap, the rest in it) names the
+//! (one dominant spelling, a few common ones, many rare ones) names the
 //! same docs and positions as each term's postings read on its own, under
 //! random seeks and advances.
 
@@ -134,7 +134,7 @@ fn a_union_of_skewed_terms_names_each_terms_docs_and_positions() {
             };
             for round in 0..20u64 {
                 let mut u = DocUnion::open(
-                    &inverted,
+                    segment,
                     field,
                     terms,
                     IndexRecordOption::WithFreqsAndPositions,

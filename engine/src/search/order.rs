@@ -59,14 +59,15 @@
 //! (`SearchResult::notices`).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tantivy::postings::{Postings, SegmentPostings};
-use tantivy::query::{Bm25StatisticsProvider, Bm25Weight, PhraseScorer, SimpleUnion, Weight};
+use tantivy::postings::Postings;
+use tantivy::query::{Bm25StatisticsProvider, Bm25Weight, PhraseScorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocId, DocSet, InvertedIndexReader, Score, Searcher, SegmentReader, Term};
+use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term};
 
-use crate::search::_doc_union::DocUnion;
+use crate::search::_doc_union::{DocUnion, TermLists};
 use crate::search::matched_term::{MatchedTerm, SlotTerms};
 use crate::search::options::GroupSpec;
 use crate::search::searcher::{CancelToken, PlacedHit};
@@ -808,29 +809,201 @@ impl Bm25StatisticsProvider for SharedStatistics<'_> {
     }
 }
 
-/// The union of several terms' postings in one segment: tantivy's own
-/// [`SimpleUnion`] (frequencies summed, positions merged and deduplicated).
-type TermUnion = SimpleUnion<SegmentPostings>;
-
-/// The union of `terms` in this segment; None when no term is in it.
-fn open_union<S: AsRef<str>>(
-    inverted: &InvertedIndexReader,
-    field: Field,
-    terms: &[S],
-    option: IndexRecordOption,
-) -> Result<Option<TermUnion>> {
-    let mut postings = Vec::new();
-    for t in terms {
-        if let Some(p) = inverted.read_postings(&Term::from_field_text(field, t.as_ref()), option)? {
-            postings.push(p);
-        }
-    }
-    Ok((!postings.is_empty()).then(|| SimpleUnion::build(postings)))
+/// One word's terms: those its walk matched, or a typed word's spellings.
+#[derive(Clone, Copy)]
+enum Names<'a> {
+    Matched(&'a [MatchedTerm]),
+    Spelled(&'a [String]),
 }
 
-/// True when the union holds `doc` (docs asked in ascending order).
-fn holds(union: &mut TermUnion, doc: DocId) -> bool {
-    union.seek(doc) == doc
+impl<'a> From<&'a SlotTerms> for Names<'a> {
+    fn from(terms: &'a SlotTerms) -> Names<'a> {
+        Names::Matched(terms)
+    }
+}
+
+impl<'a> From<&'a Vec<MatchedTerm>> for Names<'a> {
+    fn from(terms: &'a Vec<MatchedTerm>) -> Names<'a> {
+        Names::Matched(terms)
+    }
+}
+
+impl<'a> From<&'a Vec<String>> for Names<'a> {
+    fn from(terms: &'a Vec<String>) -> Names<'a> {
+        Names::Spelled(terms)
+    }
+}
+
+/// What a [`Part`] scores.
+#[derive(Clone)]
+enum PartKind {
+    Const { boost: Score },
+    Exact { bm25: Bm25Weight, floor: Score, factor: Score },
+    Bm25 { bm25: Bm25Weight },
+    Phrase { bm25: Option<Bm25Weight>, slop: u32, constant: Option<Score> },
+    AllOf,
+    Span,
+}
+
+/// A [`Part`] on no segment yet.
+struct PartSpec<'a> {
+    kind: PartKind,
+    /// The terms of each of its words (one word, but for a phrase, `AllOf` and `Span`).
+    words: Vec<Names<'a>>,
+    /// The parts after it do not score either in a segment where one of its words has no term.
+    needed: bool,
+}
+
+impl<'a> PartSpec<'a> {
+    fn new(kind: PartKind, words: impl IntoIterator<Item = impl Into<Names<'a>>>) -> PartSpec<'a> {
+        PartSpec { kind, words: words.into_iter().map(Into::into).collect(), needed: false }
+    }
+
+    fn needed(self) -> PartSpec<'a> {
+        PartSpec { needed: true, ..self }
+    }
+
+    /// Its words' posting lists in `segment`; None when a word has no term there.
+    fn open(&self, segment: &SegmentReader, field: Field) -> Result<Option<PartLists>> {
+        let option = match self.kind {
+            PartKind::Const { .. } | PartKind::Bm25 { .. } | PartKind::AllOf => IndexRecordOption::Basic,
+            PartKind::Exact { .. } => IndexRecordOption::WithFreqs,
+            PartKind::Phrase { .. } | PartKind::Span => IndexRecordOption::WithFreqsAndPositions,
+        };
+        let mut words = Vec::with_capacity(self.words.len());
+        for names in &self.words {
+            let lists = match names {
+                Names::Matched(terms) => TermLists::of_terms(segment, field, terms, option)?,
+                Names::Spelled(terms) => TermLists::of_terms(segment, field, terms, option)?,
+            };
+            match lists {
+                Some(lists) => words.push(Arc::new(lists)),
+                None => return Ok(None),
+            }
+        }
+        if words.is_empty() {
+            return Ok(None);
+        }
+        let fieldnorms = match self.kind {
+            PartKind::Exact { .. } | PartKind::Bm25 { .. } | PartKind::Phrase { .. } => Some(segment.get_fieldnorms_reader(field)?),
+            PartKind::Const { .. } | PartKind::AllOf | PartKind::Span => None,
+        };
+        Ok(Some(PartLists { kind: self.kind.clone(), words, fieldnorms }))
+    }
+}
+
+/// A [`Part`]'s posting lists in one segment, opened once: every range of the segment's hits
+/// scores with its own [`Part`] over them.
+struct PartLists {
+    kind: PartKind,
+    words: Vec<Arc<TermLists>>,
+    /// For the kinds that score by BM25.
+    fieldnorms: Option<tantivy::fieldnorm::FieldNormReader>,
+}
+
+impl PartLists {
+    fn part(&self) -> Part {
+        let mut unions = self.words.iter().cloned().map(DocUnion::new);
+        let mut one = || unions.next().expect("a part has a word");
+        let fieldnorms = || self.fieldnorms.clone().expect("opened for this kind");
+        match &self.kind {
+            &PartKind::Const { boost } => Part::Const { union: one(), boost },
+            PartKind::Exact { bm25, floor, factor } => {
+                Part::Exact { union: one(), bm25: bm25.clone(), fieldnorms: fieldnorms(), floor: *floor, factor: *factor }
+            }
+            PartKind::Bm25 { bm25 } => Part::Bm25 { union: one(), bm25: bm25.clone(), fieldnorms: fieldnorms() },
+            PartKind::Phrase { .. } => {
+                let (scorer, constant) = self.phrase().expect("a phrase");
+                Part::Phrase { scorer: Box::new(scorer), constant }
+            }
+            PartKind::AllOf => Part::AllOf { unions: unions.collect() },
+            PartKind::Span => Part::Span { positions: vec![Vec::new(); self.words.len()], unions: unions.collect() },
+        }
+    }
+
+    /// A phrase's scorer (its words at the offsets 0..k) and its constant, if it scores one.
+    fn phrase(&self) -> Option<(PhraseScorer<PhraseWord>, Option<Score>)> {
+        let PartKind::Phrase { bm25, slop, constant } = &self.kind else { return None };
+        let slots = self.words.iter().cloned().map(PhraseWord::new).enumerate().collect();
+        let fieldnorms = self.fieldnorms.clone()?;
+        Some((PhraseScorer::new(slots, bm25.clone(), fieldnorms, *slop), *constant))
+    }
+}
+
+/// A phrase's word. The scorer checks the words' positions in the order of their size hints
+/// (tantivy `Intersection::new`), and with a slop the order decides how many occurrences it counts
+/// (`intersection_count_with_slop` pairs the first word's with the second's): the hint is part of
+/// the score, the doc count of the word's most frequent term.
+struct PhraseWord {
+    union: DocUnion,
+    size_hint: u32,
+}
+
+impl PhraseWord {
+    fn new(lists: Arc<TermLists>) -> PhraseWord {
+        PhraseWord { size_hint: lists.largest_doc_freq(), union: DocUnion::new(lists) }
+    }
+}
+
+impl DocSet for PhraseWord {
+    fn advance(&mut self) -> DocId {
+        self.union.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.union.seek(target)
+    }
+
+    fn doc(&self) -> DocId {
+        self.union.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.size_hint
+    }
+}
+
+impl Postings for PhraseWord {
+    fn term_freq(&self) -> u32 {
+        self.union.term_freq()
+    }
+
+    fn append_positions_with_offset(&mut self, offset: u32, output: &mut Vec<u32>) {
+        self.union.append_positions_with_offset(offset, output)
+    }
+}
+
+/// `open` on the search pool, where a word of many terms is read in parts.
+fn on_pool<T: Send>(open: impl FnOnce() -> T + Send) -> T {
+    crate::search::searcher::pool::search_pool().install(open)
+}
+
+/// `specs`' posting lists in `segment` (None: a part that scores nothing there; the parts after a
+/// `needed` one without a term are left out), opened in parallel on the search pool.
+fn open_parts(segment: &SegmentReader, field: Field, specs: &[PartSpec<'_>]) -> Result<Vec<Option<PartLists>>> {
+    use rayon::prelude::*;
+    on_pool(|| {
+        // the needed ones first: without one of them the parts after it are not opened
+        let mut specs = specs;
+        let mut parts: Vec<Option<PartLists>> = Vec::with_capacity(specs.len());
+        while let Some(at) = specs.iter().position(|spec| spec.needed) {
+            let needed = specs[at].open(segment, field)?;
+            let missing = needed.is_none();
+            parts.extend(specs[..at].par_iter().map(|spec| spec.open(segment, field)).collect::<Result<Vec<_>>>()?);
+            if missing {
+                return Ok(parts);
+            }
+            parts.push(needed);
+            specs = &specs[at + 1..];
+        }
+        parts.extend(specs.par_iter().map(|spec| spec.open(segment, field)).collect::<Result<Vec<_>>>()?);
+        Ok(parts)
+    })
+}
+
+/// The segments of ascending `keys`, each with the keys in it.
+fn by_segment(keys: &[(u32, DocId)]) -> impl Iterator<Item = (u32, &[(u32, DocId)])> {
+    keys.chunk_by(|a, b| a.0 == b.0).map(|keys| (keys[0].0, keys))
 }
 
 /// One part of a score, opened on one segment, asked docs in ascending order.
@@ -838,16 +1011,16 @@ enum Part {
     /// `boost` when the union holds the doc.
     Const { union: DocUnion, boost: Score },
     /// Fuzzy mode's exact word: floor + BM25 over the spellings' summed frequencies.
-    Exact { union: TermUnion, bm25: Bm25Weight, fieldnorms: tantivy::fieldnorm::FieldNormReader, floor: Score, factor: Score },
+    Exact { union: DocUnion, bm25: Bm25Weight, fieldnorms: tantivy::fieldnorm::FieldNormReader, floor: Score, factor: Score },
     /// Plain BM25 of a term union (term frequency 1, as a `Basic` term query).
     Bm25 { union: DocUnion, bm25: Bm25Weight, fieldnorms: tantivy::fieldnorm::FieldNormReader },
     /// Phrase BM25 (`similarity` Some) or a constant when it exists.
-    Phrase { scorer: Box<PhraseScorer<TermUnion>>, constant: Option<Score> },
+    Phrase { scorer: Box<PhraseScorer<PhraseWord>>, constant: Option<Score> },
     /// The union count when every union holds the doc (Otzaria's all-required
     /// const-1 words), else 0.
     AllOf { unions: Vec<DocUnion> },
     /// Any order: slot count + 1 / (1 + tightest span).
-    Span { unions: Vec<TermUnion>, positions: Vec<Vec<u32>> },
+    Span { unions: Vec<DocUnion>, positions: Vec<Vec<u32>> },
 }
 
 impl Part {
@@ -863,7 +1036,7 @@ impl Part {
                 }
             }
             Part::Exact { union, bm25, fieldnorms, floor, factor } => {
-                if !holds(union, doc) {
+                if !union.holds(doc) {
                     return (0.0, 0.0);
                 }
                 (
@@ -903,7 +1076,7 @@ impl Part {
             }
             Part::Span { unions, positions } => {
                 for (u, p) in unions.iter_mut().zip(positions.iter_mut()) {
-                    if !holds(u, doc) {
+                    if !u.holds(doc) {
                         return (0.0, 0.0);
                     }
                     u.positions(p);
@@ -1098,30 +1271,10 @@ fn scores_with(
         })
         .collect::<Result<_>>()?;
 
+    let specs = PlanSpecs::new(plan, main, &phrase_weights);
     // the unions and the phrase scorers only seek forward
     debug_assert!(keys.windows(2).all(|w| w[0] < w[1]), "keys must ascend");
-    // Many hits: the keys in contiguous ranges across the search pool, each
-    // range with its own unions and scorers (the score of a doc depends on
-    // that doc alone), then joined in key order.
-    let pool = crate::search::searcher::pool::search_pool();
-    let threads = pool.current_num_threads();
-    let out = if keys.len() >= PARALLEL_SCORE_MIN && threads > 1 {
-        use rayon::prelude::*;
-        let size = keys.len().div_ceil(threads * 2);
-        let parts: Vec<Result<Vec<RankScore>>> = pool.install(|| {
-            keys.par_chunks(size)
-                .map(|range| score_range(searcher, plan, main, &phrase_weights, range, cancel, None))
-                .collect()
-        });
-        let mut out = Vec::with_capacity(keys.len());
-        for part in parts {
-            out.extend(part?);
-        }
-        out
-    } else {
-        score_range(searcher, plan, main, &phrase_weights, keys, cancel, None)?
-    };
-    Ok(out)
+    scored_by_segments(keys, |ord| specs.open(searcher, ord, cancel), |segments, range| score_range(segments, range, cancel, None))
 }
 
 /// The best score a hit of `plan` can take, when every hit's score is
@@ -1173,7 +1326,7 @@ pub(crate) fn uniform_score(plan: &ScorePlan<'_>) -> Option<Score> {
     if terms.is_empty() {
         return None;
     }
-    // the vocalized field: no tiers, no fuzzy ranking, one constant (`MainWeights::open`)
+    // the vocalized field: no tiers, no fuzzy ranking, one constant (`MainWeights::specs`)
     if plan.vocalized {
         return Some(1.0);
     }
@@ -1216,11 +1369,21 @@ pub(crate) fn bounded_first_places(
         return Ok(None);
     }
     let (mut places, mut totals) = (Vec::with_capacity(first), Vec::with_capacity(first));
+    let specs = PlanSpecs::new(plan, Some(main), &[]);
     let mut budget = limit;
     let mut g = 0;
     while let Some((scan, whole)) = group(budget)? {
         let need = first - places.len();
-        let got = score_range(searcher, plan, Some(main), &[], &scan, cancel, Some((bound, need)))?;
+        // segment after segment, as far as the places need
+        let mut got: Vec<RankScore> = Vec::new();
+        for (ord, keys) in by_segment(&scan) {
+            let left = need - got.iter().filter(|s| **s == bound).count();
+            if left == 0 {
+                break;
+            }
+            let segment = HashMap::from([(ord, specs.open(searcher, ord, cancel)?)]);
+            got.extend(score_range(&segment, keys, cancel, Some((bound, left)))?);
+        }
         budget = budget.saturating_sub(got.len());
         debug_assert!(got.iter().all(|s| s.tier < bound.tier || (s.tier == bound.tier && s.rest <= bound.rest)));
         let at_bound = got.iter().filter(|s| **s == bound).count();
@@ -1286,62 +1449,90 @@ impl PendingScores {
 /// Relevance hits at or above this count are scored in parallel ranges.
 const PARALLEL_SCORE_MIN: usize = 32 * 1024;
 
-/// The scores of `keys` (ascending), one range of [`scores`].
+/// The parts a [`ScorePlan`]'s hits score with.
+struct PlanSpecs<'a> {
+    field: Field,
+    /// The main query's.
+    main: Vec<PartSpec<'a>>,
+    /// Which hits those score (None: all).
+    membership: Option<&'a dyn Weight>,
+    /// The phrase alternatives'.
+    phrases: Vec<PartSpec<'a>>,
+}
+
+/// [`PlanSpecs`] in one segment, shared by the ranges scoring its hits.
+struct PlanSegment<'a> {
+    segment: &'a SegmentReader,
+    main: Vec<Option<PartLists>>,
+    /// With the scorer that opened its lists, for the first range that asks: the others share them.
+    membership: Option<(&'a dyn Weight, Mutex<Option<Box<dyn tantivy::query::Scorer>>>)>,
+    phrases: Vec<Option<PartLists>>,
+}
+
+impl<'a> PlanSpecs<'a> {
+    fn new(plan: &'a ScorePlan<'_>, main: Option<&'a MainWeights>, phrase_weights: &[Option<Bm25Weight>]) -> PlanSpecs<'a> {
+        let phrases = plan.phrases.iter().zip(phrase_weights).map(|((_, terms), weight)| {
+            let kind = match weight {
+                // one word: 1; several words anywhere: 1 per word, all required
+                None => PartKind::AllOf,
+                Some(bm25) => PartKind::Phrase { bm25: Some(bm25.clone()), slop: 0, constant: None },
+            };
+            PartSpec::new(kind, terms)
+        });
+        PlanSpecs {
+            field: plan.field,
+            main: match (&plan.main, main) {
+                (Some(m), Some(w)) => w.specs(m, &plan.boosts),
+                _ => Vec::new(),
+            },
+            membership: plan.main_membership.as_deref(),
+            phrases: phrases.collect(),
+        }
+    }
+
+    /// Every part's posting lists in the segment `ord`.
+    fn open(&self, searcher: &'a Searcher, ord: u32, cancel: Option<&CancelToken>) -> Result<PlanSegment<'a>> {
+        CancelToken::check(cancel)?;
+        let segment = searcher.segment_reader(ord);
+        let membership = match self.membership {
+            Some(weight) => Some((weight, Mutex::new(Some(on_pool(|| weight.scorer(segment, 1.0))?)))),
+            None => None,
+        };
+        Ok(PlanSegment {
+            segment,
+            main: open_parts(segment, self.field, &self.main)?,
+            membership,
+            phrases: open_parts(segment, self.field, &self.phrases)?,
+        })
+    }
+}
+
+/// The scores of `keys` (ascending), one range of [`scores`]. `segments`: theirs.
 /// `until`: stop once this many scores equal this one are in (the scores
 /// so far returned).
 fn score_range(
-    searcher: &Searcher,
-    plan: &ScorePlan<'_>,
-    main: Option<&MainWeights>,
-    phrase_weights: &[Option<Bm25Weight>],
+    segments: &HashMap<u32, PlanSegment<'_>>,
     keys: &[(u32, DocId)],
     cancel: Option<&CancelToken>,
     until: Option<(RankScore, usize)>,
 ) -> Result<Vec<RankScore>> {
     let mut reached = 0usize;
-    let field = plan.field;
     let mut out = Vec::with_capacity(keys.len());
-    let mut start = 0;
-    while start < keys.len() {
-        let ord = keys[start].0;
-        let end = start + keys[start..].iter().take_while(|k| k.0 == ord).count();
-        let segment = searcher.segment_reader(ord);
-        let inverted = segment.inverted_index(field)?;
-        let mut main_parts = match (&plan.main, &main) {
-            (Some(m), Some(w)) => w.open(segment, &inverted, field, m, &plan.boosts)?,
-            _ => Vec::new(),
-        };
-        let mut membership = match &plan.main_membership {
-            Some(w) => Some(w.scorer(segment, 1.0)?),
+    for (ord, keys) in by_segment(keys) {
+        let PlanSegment { segment, main, membership, phrases } = &segments[&ord];
+        let mut main_parts: Vec<Part> = main.iter().flatten().map(PartLists::part).collect();
+        let mut phrase_parts: Vec<Part> = phrases.iter().flatten().map(PartLists::part).collect();
+        let mut membership = match membership {
+            Some((weight, first)) => {
+                let first = first.lock().unwrap_or_else(|e| e.into_inner()).take();
+                Some(match first {
+                    Some(scorer) => scorer,
+                    None => weight.scorer(segment, 1.0)?,
+                })
+            }
             None => None,
         };
-        let mut phrase_parts: Vec<Vec<Part>> = Vec::with_capacity(plan.phrases.len());
-        for ((_, terms), weight) in plan.phrases.iter().zip(phrase_weights) {
-            phrase_parts.push(match weight {
-                None => {
-                    // one word: 1; several words anywhere: 1 per word, all required
-                    let mut unions = Vec::with_capacity(terms.len());
-                    for t in terms {
-                        match DocUnion::open(&inverted, field, t, IndexRecordOption::Basic)? {
-                            Some(u) => unions.push(u),
-                            None => {
-                                unions.clear();
-                                break;
-                            }
-                        }
-                    }
-                    if unions.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![Part::AllOf { unions }]
-                    }
-                }
-                Some(bm25) => phrase_part(segment, &inverted, field, terms, Some(bm25.clone()), 0, None)?
-                    .into_iter()
-                    .collect(),
-            });
-        }
-        for (n, &(_, doc)) in keys[start..end].iter().enumerate() {
+        for (n, &(_, doc)) in keys.iter().enumerate() {
             if n % 4096 == 4095 && cancel.is_some_and(|t| t.is_cancelled()) {
                 return Err(Error::Cancelled);
             }
@@ -1364,10 +1555,8 @@ fn score_range(
                     add(p.score(doc));
                 }
             }
-            for parts in &mut phrase_parts {
-                for p in parts {
-                    add(p.score(doc));
-                }
+            for p in &mut phrase_parts {
+                add(p.score(doc));
             }
             out.push(score);
             if let Some((best, count)) = until {
@@ -1379,7 +1568,6 @@ fn score_range(
                 }
             }
         }
-        start = end;
     }
     Ok(out)
 }
@@ -1439,28 +1627,6 @@ impl tantivy::postings::Postings for TextPostings {
     fn append_positions_with_offset(&mut self, offset: u32, output: &mut Vec<u32>) {
         output.extend(self.positions.iter().map(|p| p + offset));
     }
-}
-
-/// A phrase of `terms` (one term list per slot, offsets 0..k) on one
-/// segment; None when a slot has no term there.
-fn phrase_part<G: AsRef<[T]>, T: AsRef<str>>(
-    segment: &SegmentReader,
-    inverted: &InvertedIndexReader,
-    field: Field,
-    terms: &[G],
-    bm25: Option<Bm25Weight>,
-    slop: u32,
-    constant: Option<Score>,
-) -> Result<Option<Part>> {
-    let mut slots = Vec::with_capacity(terms.len());
-    for (i, t) in terms.iter().enumerate() {
-        match open_union(inverted, field, t.as_ref(), IndexRecordOption::WithFreqsAndPositions)? {
-            Some(u) => slots.push((i, u)),
-            None => return Ok(None),
-        }
-    }
-    let fieldnorms = segment.get_fieldnorms_reader(field)?;
-    Ok(Some(Part::Phrase { scorer: Box::new(PhraseScorer::new(slots, bm25, fieldnorms, slop)), constant }))
 }
 
 /// The main query's segment-independent pieces.
@@ -1711,141 +1877,73 @@ impl MainWeights {
         Ok(w)
     }
 
-    fn open(
-        &self,
-        segment: &SegmentReader,
-        inverted: &InvertedIndexReader,
-        field: Field,
-        m: &MainPlan<'_>,
-        boosts: &Boosts,
-    ) -> Result<Vec<Part>> {
-        let mut parts = Vec::new();
-        let basic = IndexRecordOption::Basic;
-        let slot_const = |terms: &[MatchedTerm], boost: Score, parts: &mut Vec<Part>| -> Result<()> {
-            if let Some(union) = DocUnion::open(inverted, field, terms, basic)? {
-                parts.push(Part::Const { union, boost });
-            }
-            Ok(())
+    /// The parts a hit of `m` scores with.
+    fn specs<'a>(&'a self, m: &'a MainPlan<'_>, boosts: &Boosts) -> Vec<PartSpec<'a>> {
+        let mut parts: Vec<PartSpec<'a>> = Vec::new();
+        let phrase = |words: &'a [Vec<String>], bm25: Option<&Bm25Weight>, slop: u32, constant: Option<Score>| {
+            PartSpec::new(PartKind::Phrase { bm25: bm25.cloned(), slop, constant }, words)
         };
-        let fuzzy_parts = |f: &FuzzyWeights, parts: &mut Vec<Part>| -> Result<()> {
-            let fieldnorms = segment.get_fieldnorms_reader(field)?;
+        fn push_const<'a>(terms: Names<'a>, boost: Score, parts: &mut Vec<PartSpec<'a>>) {
+            parts.push(PartSpec::new(PartKind::Const { boost }, [terms]));
+        }
+        let fuzzy_parts = |f: &'a FuzzyWeights, parts: &mut Vec<PartSpec<'a>>| {
             for (spellings, bm25) in &f.exact {
-                if let Some(union) = open_union(inverted, field, spellings, IndexRecordOption::WithFreqs)? {
-                    parts.push(Part::Exact {
-                        union,
-                        bm25: bm25.clone(),
-                        fieldnorms: fieldnorms.clone(),
-                        floor: boosts.fuzzy_exact,
-                        factor: boosts.fuzzy_exact_bm25,
-                    });
-                }
+                let kind = PartKind::Exact { bm25: bm25.clone(), floor: boosts.fuzzy_exact, factor: boosts.fuzzy_exact_bm25 };
+                parts.push(PartSpec::new(kind, [spellings]));
             }
-            if !f.fuzzy_terms.is_empty() {
-                slot_const(&f.fuzzy_terms, boosts.fuzzy_edit, parts)?;
-            }
-            if !f.forms.is_empty() {
-                if let Some(union) = DocUnion::open(inverted, field, &f.forms, basic)? {
-                    parts.push(Part::Const { union, boost: boosts.fuzzy_lexical });
-                }
-            }
+            push_const((&f.fuzzy_terms).into(), boosts.fuzzy_edit, parts);
+            push_const((&f.forms).into(), boosts.fuzzy_lexical, parts);
             if let Some((spellings, bm25)) = &f.quoteless {
-                if let Some(union) = DocUnion::open(inverted, field, spellings, IndexRecordOption::Basic)? {
-                    parts.push(Part::Bm25 { union, bm25: bm25.clone(), fieldnorms: fieldnorms.clone() });
-                }
+                parts.push(PartSpec::new(PartKind::Bm25 { bm25: bm25.clone() }, [spellings]));
             }
-            Ok(())
         };
         match m.shape {
             Shape::Single if self.otzaria_word.is_some() => {
                 let (spellings, bm25) = self.otzaria_word.as_ref().unwrap();
-                if let Some(union) = DocUnion::open(inverted, field, spellings, IndexRecordOption::Basic)? {
-                    parts.push(Part::Bm25 { union, bm25: bm25.clone(), fieldnorms: segment.get_fieldnorms_reader(field)? });
-                }
+                parts.push(PartSpec::new(PartKind::Bm25 { bm25: bm25.clone() }, [spellings]));
             }
             Shape::Single => match (&self.tiers, &self.fuzzy[0]) {
                 (Some(tiers), _) => {
                     for (terms, boost) in tiers.iter().zip(boosts.tiers) {
-                        if !terms.is_empty() {
-                            slot_const(terms, boost, &mut parts)?;
-                        }
+                        push_const(terms.into(), boost, &mut parts);
                     }
                 }
-                (None, Some(f)) => fuzzy_parts(f, &mut parts)?,
-                (None, None) => slot_const(&m.terms[0], 1.0, &mut parts)?,
+                (None, Some(f)) => fuzzy_parts(f, &mut parts),
+                (None, None) => push_const((&m.terms[0]).into(), 1.0, &mut parts),
             },
             Shape::Count { .. } => {
                 for (i, terms) in m.terms.iter().enumerate() {
                     match &self.fuzzy[i] {
-                        Some(f) => fuzzy_parts(f, &mut parts)?,
+                        Some(f) => fuzzy_parts(f, &mut parts),
                         // a quoted word: scored by its phrase below
                         None if self.quoted_slot[i] => {}
-                        None => slot_const(terms, 1.0, &mut parts)?,
+                        None => push_const(terms.into(), 1.0, &mut parts),
                     }
                 }
                 for (terms, words, bm25) in &self.required {
-                    let mut unions = Vec::with_capacity(terms.len());
-                    for t in terms {
-                        match DocUnion::open(inverted, field, t, IndexRecordOption::Basic)? {
-                            Some(u) => unions.push(u),
-                            None => {
-                                unions.clear();
-                                break;
-                            }
-                        }
-                    }
-                    if !unions.is_empty() {
-                        parts.push(Part::AllOf { unions });
-                    }
-                    if let Some(p) = phrase_part(segment, inverted, field, words, Some(bm25.clone()), FUZZY_PHRASE_SLOP, None)? {
-                        parts.push(p);
-                    }
+                    parts.push(PartSpec::new(PartKind::AllOf, terms));
+                    parts.push(phrase(words, Some(bm25), FUZZY_PHRASE_SLOP, None));
                 }
                 if let Some(words) = &self.fuzzy_phrase {
-                    if let Some(p) = phrase_part(segment, inverted, field, words, None, FUZZY_PHRASE_SLOP, Some(boosts.fuzzy_phrase))? {
-                        parts.push(p);
-                    }
+                    parts.push(phrase(words, None, FUZZY_PHRASE_SLOP, Some(boosts.fuzzy_phrase)));
                 }
             }
             Shape::Phrase { .. } if self.lexical_phrase.is_some() => {
                 let (words, bm25) = self.lexical_phrase.as_ref().unwrap();
-                let mut unions = Vec::with_capacity(m.terms.len());
-                for t in &m.terms {
-                    match DocUnion::open(inverted, field, t, IndexRecordOption::Basic)? {
-                        Some(u) => unions.push(u),
-                        None => return Ok(parts),
-                    }
-                }
-                parts.push(Part::AllOf { unions });
-                if let Some(p) = phrase_part(segment, inverted, field, words, Some(bm25.clone()), FUZZY_PHRASE_SLOP, None)? {
-                    parts.push(p);
-                }
-                if let Some(p) = phrase_part(segment, inverted, field, words, None, FUZZY_PHRASE_SLOP, Some(boosts.fuzzy_phrase))? {
-                    parts.push(p);
-                }
+                parts.push(PartSpec::new(PartKind::AllOf, &m.terms).needed());
+                parts.push(phrase(words, Some(bm25), FUZZY_PHRASE_SLOP, None));
+                parts.push(phrase(words, None, FUZZY_PHRASE_SLOP, Some(boosts.fuzzy_phrase)));
             }
             Shape::Phrase { slop } => {
-                if let Some(p) = phrase_part(segment, inverted, field, &m.terms, self.phrase.clone(), slop, None)? {
-                    parts.push(p);
-                }
+                let kind = PartKind::Phrase { bm25: self.phrase.clone(), slop, constant: None };
+                parts.push(PartSpec::new(kind, &m.terms));
             }
-            Shape::AnyOrder => {
-                let mut unions = Vec::with_capacity(m.terms.len());
-                for t in &m.terms {
-                    match open_union(inverted, field, t, IndexRecordOption::WithFreqsAndPositions)? {
-                        Some(u) => unions.push(u),
-                        None => return Ok(parts),
-                    }
-                }
-                let positions = vec![Vec::new(); unions.len()];
-                parts.push(Part::Span { unions, positions });
-            }
+            Shape::AnyOrder => parts.push(PartSpec::new(PartKind::Span, &m.terms).needed()),
         }
         if let (Some(words), Some(boost)) = (&self.typed_phrase, boosts.typed_phrase) {
-            if let Some(p) = phrase_part(segment, inverted, field, words, None, 0, Some(boost))? {
-                parts.push(p);
-            }
+            parts.push(phrase(words, None, 0, Some(boost)));
         }
-        Ok(parts)
+        parts
     }
 }
 
@@ -1887,46 +1985,72 @@ pub(crate) fn bm25_scores(
     if slots.is_empty() {
         return Ok(vec![0.0; keys.len()]);
     }
-    // the scores of a run of ascending keys (each range its own unions)
-    let range = |keys: &[(u32, DocId)]| -> Result<Vec<Score>> {
-        let mut out = vec![0.0; keys.len()];
-        let mut i = 0;
-        while i < keys.len() {
-            let ord = keys[i].0;
-            let end = i + keys[i..].iter().take_while(|k| k.0 == ord).count();
+    let specs: Vec<PartSpec<'_>> = slots
+        .into_iter()
+        .map(|(names, bm25)| {
+            let kind = if term_freq_one { PartKind::Bm25 { bm25 } } else { PartKind::Exact { bm25, floor: 0.0, factor: 1.0 } };
+            PartSpec::new(kind, [Names::Matched(names)])
+        })
+        .collect();
+    summed_scores(searcher, field, &specs, keys, cancel)
+}
+
+/// The scores of ascending `keys`: what `specs`' parts add up to, their constants aside.
+fn summed_scores(
+    searcher: &Searcher,
+    field: Field,
+    specs: &[PartSpec<'_>],
+    keys: &[(u32, DocId)],
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<Score>> {
+    let open = |ord| {
+        CancelToken::check(cancel)?;
+        open_parts(searcher.segment_reader(ord), field, specs)
+    };
+    scored_by_segments(keys, open, |segments, keys| {
+        let mut out = Vec::with_capacity(keys.len());
+        for (ord, keys) in by_segment(keys) {
             CancelToken::check(cancel)?;
-            let segment = searcher.segment_reader(ord);
-            let inverted = segment.inverted_index(field)?;
-            let fieldnorms = segment.get_fieldnorms_reader(field)?;
-            let mut parts: Vec<(Option<TermUnion>, &Bm25Weight)> = Vec::with_capacity(slots.len());
-            for (names, bm25) in &slots {
-                parts.push((open_union(&inverted, field, names, IndexRecordOption::WithFreqs)?, bm25));
-            }
-            for (k, &(_, doc)) in keys[i..end].iter().enumerate() {
-                let mut sum: Score = 0.0;
-                for (union, bm25) in parts.iter_mut() {
-                    if let Some(u) = union {
-                        if holds(u, doc) {
-                            let tf = if term_freq_one { 1 } else { u.term_freq().max(1) };
-                            sum += bm25.score(fieldnorms.fieldnorm_id(doc), tf);
-                        }
-                    }
-                }
-                out[i + k] = sum;
-            }
-            i = end;
+            let mut parts: Vec<Part> = segments[&ord].iter().flatten().map(PartLists::part).collect();
+            out.extend(keys.iter().map(|&(_, doc)| parts.iter_mut().fold(0.0, |sum, part| sum + part.score(doc).1)));
         }
         Ok(out)
-    };
-    scored_in_ranges(keys, range)
+    })
+}
+
+/// The scores of ascending `keys`, a segment after the other (small ones several at a time): what
+/// `open` gives for a segment (its posting lists) is shared by the ranges scoring its keys (`score`)
+/// and freed before the next is opened.
+fn scored_by_segments<S: Sync, T: Send>(
+    keys: &[(u32, DocId)],
+    open: impl Fn(u32) -> Result<S>,
+    score: impl Fn(&HashMap<u32, S>, &[(u32, DocId)]) -> Result<Vec<T>> + Sync,
+) -> Result<Vec<T>> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut left = keys;
+    while !left.is_empty() {
+        let mut segments = HashMap::new();
+        let mut taken = 0;
+        for (ord, keys) in by_segment(left) {
+            segments.insert(ord, open(ord)?);
+            taken += keys.len();
+            if taken >= PARALLEL_SCORE_MIN {
+                break;
+            }
+        }
+        let (batch, after) = left.split_at(taken);
+        out.extend(scored_in_ranges(batch, |range| score(&segments, range))?);
+        left = after;
+    }
+    Ok(out)
 }
 
 /// The scores of ascending `keys`, `range` scoring one run of them: many keys in contiguous
 /// ranges across the search pool (a doc's score depends on that doc alone), joined in key order.
-fn scored_in_ranges(
+fn scored_in_ranges<T: Send>(
     keys: &[(u32, DocId)],
-    range: impl Fn(&[(u32, DocId)]) -> Result<Vec<Score>> + Sync,
-) -> Result<Vec<Score>> {
+    range: impl Fn(&[(u32, DocId)]) -> Result<Vec<T>> + Sync,
+) -> Result<Vec<T>> {
     let pool = crate::search::searcher::pool::search_pool();
     let threads = pool.current_num_threads();
     if keys.len() < PARALLEL_SCORE_MIN || threads < 2 {
@@ -1934,7 +2058,7 @@ fn scored_in_ranges(
     }
     use rayon::prelude::*;
     let size = keys.len().div_ceil(threads * 2);
-    let parts: Vec<Result<Vec<Score>>> = pool.install(|| keys.par_chunks(size).map(&range).collect());
+    let parts: Vec<Result<Vec<T>>> = pool.install(|| keys.par_chunks(size).map(&range).collect());
     let mut out = Vec::with_capacity(keys.len());
     for part in parts {
         out.extend(part?);
@@ -1966,36 +2090,14 @@ fn phrase_scores(
     cancel: Option<&CancelToken>,
 ) -> Result<Vec<Score>> {
     let phrases = phrase_weights(searcher, field, slot_terms)?;
-    // the scores of a run of ascending keys (each range its own phrase scorers)
-    let range = |keys: &[(u32, DocId)]| -> Result<Vec<Score>> {
-        let mut out = vec![0.0; keys.len()];
-        let mut i = 0;
-        while i < keys.len() {
-            let ord = keys[i].0;
-            let end = i + keys[i..].iter().take_while(|k| k.0 == ord).count();
-            CancelToken::check(cancel)?;
-            let segment = searcher.segment_reader(ord);
-            let inverted = segment.inverted_index(field)?;
-            for (slots, bm25) in &phrases {
-                let Some(Part::Phrase { mut scorer, .. }) =
-                    phrase_part(segment, &inverted, field, slots, Some(bm25.clone()), 0, None)?
-                else {
-                    continue;
-                };
-                for (k, &(_, doc)) in keys[i..end].iter().enumerate() {
-                    if scorer.doc() < doc {
-                        scorer.seek(doc);
-                    }
-                    if scorer.doc() == doc {
-                        out[i + k] += tantivy::query::Scorer::score(scorer.as_mut());
-                    }
-                }
-            }
-            i = end;
-        }
-        Ok(out)
-    };
-    scored_in_ranges(keys, range)
+    let mut out = vec![0.0; keys.len()];
+    // (one phrase after the other: their posting lists are not all open at once)
+    for (slots, bm25) in phrases {
+        let kind = PartKind::Phrase { bm25: Some(bm25), slop: 0, constant: None };
+        let scores = summed_scores(searcher, field, &[PartSpec::new(kind, &slots)], keys, cancel)?;
+        out.iter_mut().zip(scores).for_each(|(sum, score)| *sum += score);
+    }
+    Ok(out)
 }
 
 /// Orders `hits` (aligned with `scores`) by relevance: the tier (higher
@@ -2371,7 +2473,6 @@ fn bm25_window(
         let book_ids = fast.u64(searcher.schema().get_field_name(source.fields.book_id))?;
         let places = fast.u64(searcher.schema().get_field_name(source.fields.position))?;
         let sections = crate::index::lines::fast_u64_opt(segment, source.fields.section_id)?;
-        let inverted = segment.inverted_index(field)?;
         let fieldnorms = segment.get_fieldnorms_reader(field)?;
         // vocalized: only the lines carrying a mark (Otzaria's textVocalized field holds those)
         let marked: Option<std::collections::HashSet<DocId>> = match vocalized {
@@ -2402,7 +2503,7 @@ fn bm25_window(
             Some((line_ids.first(doc).unwrap_or(0), book, places.first(doc).unwrap_or(0), sections.first(doc).unwrap_or(0)))
         };
         if let Some(bm25) = &single {
-            let Some(mut union) = open_union(&inverted, field, &spellings_of[0], IndexRecordOption::Basic)? else {
+            let Some(mut union) = on_pool(|| DocUnion::open(segment, field, &spellings_of[0], IndexRecordOption::Basic))? else {
                 continue;
             };
             let mut doc = union.doc();
@@ -2417,12 +2518,14 @@ fn bm25_window(
         if positions {
             let mut sums: HashMap<DocId, Score> = HashMap::new();
             for (slots, bm25) in &phrases {
-                let Some(Part::Phrase { mut scorer, .. }) = phrase_part(segment, &inverted, field, slots, Some(bm25.clone()), 0, None)? else {
+                let kind = PartKind::Phrase { bm25: Some(bm25.clone()), slop: 0, constant: None };
+                let lists = on_pool(|| PartSpec::new(kind, slots).open(segment, field))?;
+                let Some((mut scorer, _)) = lists.and_then(|lists| lists.phrase()) else {
                     continue;
                 };
                 let mut doc = scorer.doc();
                 while doc != tantivy::TERMINATED {
-                    *sums.entry(doc).or_insert(0.0) += tantivy::query::Scorer::score(scorer.as_mut());
+                    *sums.entry(doc).or_insert(0.0) += tantivy::query::Scorer::score(&mut scorer);
                     doc = scorer.advance();
                 }
             }
@@ -2436,7 +2539,7 @@ fn bm25_window(
         // no positions: the lines holding every word, the phrase counted from their texts
         let mut unions = Vec::with_capacity(spellings_of.len());
         for s in &spellings_of {
-            match open_union(&inverted, field, s, IndexRecordOption::Basic)? {
+            match on_pool(|| DocUnion::open(segment, field, s, IndexRecordOption::Basic))? {
                 Some(u) => unions.push(u),
                 None => {
                     unions.clear();

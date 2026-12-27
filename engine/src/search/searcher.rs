@@ -1490,6 +1490,69 @@ impl SpanTermSource for AnySource {
         }
         Ok(all)
     }
+
+    fn report_terms(&self, reader: &SegmentReader) -> tantivy::Result<bool> {
+        let mut any = false;
+        for source in &self.0 {
+            any |= source.report_terms(reader)?;
+        }
+        Ok(any)
+    }
+}
+
+/// The lines holding a word of a slot of several alternatives (a ktiv word has up to 40 spellings,
+/// each walked on its own): one union of all their terms, each term's postings opened once. (A
+/// boolean query of the alternatives opens a union for each, on every thread.)
+#[derive(Clone)]
+struct AnyQuery {
+    field: tantivy::schema::Field,
+    source: Arc<dyn SpanTermSource>,
+}
+
+impl std::fmt::Debug for AnyQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnyQuery").field("field", &self.field).finish_non_exhaustive()
+    }
+}
+
+impl Query for AnyQuery {
+    fn weight(&self, _: tantivy::query::EnableScoring<'_>) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
+        Ok(Box::new(AnyWeight { query: self.clone(), lists: Default::default() }))
+    }
+}
+
+struct AnyWeight {
+    query: AnyQuery,
+    /// Shared by a segment's scorers (one per doc range).
+    lists: tantivy::query::SharedTermLists,
+}
+
+impl tantivy::query::Weight for AnyWeight {
+    fn collect_matched_terms(&self, reader: &SegmentReader) -> tantivy::Result<()> {
+        self.query.source.report_terms(reader)?;
+        Ok(())
+    }
+
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
+        let AnyQuery { field, source } = &self.query;
+        // every scorer reports the terms (a sink may have been drained since)
+        if !source.report_terms(reader)? {
+            return Ok(Box::new(tantivy::query::EmptyScorer));
+        }
+        let lists = self.lists.get_or_open(reader.segment_id(), || -> tantivy::Result<_> {
+            let infos = source.match_term_infos(reader)?;
+            let option = tantivy::schema::IndexRecordOption::Basic;
+            let inverted = reader.inverted_index(*field)?;
+            Ok(Some(vec![tantivy::query::TermLists::open(&inverted, &infos, option, reader.max_doc())?]))
+        })?;
+        let lists = lists.into_iter().flatten().next().expect("one word's lists");
+        Ok(Box::new(tantivy::query::ConstScorer::new(tantivy::query::DocUnion::scanning(lists), boost)))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<tantivy::query::Explanation> {
+        let found = self.scorer(reader, 1.0)?.seek(doc) == doc;
+        Ok(tantivy::query::Explanation::new("AnyQuery", f32::from(u8::from(found))))
+    }
 }
 
 /// What every walk of one search shares: the FM sidecar (leading `*`,
@@ -2221,19 +2284,10 @@ impl LineIndex {
                 self.group_query(group, sink, searcher, walk)?
             }
             GroupSpec::Capped { group, cap } => self.group_query(group, sink, searcher, Walk { cap: *cap, ..walk })?,
-            GroupSpec::Any { alternatives } => {
-                let mut parts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-                for a in alternatives {
-                    if let Some(q) = self.group_query(a, sink, searcher, walk)? {
-                        parts.push((Occur::Should, q));
-                    }
-                }
-                match parts.len() {
-                    0 => None,
-                    1 => parts.into_iter().next().map(|(_, q)| q),
-                    _ => Some(Box::new(BooleanQuery::new(parts))),
-                }
-            }
+            // one list of docs for the word, not one per alternative (issue #75)
+            GroupSpec::Any { .. } => self
+                .group_slot(group, sink, searcher, walk)?
+                .map(|source| Box::new(AnyQuery { field: self.fields.text, source }) as Box<dyn Query>),
             _ => self.leaf(group, sink, searcher, walk)?.map(Leaf::query),
         })
     }

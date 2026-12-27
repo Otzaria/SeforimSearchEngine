@@ -1,0 +1,76 @@
+# Memory and time of searches that expand words, on the full library (dev/micro-benchmarks/search_memory.rs):
+# this commit's engine beside an earlier one, on the same index and the same runner. Printed into the log.
+name: search-memory-full-library
+
+on:
+  push:
+    # a branch that changes how searches read the index is measured before it lands
+    branches: ['search-memory/**']
+  workflow_dispatch:
+    inputs:
+      db_tag:
+        description: Otzaria/SeforimLibrary release tag of seforim.db
+        default: v44-20261218123905
+      baseline:
+        description: engine commit to compare with (empty = none)
+        default: ""
+
+concurrency:
+  group: search-memory-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OUT: C:/bench
+  PYTHONUTF8: "1"
+  DB_TAG: ${{ inputs.db_tag || 'v44-20261218123905' }}
+  # on a branch: the master commit it left from
+  BASELINE: ${{ inputs.baseline }}
+
+jobs:
+  memory:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 50 }
+      - uses: ./.github/actions/full-library-setup
+        with: { db_tag: "${{ env.DB_TAG }}" }
+      - name: tools and the library index (with positions)
+        timeout-minutes: 60
+        run: |
+          printf 'TOOLS="engine demo"\nINDEXES="pos"\n' >> dev/full-library-runs/full-library.local.env
+          mkdir -p /c/bench
+          dev/full-library-runs/run-all.sh --steps detect,db,build-tools,build-indexes
+      - name: build the measurement, here and on the baseline
+        timeout-minutes: 45
+        run: |
+          cargo build --release --locked -p micro-benchmarks --example search_memory
+          cp target/release/examples/search_memory.exe "$RUNNER_TEMP/new.exe"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            git fetch -q --depth=50 origin master
+            BASELINE=$(git merge-base HEAD FETCH_HEAD)
+          fi
+          [ -n "$BASELINE" ] || exit 0
+          git fetch -q --depth=1 origin "$BASELINE"
+          git worktree add -q "$RUNNER_TEMP/baseline" "$BASELINE"
+          cp dev/micro-benchmarks/search_memory.rs "$RUNNER_TEMP/baseline/dev/micro-benchmarks/"
+          cd "$RUNNER_TEMP/baseline"
+          git submodule update -q --init engine/tantivy engine/SeforimSemanticSearch
+          grep -q '"search_memory"' dev/micro-benchmarks/Cargo.toml ||
+            printf '\n[[example]]\nname = "search_memory"\npath = "search_memory.rs"\n' >> dev/micro-benchmarks/Cargo.toml
+          cargo build --release --locked -p micro-benchmarks --example search_memory --target-dir "$GITHUB_WORKSPACE/target/baseline"
+          cp "$GITHUB_WORKSPACE/target/baseline/release/examples/search_memory.exe" "$RUNNER_TEMP/old.exe"
+          echo "baseline $BASELINE"
+      - name: this commit
+        timeout-minutes: 35
+        run: '"$RUNNER_TEMP/new.exe" C:/bench/indexes/ours-pos'
+      - name: the baseline
+        timeout-minutes: 35
+        run: '[ ! -f "$RUNNER_TEMP/old.exe" ] || "$RUNNER_TEMP/old.exe" C:/bench/indexes/ours-pos'
+      - name: this commit again (the disk cache is warm for both now)
+        timeout-minutes: 35
+        run: '"$RUNNER_TEMP/new.exe" C:/bench/indexes/ours-pos'
+      - name: this commit on one thread (what the doc ranges side by side gain)
+        timeout-minutes: 35
+        run: '"$RUNNER_TEMP/new.exe" C:/bench/indexes/ours-pos 1'
