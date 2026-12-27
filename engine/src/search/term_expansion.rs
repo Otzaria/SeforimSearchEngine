@@ -194,7 +194,8 @@ pub(crate) struct WeightPlan<'a> {
     /// term's edit distance); None = shortest first.
     pub rank: Option<tantivy::query::ExpansionRank>,
     /// The search's cancel flag: once set the walk visits no further
-    /// dictionary branch ([`Cancellable`]); None = not cancellable.
+    /// dictionary branch ([`Cancellable`]) and the cap's cut reads no more
+    /// postings; None = not cancellable.
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Under the cap, only terms with a document in this scope count (NE-013).
     pub scope: Option<tantivy::query::TermScope>,
@@ -234,6 +235,9 @@ impl WeightPlan<'_> {
         weight.set_zero_width_chars(zero_width_chars(self.marked_terms));
         if let Some(rank) = &self.rank {
             weight.set_expansion_rank(rank.clone());
+        }
+        if let Some(cancel) = &self.cancel {
+            weight.set_cancel_flag(cancel.clone());
         }
         weight
     }

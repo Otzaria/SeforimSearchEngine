@@ -1794,6 +1794,10 @@ impl WordReader<'_> {
                 let zero_width = ignore_nikud::zero_width_chars(marked_terms);
                 let (mut terms, mut truncated) = (Vec::new(), false);
                 for edge in [Edge::Text(0), Edge::Quote, Edge::Letter] {
+                    // (cut: the cap is full, and there are more)
+                    if truncated {
+                        break;
+                    }
                     let forms: BTreeSet<_> = terms.iter().map(|term: &Vec<u8>| zero_width.strip(term)).collect();
                     let left = self.cap.saturating_sub(forms.len());
                     drop(forms);
@@ -2007,8 +2011,11 @@ impl LineIndex {
             [(_, one)] => one.clone(),
             _ => Searcher::union(&parts.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>())?,
         };
-        let book_lines = self.one_book(&searcher, request)?;
-        let Narrowed { query, truncated } = self.line_candidates(&plan, request, &searcher, &parts, book_lines, cancel.as_ref())?;
+        let scope = self.docs_in_scope(&searcher, HitScope::of(request))?;
+        let book_lines = self.one_book(&searcher, request, scope.as_ref())?;
+        let docs = scope.as_ref().map(|scope| &scope.docs);
+        let Narrowed { query, truncated } =
+            self.line_candidates(&plan, request, &searcher, &parts, book_lines, docs, cancel.as_ref())?;
         if timing {
             eprintln!(
                 "  [timing] line regex candidates ({}): {:.1} ms",
@@ -2020,7 +2027,7 @@ impl LineIndex {
         let query: Box<dyn Query> = query.unwrap_or_else(|| Box::new(AllQuery));
         let collector = PlacedCollector {
             fields: self.fields,
-            scope: HitScope::of(request),
+            scope: scope.as_ref().map(|scope| scope.scope.clone()),
             drop_sections: None,
             keep_docs: false,
             after: request.after_position,
@@ -2040,7 +2047,7 @@ impl LineIndex {
         let weight: Arc<dyn tantivy::query::Weight> = Arc::from(query.weight(EnableScoring::disabled_from_searcher(&searcher))?);
         // catalog order (Otzaria sorts its line hits by catalogue) or generation
         // order, streamed as a word search's
-        let source = self.order_scan(&weight, &searcher, &collector, request, cancel.as_ref())?;
+        let source = self.order_scan(&weight, &searcher, &collector, request, scope.as_ref(), cancel.as_ref())?;
         let notices = if request.order == ResultsOrder::Relevance {
             vec![NOTICE_LINE_REGEX_CATALOG.to_string()]
         } else {
@@ -2054,7 +2061,8 @@ impl LineIndex {
     /// (rarest first), plus the lines with a word too long to be a term (no
     /// clause can name it); every line when no clause narrows the search, or
     /// the index has no line flags (a too-long word's lines are unknown).
-    /// `book_lines`: [`LineIndex::one_book`] of `request`.
+    /// `book_lines`: [`LineIndex::one_book`] of `request`; `scope`: its docs ([`LineIndex::docs_in_scope`]).
+    #[allow(clippy::too_many_arguments)]
     fn line_candidates(
         &self,
         plan: &LinePlan,
@@ -2062,19 +2070,19 @@ impl LineIndex {
         searcher: &Searcher,
         parts: &[(&LineIndex, Searcher)],
         book_lines: Option<u64>,
+        scope: Option<&TermScope>,
         cancel: Option<&CancelToken>,
     ) -> Result<Narrowed> {
         // a fragment open at its start reads the FM sidecar (any place in a
         // term) when every part of the search has one; else it walks
         let sidecars = line_sidecars(searcher, parts, cancel)?;
-        let scope = self.docs_in_scope(searcher, request)?.map(|(scope, _)| scope);
         let mut reader = WordReader {
             index: self,
             searcher,
             sidecars: sidecars.as_deref(),
             cancel,
             cap: if book_lines.is_some() { 0 } else { request.max_expanded_terms },
-            scope: scope.clone().filter(|_| request.cap_in_scope),
+            scope: scope.filter(|_| request.cap_in_scope).cloned(),
             most: most_postings(book_lines),
             steps: Steps::new(book_lines),
             known: Default::default(),
@@ -2117,7 +2125,7 @@ impl LineIndex {
         // its terms to narrow (`/אמר לו$/`: the words far apart in a line are
         // no candidate); the walk is shared (issue #55 item 63)
         let least = clauses.first().map(|(postings, ..)| *postings);
-        let shapes = self.shape_query(plan, &mut reader, least, scope.as_ref())?;
+        let shapes = self.shape_query(plan, &mut reader, least, scope)?;
         let mut must: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for (_, terms, is_cut) in clauses {
             if terms.is_empty() {
@@ -2135,7 +2143,7 @@ impl LineIndex {
             }
             // (only a clause that limits the hits can have cut any)
             truncated |= is_cut;
-            must.push((Occur::Must, self.any_of(terms.iter().cloned().collect(), scope.as_ref())));
+            must.push((Occur::Must, self.any_of(terms.iter().cloned().collect(), scope)));
         }
         if let Some(shapes) = shapes {
             truncated |= shapes.truncated;
@@ -2239,6 +2247,7 @@ impl LineIndex {
                     shape: kept,
                     terms: terms.clone(),
                     scope: scope.cloned(),
+                    cancel: reader.cancel.cloned(),
                 };
                 alternatives.push(Box::new(shape));
             }

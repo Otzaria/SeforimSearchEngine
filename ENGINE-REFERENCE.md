@@ -4100,10 +4100,15 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
 - **A line pattern's open word is asked last** (`_line_shape.rs`, `BroadScorer`): of an atom in over
   64 lists with 16 times the postings of the rarest atom, only the positions in the lines the
   other atoms leave (their distances checked) are read, in batches of 128 lines and more. Atoms of
-  the same terms share one reader. The candidates are the same. Tests
+  the same terms share one reader. The candidates are the same. A segment's first hit is looked for
+  once (`ShapeWeight::first`): the scorers of its other doc ranges and groups of books start there. A
+  cancel ends the scorer at its next batch, or within 1,024 lines looked at, and who reads it asks the
+  token before it takes that for the end of the hits (`drain_alive`, `first_scorers`,
+  `Scan::group`). Tests
   `line_regex_candidates_hold_every_match_with_broad_words`, `dev/engine-tests/regex_work.rs` (what
   is walked and read, on a library and on one four times its size).
-- **In one book the posting lists are read there alone**: the scope's docs in each segment go to
+- **In one book the posting lists are read there alone**: the scope's docs in each segment
+  (`LineIndex::docs_in_scope`, looked up once a search) go to
   `TermLists::open_within` (words, phrases, line shapes, scores), which decodes the blocks in that
   range and leaves out lists with nothing there. (A term's dictionary entry and the skip data of a
   list of 128 lines or more are still read for each.) `_book_regex.rs` first tries a walk worth 64

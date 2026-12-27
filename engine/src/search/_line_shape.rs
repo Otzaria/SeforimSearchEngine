@@ -57,6 +57,7 @@ use tantivy::postings::{Postings, TermInfo};
 use tantivy::DocSet;
 
 use crate::search::_doc_union::{DocUnion, PositionsOf, TermLists};
+use crate::search::searcher::CancelToken;
 use crate::tokenizer::character_classifier::{is_quote, is_transparent, is_word_char, is_word_mark};
 use crate::tokenizer::html_tokenizer::LINE_PART_BREAK;
 
@@ -809,6 +810,9 @@ pub struct ShapeQuery {
     pub terms: Vec<Terms>,
     /// Only these docs are asked for (the search's scope): the lists are read there alone.
     pub scope: Option<tantivy::query::TermScope>,
+    /// Once cancelled a scorer ends where it is. Who reads one asks the token when it ends: that
+    /// is then not the end of the hits.
+    pub cancel: Option<CancelToken>,
 }
 
 /// Index terms (their bytes), shared by the conditions that name the same ones.
@@ -816,7 +820,7 @@ pub type Terms = std::sync::Arc<std::collections::BTreeSet<Vec<u8>>>;
 
 impl tantivy::query::Query for ShapeQuery {
     fn weight(&self, _: tantivy::query::EnableScoring<'_>) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
-        Ok(Box::new(ShapeWeight { query: self.clone(), lists: tantivy::query::SharedTermLists::default() }))
+        Ok(Box::new(ShapeWeight { query: self.clone(), lists: Default::default(), first: Default::default() }))
     }
 }
 
@@ -824,6 +828,9 @@ struct ShapeWeight {
     query: ShapeQuery,
     /// Those of [`ShapeQuery::own_terms`], shared by a segment's scorers (one per doc range).
     lists: tantivy::query::SharedTermLists,
+    /// Each segment's first hit (TERMINATED: none), once a scorer found it: the segment's other
+    /// scorers (one per doc range and per group of books) start there and do not look for it again.
+    first: std::sync::Mutex<std::collections::HashMap<tantivy::index::SegmentId, tantivy::DocId>>,
 }
 
 impl ShapeQuery {
@@ -894,6 +901,11 @@ pub fn set_broad_bounds_for_tests(times: u64, lists: usize) {
 impl tantivy::query::Weight for ShapeWeight {
     fn scorer(&self, reader: &tantivy::SegmentReader, _boost: tantivy::Score) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
         let query = &self.query;
+        let known = || self.first.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = known().get(&reader.segment_id()).copied();
+        if first == Some(tantivy::TERMINATED) {
+            return Ok(Box::new(tantivy::query::EmptyScorer));
+        }
         let Some(lists) = self.lists.get_or_open(reader.segment_id(), || query.open_lists(reader))? else {
             return Ok(Box::new(tantivy::query::EmptyScorer));
         };
@@ -907,15 +919,25 @@ impl tantivy::query::Weight for ShapeWeight {
             _ => None,
         };
         let broad: Vec<bool> = lists.iter().map(|lists| lists.is_places_alone()).collect();
+        let cancel = &query.cancel;
+        let keep_first = |doc: tantivy::DocId| {
+            // (a cancelled scorer's end says nothing)
+            if first.is_none() && !cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                known().insert(reader.segment_id(), doc);
+            }
+        };
         if !broad.contains(&true) {
-            let scorer = ShapeScorer::new(query.shape.clone(), &of, &lists, line_last, false);
+            let scorer = ShapeScorer::new(query.shape.clone(), &of, &lists, line_last, false, first, cancel.clone());
+            keep_first(scorer.doc());
             return Ok(Box::new(scorer));
         }
         let keep: Vec<bool> = of.iter().map(|&own| !broad[own]).collect();
         let shape = without(&query.shape, &keep).expect("the rarest atom is kept");
         let kept: Vec<usize> = of.iter().copied().filter(|&own| !broad[own]).collect();
-        let narrow = ShapeScorer::new(shape, &kept, &lists, line_last.clone(), true);
-        Ok(Box::new(BroadScorer::new(narrow, query.shape.clone(), &of, &broad, &lists, line_last)))
+        let narrow = ShapeScorer::new(shape, &kept, &lists, line_last.clone(), true, first, cancel.clone());
+        let scorer = BroadScorer::new(narrow, query.shape.clone(), &of, &broad, &lists, line_last, first);
+        keep_first(scorer.doc());
+        Ok(Box::new(scorer))
     }
 
     fn explain(&self, _reader: &tantivy::SegmentReader, _doc: tantivy::DocId) -> tantivy::Result<tantivy::query::Explanation> {
@@ -957,7 +979,12 @@ struct ShapeScorer {
     /// Lines holding every atom the check decided, and those it kept.
     seen: u32,
     kept: u32,
+    /// See [`ShapeQuery::cancel`]; asked at every [`CANCEL_LOOKS`]-th line looked at.
+    cancel: Option<CancelToken>,
+    looks: u32,
 }
+
+const CANCEL_LOOKS: u32 = 1024;
 
 /// Lines decided before the check may be turned off.
 const CHECK_SAMPLE: u32 = 1024;
@@ -968,8 +995,17 @@ const CHECK_SAMPLE: u32 = 1024;
 const CHECK_KEEPS: u32 = 15;
 
 impl ShapeScorer {
-    /// `of`: each atom's lists among `lists`. `always`: see the field.
-    fn new(shape: Shape, of: &[usize], lists: &[std::sync::Arc<TermLists>], line_last: LineLast, always: bool) -> ShapeScorer {
+    /// `of`: each atom's lists among `lists`. `always`: see the field. `first`: a line that fits and
+    /// has no hit of the search before it, where the scorer starts (None: its first one is looked for).
+    fn new(
+        shape: Shape,
+        of: &[usize],
+        lists: &[std::sync::Arc<TermLists>],
+        line_last: LineLast,
+        always: bool,
+        first: Option<tantivy::DocId>,
+        cancel: Option<CancelToken>,
+    ) -> ShapeScorer {
         let mut own: Vec<usize> = Vec::new();
         let of = of.iter().map(|lists| {
             own.iter().position(|o| o == lists).unwrap_or_else(|| {
@@ -995,9 +1031,13 @@ impl ShapeScorer {
             always,
             seen: 0,
             kept: 0,
+            cancel,
+            looks: 0,
         };
-        let first = scorer.unions[scorer.lead[0]].doc();
-        scorer.doc = scorer.settle(first);
+        scorer.doc = first.unwrap_or_else(|| {
+            let first = scorer.unions[scorer.lead[0]].doc();
+            scorer.settle(first)
+        });
         scorer
     }
 
@@ -1011,12 +1051,16 @@ impl ShapeScorer {
     }
 
     /// The first doc at or after `target` where every atom is and the
-    /// positions fit (TERMINATED: none).
+    /// positions fit (TERMINATED: none, or the search is cancelled).
     fn settle(&mut self, mut target: tantivy::DocId) -> tantivy::DocId {
         let last_union = *self.of.last().expect("one atom at least");
         loop {
             if target == tantivy::TERMINATED {
                 return target;
+            }
+            self.looks = self.looks.wrapping_add(1);
+            if self.looks % CANCEL_LOOKS == 0 && self.is_cancelled() {
+                return tantivy::TERMINATED;
             }
             // leapfrog: every union on one doc; `$` is checked as soon as the
             // last atom is there (its positions against `line_last`), before
@@ -1069,6 +1113,10 @@ impl ShapeScorer {
         }
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+    }
+
     /// [`positions_fit`] reading each atom's positions only when the chain
     /// gets to it: a line ruled out at an early atom reads no later one's.
     fn chain_fits(&mut self, line_last: u64) -> bool {
@@ -1091,7 +1139,9 @@ impl DocSet for ShapeScorer {
         if self.doc == tantivy::TERMINATED {
             return self.doc;
         }
-        let next = self.unions[self.lead[0]].advance();
+        let lead = &mut self.unions[self.lead[0]];
+        // (a scorer that started at a known line: the unions are still before it)
+        let next = if lead.doc() < self.doc { lead.seek(self.doc + 1) } else { lead.advance() };
         self.doc = self.settle(next);
         self.doc
     }
@@ -1149,8 +1199,17 @@ enum Source {
 }
 
 impl BroadScorer {
-    /// `of`: each atom's lists among `lists`; `broad`: which of those are.
-    fn new(narrow: ShapeScorer, shape: Shape, of: &[usize], broad: &[bool], lists: &[std::sync::Arc<TermLists>], line_last: LineLast) -> BroadScorer {
+    /// `of`: each atom's lists among `lists`; `broad`: which of those are. `first`: the first hit, where
+    /// `narrow` stands too (None: it is looked for).
+    fn new(
+        narrow: ShapeScorer,
+        shape: Shape,
+        of: &[usize],
+        broad: &[bool],
+        lists: &[std::sync::Arc<TermLists>],
+        line_last: LineLast,
+        first: Option<tantivy::DocId>,
+    ) -> BroadScorer {
         let mut narrow_of = narrow.of.iter();
         let source = |&own: &usize| match broad[own] {
             true => Source::Broad(broad[..own].iter().filter(|&&is_broad| is_broad).count()),
@@ -1167,22 +1226,28 @@ impl BroadScorer {
             line_last,
             batch: FIRST_BATCH,
             most: passed.clamp(FIRST_BATCH, MOST_BATCH),
-            found: Vec::new(),
+            found: first.into_iter().collect(),
             at: 0,
         };
-        scorer.find();
+        if first.is_none() {
+            scorer.find();
+        }
         scorer
     }
 
-    /// Reads batches until one has a hit, or there is no line left.
+    /// Reads batches until one has a hit, or there is no line left, or the search is cancelled.
     fn find(&mut self) {
+        // (a first hit that was known: `narrow` still stands on it)
+        if let Some(&last) = self.found.last().filter(|&&last| self.narrow.doc() <= last) {
+            self.narrow.seek(last + 1);
+        }
         self.at = 0;
         self.found.clear();
         let mut docs = Vec::new();
         // the narrow atoms' positions in `docs`, one after the other, and where each ends
         let (mut places, mut ends) = (Vec::new(), Vec::new());
         let mut positions: Vec<Vec<u32>> = vec![Vec::new(); self.shape.atoms.len()];
-        while self.found.is_empty() && self.narrow.doc() != tantivy::TERMINATED {
+        while self.found.is_empty() && self.narrow.doc() != tantivy::TERMINATED && !self.narrow.is_cancelled() {
             docs.clear();
             places.clear();
             ends.clear();

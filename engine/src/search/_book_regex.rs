@@ -23,7 +23,7 @@ use crate::search::_regex::line::library::FEW_LINES;
 use crate::search::_same_section::{self as same_section, DocRanges};
 use crate::search::options::RegexTerms;
 use crate::search::searcher::pool::{parallel, search_pool, PARALLEL_MIN_BYTES};
-use crate::search::searcher::{plain_words, CancelToken, HitScope};
+use crate::search::searcher::{plain_words, CancelToken, HitScope, ScopeDocs};
 use crate::search::term_expansion::options_automaton::run;
 use crate::tokenizer::character_classifier::is_indexable_len;
 use crate::tokenizer::html_tokenizer::scan_parts;
@@ -120,11 +120,15 @@ impl LineIndex {
         if words.is_empty() {
             return Ok(None);
         }
+        let scope = HitScope::of(request).filter(|scope| scope.may_be_one_book(request));
         let searcher = index.request_searcher(&plan.peers)?;
-        let Some(book_lines) = index.one_book(&searcher, request)? else {
+        let Some(scope) = index.docs_in_scope(&searcher, scope)? else {
             return Ok(None);
         };
-        let ranges = index.regex_ranges(&searcher, request)?;
+        let Some(book_lines) = index.one_book(&searcher, request, Some(&scope))? else {
+            return Ok(None);
+        };
+        let ranges = index.regex_ranges(&searcher, request, &scope)?;
         let walk = |words: &[RegexWord], lines: u64| {
             index.walk_for_book(words, &searcher, lines, &ranges, cancel.as_ref())
         };
@@ -134,7 +138,13 @@ impl LineIndex {
         let has_plain = !plain_words(request).is_empty();
         let mut found = walk(&words, if has_plain { FEW_LINES } else { book_lines })?;
         if has_plain && found.len() < words.len() {
-            let query = index.plain_word_lines(request, &plan.peers, &searcher, cancel.as_ref())?;
+            let query = index.plain_word_lines(
+                request,
+                &plan.peers,
+                &searcher,
+                Some(&scope),
+                cancel.as_ref(),
+            )?;
             plain = query
                 .map(|query| docs_of(query.as_ref(), &searcher, &ranges, cancel.as_ref()))
                 .transpose()?;
@@ -158,7 +168,7 @@ impl LineIndex {
                 ranges,
                 index: (index.fields.book_id, index.fields.line_id),
                 searcher,
-                books: HitScope::of(request).and_then(|scope| scope.books().cloned()),
+                books: scope.scope.books().cloned(),
                 plain,
                 segment: 0,
                 open: None,
@@ -191,25 +201,26 @@ impl LineIndex {
 
     /// The docs, per segment, a search of `request` (limited to one book) reads words in: its
     /// scope's, with the rest of the sections it cuts when a section decides, and the line after
-    /// when a match may run into it.
-    fn regex_ranges(&self, searcher: &Searcher, request: &SearchRequest) -> Result<Vec<DocRanges>> {
-        let mut scope = HitScope::of(request);
-        if request.cross_line {
-            scope = scope.map(|scope| scope.with_next_lines().into());
-        }
+    /// when a match may run into it. `scope`: the request's.
+    fn regex_ranges(
+        &self,
+        searcher: &Searcher,
+        request: &SearchRequest,
+        scope: &ScopeDocs,
+    ) -> Result<Vec<DocRanges>> {
+        let with_next = if request.cross_line {
+            self.docs_in_scope(searcher, Some(scope.scope.with_next_lines().into()))?
+        } else {
+            None
+        };
+        let scope = with_next.as_ref().unwrap_or(scope);
         let has_sections =
             request.same_section || request.exclude.as_ref().is_some_and(|e| e.same_section);
         if has_sections {
             same_section::require(self)?;
-            return self.section_ranges(searcher, scope.as_deref());
+            return self.section_ranges(searcher, Some(scope));
         }
-        let Some(scope) = scope else {
-            return Ok(Vec::new());
-        };
-        let segments = searcher.segment_readers().iter();
-        segments
-            .map(|segment| self.scope_doc_ranges(searcher, segment, &scope))
-            .collect()
+        Ok(scope.by_segment(searcher))
     }
 }
 

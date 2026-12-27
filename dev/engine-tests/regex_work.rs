@@ -2,8 +2,11 @@
 //! has four times the lines: the work follows what the search can find, not the library. In a
 //! program of its own, one test: the counts are the process's.
 
+use seforim_engine::search::_line_shape::{ShapeQuery, Terms};
+use seforim_engine::search::_regex::parse_line;
 use seforim_engine::*;
-use tantivy::query::{MatchedTermsSink, TermLists};
+use tantivy::query::{EnableScoring, MatchedTermsSink, Query, Scorer, TermLists};
+use tantivy::TERMINATED;
 
 /// The words of an open pattern (`[א-י]..`): so many, one of them in most lines.
 const FORMS: usize = 80;
@@ -137,6 +140,122 @@ fn in_the_first_book(index: &LineIndex) -> (Vec<u64>, u64, u64) {
     counted(|| index.search(&request).unwrap())
 }
 
+/// The positions query of `first` and then one of the forms, a word between them at most as
+/// `pattern` says.
+fn before_a_form(
+    index: &LineIndex,
+    pattern: &str,
+    first: &str,
+    cancel: &CancelToken,
+) -> ShapeQuery {
+    let [shape] = &parse_line(pattern).unwrap().shapes[..] else {
+        panic!("{pattern}: one chain");
+    };
+    assert_eq!(shape.atoms.len(), 2, "{pattern}");
+    let forms = (0..FORMS).map(|n| form(n).into_bytes()).collect();
+    let terms: Vec<Terms> = vec![
+        Terms::new([first.as_bytes().to_vec()].into()),
+        Terms::new(forms),
+    ];
+    ShapeQuery {
+        field: index.fields().text,
+        line_last: None,
+        shape: shape.clone(),
+        terms,
+        scope: None,
+        cancel: Some(cancel.clone()),
+    }
+}
+
+/// The postings `read` reads of the first segment with a scorer of `query`.
+fn postings_of(index: &LineIndex, query: &ShapeQuery, read: impl FnOnce(&mut dyn Scorer)) -> u64 {
+    let searcher = index.searcher();
+    let before = TermLists::postings_read();
+    let scoring = EnableScoring::disabled_from_searcher(&searcher);
+    let weight = query.weight(scoring).unwrap();
+    let mut scorer = weight.scorer(searcher.segment_reader(0), 1.0).unwrap();
+    read(scorer.as_mut());
+    drop(scorer);
+    TermLists::postings_read() - before
+}
+
+/// A cancel ends a broad line regex where it is, and never passes for the end of the hits.
+fn a_cancel_ends_it(index: &LineIndex, lines: usize) {
+    let to_the_end = |scorer: &mut dyn Scorer| while scorer.advance() != TERMINATED {};
+    // no line has a form after אמר: the first hit is looked for to the segment's end
+    let nothing = "/אמר [א-י][א-י]ש/";
+    let running = CancelToken::new();
+    let query = before_a_form(index, nothing, "אמר", &running);
+    let whole = postings_of(index, &query, |scorer| assert_eq!(scorer.doc(), TERMINATED));
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let query = before_a_form(index, nothing, "אמר", &cancelled);
+    let ended = postings_of(index, &query, |scorer| assert_eq!(scorer.doc(), TERMINATED));
+    println!("matches nothing: {whole} postings read, {ended} when cancelled");
+    assert!(ended * 4 < whole, "{ended} of {whole}");
+
+    // cancelled after the first hit
+    let four = "/פרק [א-י][א-י]ש/";
+    let query = before_a_form(index, four, "פרק", &running);
+    let whole = postings_of(index, &query, to_the_end);
+    let token = CancelToken::new();
+    let query = before_a_form(index, four, "פרק", &token);
+    let ended = postings_of(index, &query, |scorer| {
+        assert_eq!(scorer.doc() as usize, lines / 8);
+        token.cancel();
+        assert_eq!(scorer.advance(), TERMINATED);
+    });
+    println!("four hits: {whole} postings read, {ended} when cancelled at the first");
+    assert!(ended * 2 < whole, "{ended} of {whole}");
+
+    // the whole search: every hit, or an error, whenever the cancel comes
+    let options = SearchOptions {
+        line_regex: Some("/רמב\"ם פרק [א-י]/".into()),
+        ..Default::default()
+    };
+    for wait in 0..40 {
+        let token = CancelToken::new();
+        let canceller = token.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_micros(wait * 150));
+            canceller.cancel();
+        });
+        let found = index
+            .search_options_streaming(&options, Some(token))
+            .and_then(|mut result| {
+                while !result.is_complete() {
+                    result.pull(1, None)?;
+                }
+                Ok(result.hits.len())
+            });
+        thread.join().unwrap();
+        match found {
+            Ok(hits) => assert_eq!(hits, 4, "cancelled after {wait}"),
+            Err(error) => assert!(matches!(error, Error::Cancelled), "{error}"),
+        }
+    }
+}
+
+/// The groups of books of a generation order read on from the segment's first hit: each does not
+/// look for it again.
+fn groups_look_for_the_first_hit_once(index: &LineIndex, lines: usize) {
+    let books = lines.div_ceil(BOOK) as u64;
+    let search = |order: ResultsOrder| {
+        let request = SearchRequest {
+            line_regex: Some("/אמר [א-י][א-י]ש/".into()),
+            order,
+            book_generations: (1..=books).map(|book| (book, book as u32)).collect(),
+            ..Default::default()
+        };
+        counted(|| index.search(&request).unwrap())
+    };
+    let (none, _, catalog) = search(ResultsOrder::Catalog);
+    let (also_none, _, generations) = search(ResultsOrder::Generation);
+    assert!(none.is_empty() && also_none.is_empty());
+    println!("a group of books after the other: {generations} postings read, {catalog} in one");
+    assert!(generations <= catalog * 11 / 10);
+}
+
 #[test]
 fn a_regex_reads_what_it_can_find() {
     let sizes = [8_000usize, 32_000];
@@ -185,6 +304,10 @@ fn a_regex_reads_what_it_can_find() {
             read
         })
         .collect();
+    for (index, lines) in libraries.iter().zip(sizes) {
+        groups_look_for_the_first_hit_once(index, lines);
+    }
+    a_cancel_ends_it(&libraries[1], sizes[1]);
     println!("a regex word in one book: {read:?} postings read");
     assert!(read[1] <= read[0] * 3 / 2, "{read:?}");
 }

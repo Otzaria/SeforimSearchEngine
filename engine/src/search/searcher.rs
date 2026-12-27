@@ -38,6 +38,8 @@ use crate::{Error, Result};
 /// `cancel_lexical_search`). Cheap to clone; every clone shares one flag. A
 /// token cannot be reset: a new search takes a new token. Checked before
 /// the query weight (the walks), per segment, every 4096 collected docs,
+/// while a line regex looks for its next candidate (each batch, or every
+/// 1024 lines looked at),
 /// and per chunk of every snippet locate / count batch; a cancelled call
 /// returns [`Error::Cancelled`].
 #[derive(Debug, Clone, Default)]
@@ -277,7 +279,12 @@ pub(crate) fn drain_alive(
 ) -> Result<DocId> {
     let mut doc = scorer.doc();
     let mut seen = 0u32;
-    while doc != tantivy::TERMINATED {
+    loop {
+        if doc == tantivy::TERMINATED {
+            // (a cancelled scorer may end early: that is no end of the hits)
+            CancelToken::check(cancel)?;
+            break;
+        }
         if step(doc, alive.is_none_or(|a| a.is_alive(doc))).is_break() {
             break;
         }
@@ -1193,6 +1200,18 @@ impl SetSnapshot {
 
 
 impl HitScope {
+    /// Whether [`LineIndex::one_book`] can say yes to `request`, whose scope this is: it names one
+    /// book, or positions, whose lines tell.
+    pub(crate) fn may_be_one_book(&self, request: &SearchRequest) -> bool {
+        let has_no_place = matches!(self.positions, Positions::Any);
+        !(has_no_place && (self.books.is_none() || !self.names_one_book(request)))
+    }
+
+    /// Whether `request`'s word or its books say that this, its scope, is one book.
+    fn names_one_book(&self, request: &SearchRequest) -> bool {
+        request.one_book || self.books.as_ref().is_some_and(|books| books.len() <= 1)
+    }
+
     /// The scope of `request`; None when it restricts nothing.
     pub(crate) fn of(request: &SearchRequest) -> Option<Arc<HitScope>> {
         Self::build(request.books.as_deref(), request)
@@ -1709,9 +1728,8 @@ struct Walk<'a> {
     /// `SearchRequest::decline_over_cap`: an expansion over its cap may stop
     /// reading terms (the search is declined anyway).
     decline: bool,
-    /// `SearchRequest::cap_in_scope`: the scope the caps count terms in, and
-    /// its doc ranges per segment (for the FM sidecar's candidates).
-    scope: Option<&'a CapScope>,
+    /// The search's scope when the caps count only its terms (`SearchRequest::cap_in_scope`).
+    scope: Option<&'a ScopeDocs>,
     /// The docs the search asks its words for ([`reads_scope_alone`]): their postings are read there
     /// alone. None: everywhere.
     docs: Option<&'a tantivy::query::TermScope>,
@@ -1723,9 +1741,28 @@ fn reads_scope_alone(request: &SearchRequest) -> bool {
     !request.cross_line && !request.same_section && request.exclude.as_ref().is_none_or(|e| !e.same_section)
 }
 
-/// A scope the expansion caps count terms in, and its doc ranges per segment.
-pub(crate) type CapScope =
-    (tantivy::query::TermScope, Arc<std::collections::HashMap<tantivy::index::SegmentId, Vec<(DocId, DocId)>>>);
+/// The docs of a search's scope, looked up once a search ([`LineIndex::docs_in_scope`]): what its
+/// words' postings are read in, its caps count terms in, and its scan goes over.
+#[derive(Clone)]
+pub(crate) struct ScopeDocs {
+    pub(crate) scope: Arc<HitScope>,
+    /// `ranges`, for the queries.
+    pub(crate) docs: tantivy::query::TermScope,
+    /// Per segment.
+    ranges: Arc<std::collections::HashMap<tantivy::index::SegmentId, tantivy::query::ScopeRanges>>,
+}
+
+impl ScopeDocs {
+    /// `segment`'s doc ranges (a segment of the searcher they were looked up in).
+    pub(crate) fn of(&self, segment: &SegmentReader) -> &[(DocId, DocId)] {
+        self.ranges.get(&segment.segment_id()).map_or(&[], |ranges| ranges)
+    }
+
+    /// The doc ranges of each of `searcher`'s segments.
+    pub(crate) fn by_segment(&self, searcher: &tantivy::Searcher) -> Vec<Vec<(DocId, DocId)>> {
+        searcher.segment_readers().iter().map(|segment| self.of(segment).to_vec()).collect()
+    }
+}
 
 /// The plain words of `request` (no user regex among their forms) that every line it matches, or
 /// looks for its excluded words in, holds; none when a match may do without one in its line.
@@ -1864,6 +1901,7 @@ impl LineIndex {
         searcher: &tantivy::Searcher,
         collector: &PlacedCollector,
         request: &SearchRequest,
+        docs: Option<&ScopeDocs>,
         cancel: Option<&CancelToken>,
     ) -> Result<streamed_hits::Source> {
         let first = self.first_scorers(weight.as_ref(), searcher, request.after_position, false, cancel)?;
@@ -1873,7 +1911,7 @@ impl LineIndex {
             let generations = &request.book_generations;
             (self.generation_groups(searcher, &starts, scope, generations)?, generations.clone())
         } else {
-            (OrderGroups::from([self.scope_group(searcher, scope)?]), Vec::new())
+            (OrderGroups::from([Self::scope_group(searcher, docs)]), Vec::new())
         };
         let scan = streamed_hits::Scan::new(weight.clone(), searcher.segment_readers().to_vec(), collector.clone(), starts, first);
         Ok(streamed_hits::Source::groups(scan, groups, generations, None))
@@ -1900,6 +1938,8 @@ impl LineIndex {
             }
             // on the search pool: a broad walk splits its dictionary walk there
             let scorer = pool::search_pool().install(|| weight.scorer(segment, 1.0))?;
+            // (a cancelled one may have ended early)
+            CancelToken::check(cancel)?;
             Ok(WalkedScorer { to_first: read_to_first(scorer.as_ref(), segment.max_doc()), scorer, start })
         };
         searcher.segment_readers().iter().map(first).collect()
@@ -1942,14 +1982,14 @@ impl LineIndex {
         Ok(false)
     }
 
-    /// The request's whole scope as one group: the catalog order.
-    fn scope_group(&self, searcher: &tantivy::Searcher, scope: Option<&Arc<HitScope>>) -> Result<OrderGroup> {
-        let ranges = searcher
-            .segment_readers()
-            .iter()
-            .map(|segment| scope.map(|s| self.scope_doc_ranges(searcher, segment, s)).transpose())
-            .collect::<Result<SegmentRanges>>()?;
-        Ok(OrderGroup { scan: scope.cloned(), books: scope.cloned(), ranges, mixed: false })
+    /// The request's whole scope (`docs`; None: every doc) as one group: the catalog order.
+    fn scope_group(searcher: &tantivy::Searcher, docs: Option<&ScopeDocs>) -> OrderGroup {
+        let ranges = match docs {
+            Some(docs) => docs.by_segment(searcher).into_iter().map(Some).collect(),
+            None => vec![None; searcher.segment_readers().len()],
+        };
+        let scope = docs.map(|docs| docs.scope.clone());
+        OrderGroup { scan: scope.clone(), books: scope, ranges, mixed: false }
     }
 
     /// A generation order's groups (`generations`: `(book_id, generation_order)`, a later pair
@@ -2005,10 +2045,11 @@ impl LineIndex {
 
     /// The base books, then every other book, as [`OrderGroups`] of `searcher` (no base book: one
     /// group, the request's scope).
-    pub(crate) fn base_groups(&self, searcher: &tantivy::Searcher, scope: Option<&Arc<HitScope>>, base: &[u64]) -> Result<OrderGroups> {
+    pub(crate) fn base_groups(&self, searcher: &tantivy::Searcher, docs: Option<&ScopeDocs>, base: &[u64]) -> Result<OrderGroups> {
         if base.is_empty() {
-            return Ok(OrderGroups::from([self.scope_group(searcher, scope)?]));
+            return Ok(OrderGroups::from([Self::scope_group(searcher, docs)]));
         }
+        let scope = docs.map(|docs| &docs.scope);
         let base: std::collections::HashSet<u64> = base.iter().copied().collect();
         let maps = self.book_maps(searcher)?;
         let (based, others) = maps.iter().flat_map(|m| m.keys().copied()).partition(|b| base.contains(b));
@@ -2397,8 +2438,8 @@ impl LineIndex {
                 q.set_matched_terms_sink(sink.clone());
                 q.set_max_expansions(walk.cap);
                 q.set_cancel(walk.cancel);
-                if let Some((scope, _)) = walk.scope {
-                    q.set_term_scope(scope.clone());
+                if let Some(scope) = walk.scope {
+                    q.set_term_scope(scope.docs.clone());
                 }
                 q
             }};
@@ -2625,30 +2666,25 @@ impl LineIndex {
     /// `books`, line and position ranges leave together) naming one book, by catalog positions that
     /// hold one book's lines alone, or by its word that the scope is one book
     /// ([`SearchRequest::one_book`]). None: it is not. Only positions without that word cost a read:
-    /// of their lines' `book_id`s, up to the first of another book.
-    pub(crate) fn one_book(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<u64>> {
-        let Some(scope) = HitScope::of(request) else {
+    /// of their lines' `book_id`s, up to the first of another book. `docs`: those of the scope
+    /// ([`docs_in_scope`](Self::docs_in_scope)).
+    pub(crate) fn one_book(&self, searcher: &tantivy::Searcher, request: &SearchRequest, docs: Option<&ScopeDocs>) -> Result<Option<u64>> {
+        let Some(docs) = docs.filter(|docs| docs.scope.may_be_one_book(request)) else {
             return Ok(None);
         };
-        let has_no_place = matches!(scope.positions, Positions::Any);
-        if scope.books.is_none() && has_no_place {
-            return Ok(None);
-        }
-        let is_named = request.one_book || scope.books.as_ref().is_some_and(|books| books.len() <= 1);
-        if !is_named && has_no_place {
-            return Ok(None);
-        }
+        let scope = &docs.scope;
+        let is_named = scope.names_one_book(request);
         let mut lines = 0;
         let mut only = None;
         for segment in searcher.segment_readers() {
-            let ranges = self.scope_doc_ranges(searcher, segment, &scope)?;
+            let ranges = docs.of(segment);
             lines += ranges.iter().map(|&(first, last)| u64::from(last - first) + 1).sum::<u64>();
             if is_named {
                 continue;
             }
             let book_ids = crate::index::lines::fast_u64(segment, self.fields.book_id)?;
             let alive = segment.alive_bitset();
-            let docs = ranges.into_iter().flat_map(|(first, last)| first..=last);
+            let docs = ranges.iter().flat_map(|&(first, last)| first..=last);
             for doc in docs.filter(|&doc| alive.is_none_or(|alive| alive.is_alive(doc))) {
                 let book = book_ids.first(doc);
                 if scope.books.as_ref().is_some_and(|books| book.is_none_or(|book| !books.contains(&book))) {
@@ -2666,13 +2702,19 @@ impl LineIndex {
     /// given are not used (`SearchRequest::regex_terms_stamp`). In one book a regex has no cap: with
     /// no terms given ([`BookRegex`](crate::BookRegex)) it is looked up in the whole dictionary,
     /// whatever that costs.
-    fn with_book_regexes(&self, request: &SearchRequest, searcher: &tantivy::Searcher, is_stale: bool) -> Result<Option<SearchRequest>> {
+    fn with_book_regexes(
+        &self,
+        request: &SearchRequest,
+        searcher: &tantivy::Searcher,
+        docs: Option<&ScopeDocs>,
+        is_stale: bool,
+    ) -> Result<Option<SearchRequest>> {
         let regexes = request.regexes();
         let is_walked = |regex: &&GroupSpec| is_stale || matches!(regex, GroupSpec::Regex { terms: None, .. });
         if !regexes.iter().any(is_walked) {
             return Ok(None);
         }
-        let in_one_book = self.one_book(searcher, request)?.is_some();
+        let in_one_book = self.one_book(searcher, request, docs)?.is_some();
         if !is_stale && !in_one_book {
             return Ok(None);
         }
@@ -2694,6 +2736,7 @@ impl LineIndex {
         request: &SearchRequest,
         peers: &[Arc<LineIndex>],
         searcher: &tantivy::Searcher,
+        scope: Option<&ScopeDocs>,
         cancel: Option<&CancelToken>,
     ) -> Result<Option<Box<dyn Query>>> {
         if plain_words(request).is_empty() {
@@ -2702,15 +2745,14 @@ impl LineIndex {
         let phrase = as_phrase_words(request);
         let request = phrase.as_ref().unwrap_or(request);
         let fm = FmSlot::new(self, peers, cancel);
-        let scope = self.docs_in_scope(searcher, request)?;
         let walk = Walk {
             fm: &fm,
             cap: request.max_expanded_terms,
             cancel,
             decline: request.decline_over_cap,
-            scope: scope.as_ref().filter(|_| request.cap_in_scope),
+            scope: scope.filter(|_| request.cap_in_scope),
             // (every plain word is in the hit's own line, `plain_words`)
-            docs: scope.as_ref().map(|(docs, _)| docs),
+            docs: scope.map(|scope| &scope.docs),
         };
         let mut words: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for group in plain_words(request) {
@@ -2722,22 +2764,23 @@ impl LineIndex {
         Ok((!words.is_empty()).then(|| Box::new(BooleanQuery::new(words)) as Box<dyn Query>))
     }
 
-    /// The docs of `request`'s books and positions (None: every doc), also by segment: there its
-    /// words' postings are read, and its expansion caps count terms (`SearchRequest::cap_in_scope`).
-    pub(crate) fn docs_in_scope(&self, searcher: &tantivy::Searcher, request: &SearchRequest) -> Result<Option<CapScope>> {
-        let Some(scope) = HitScope::of(request) else {
+    /// The docs of `scope`'s books and positions (None: every doc). For a search's own scope, once
+    /// for all that asks for them.
+    pub(crate) fn docs_in_scope(&self, searcher: &tantivy::Searcher, scope: Option<Arc<HitScope>>) -> Result<Option<ScopeDocs>> {
+        let Some(scope) = scope else {
             return Ok(None);
         };
         let mut ranges = std::collections::HashMap::new();
         for segment in searcher.segment_readers() {
-            ranges.insert(segment.segment_id(), self.scope_doc_ranges(searcher, segment, &scope)?);
+            let docs: tantivy::query::ScopeRanges = self.scope_doc_ranges(searcher, segment, &scope)?.into();
+            ranges.insert(segment.segment_id(), docs);
         }
         let ranges = Arc::new(ranges);
         let of = ranges.clone();
-        let term_scope = tantivy::query::TermScope(Arc::new(move |segment: &SegmentReader| {
-            Ok(Some(of.get(&segment.segment_id()).cloned().unwrap_or_default()))
+        let docs = tantivy::query::TermScope(Arc::new(move |segment: &SegmentReader| {
+            Ok(Some(of.get(&segment.segment_id()).cloned().unwrap_or_else(|| Arc::from([]))))
         }));
-        Ok(Some((term_scope, ranges)))
+        Ok(Some(ScopeDocs { scope, docs, ranges }))
     }
 
     /// The exact terms for a group the sidecar can expand (a leading-`*`
@@ -2757,10 +2800,10 @@ impl LineIndex {
         // NE-013: a candidate counts only with a line in the scope (part i = the
         // search's i-th index, one segment each)
         let scope_check = |part: usize, term: &[u8]| -> Result<bool> {
-            let Some((_, ranges)) = walk.scope else { return Ok(true) };
+            let Some(scope) = walk.scope else { return Ok(true) };
             let Some(p) = walk.fm.parts.get(part) else { return Ok(true) };
             let segment = &p.searcher.segment_readers()[0];
-            let Some(ranges) = ranges.get(&segment.segment_id()) else { return Ok(true) };
+            let Some(ranges) = scope.ranges.get(&segment.segment_id()) else { return Ok(true) };
             let inverted = segment.inverted_index(field)?;
             let Some(info) = inverted.terms().get(term)? else { return Ok(false) };
             Ok(tantivy::query::term_in_doc_ranges(&inverted, &info, ranges)?)
@@ -3131,7 +3174,9 @@ impl LineIndex {
         let request = phrase.as_ref().unwrap_or(request);
         let fm = FmSlot::new(self, peers, cancel.as_ref());
         let searcher = fm.searcher()?;
-        let own_regexes = self.with_book_regexes(request, &searcher, has_stale_terms)?;
+        // (the forms of the request below differ in their words, not in their scope)
+        let scope = self.docs_in_scope(&searcher, HitScope::of(request))?;
+        let own_regexes = self.with_book_regexes(request, &searcher, scope.as_ref(), has_stale_terms)?;
         let request = own_regexes.as_ref().unwrap_or(request);
         let keep_marks = self.options.keep_marks;
         let locator = if keep_marks {
@@ -3194,14 +3239,13 @@ impl LineIndex {
         }
 
         // NE-013: the caps count only terms with a line in the book filter / position ranges
-        let scope = self.docs_in_scope(&searcher, request)?;
         let walk = Walk {
             fm: &fm,
             cap: request.max_expanded_terms,
             cancel: cancel.as_ref(),
             decline: request.decline_over_cap,
             scope: scope.as_ref().filter(|_| request.cap_in_scope),
-            docs: scope.as_ref().filter(|_| reads_scope_alone(request)).map(|(docs, _)| docs),
+            docs: scope.as_ref().filter(|_| reads_scope_alone(request)).map(|scope| &scope.docs),
         };
         if self.substring_declined(request, &fm)? {
             let notices = if fm.unusable() {
@@ -3227,7 +3271,7 @@ impl LineIndex {
         // The docs a section scope (the query's or the negative's) reads, per segment.
         let section_ranges = if section || request.exclude.as_ref().is_some_and(|e| e.same_section) {
             same_section::require(self)?;
-            self.section_ranges(&searcher, HitScope::of(request).as_deref())?
+            self.section_ranges(&searcher, scope.as_ref())?
         } else {
             Vec::new()
         };
@@ -3735,7 +3779,7 @@ impl LineIndex {
         let mut hits = Vec::new();
         // Relevance order only: each hit's (segment, doc), aligned with `hits`.
         let mut keys: Vec<(u32, DocId)> = Vec::new();
-        let books: Option<Arc<HitScope>> = HitScope::of(request);
+        let books: Option<Arc<HitScope>> = scope.as_ref().map(|scope| scope.scope.clone());
         let collector = PlacedCollector {
             fields: self.fields,
             scope: books.clone(),
@@ -3757,7 +3801,7 @@ impl LineIndex {
                 };
             let phrase_left = !self.options.positions && request.phrase_alternatives.iter().any(|p| p.len() > 1);
             if !cross && !rule_left && !phrase_left && text_negatives.is_empty() && required_text.is_empty() {
-                let counted = self.count_docs(weight.as_ref(), &searcher, &collector, request.after_position, cancel.as_ref())?;
+                let counted = self.count_docs(weight.as_ref(), &searcher, &collector, scope.as_ref(), request.after_position, cancel.as_ref())?;
                 if timing {
                     eprintln!("  [timing] count {} hits: {:.1} ms", counted.total, t.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -3784,7 +3828,7 @@ impl LineIndex {
         let may_scan = (stream || !cross) && paths.stream;
         if may_scan && !relevance && !bm25_scoring {
             let t_scorer = std::time::Instant::now();
-            scan = Some(self.order_scan(&weight, &searcher, &collector, request, cancel.as_ref())?);
+            scan = Some(self.order_scan(&weight, &searcher, &collector, request, scope.as_ref(), cancel.as_ref())?);
             if timing {
                 // the walks run here (dictionary walk, caps) and open their
                 // postings, before the scan starts
@@ -3803,7 +3847,7 @@ impl LineIndex {
         }
         // The docs a search that is not streamed from its scorers reads, in-line and across lines:
         // the searched books' and positions' alone (a streamed one's groups have theirs).
-        let read_docs = if scan.is_none() { self.scope_group(&searcher, books.as_ref())?.ranges } else { Vec::new() };
+        let read_docs = if scan.is_none() { Self::scope_group(&searcher, scope.as_ref()).ranges } else { Vec::new() };
         for (ord, segment) in searcher.segment_readers().iter().enumerate().filter(|_| scan.is_none() && !relevance) {
             CancelToken::check(cancel.as_ref())?;
             // A resume on a position-sorted segment starts at the first doc
@@ -4312,7 +4356,7 @@ impl LineIndex {
                     .collect(),
                 boosts: order::Boosts { otzaria: request.bm25_relevance, ..request.relevance_params.resolve() },
             };
-            let groups = self.base_groups(&searcher, books.as_ref(), base_books)?;
+            let groups = self.base_groups(&searcher, scope.as_ref(), base_books)?;
             // Every hit scores alike: the base books' hits, then the others', each group in catalog
             // order, streamed as the scan reads them: no hit is held, no sort.
             if let Some(score) = order::uniform_score(&plan).filter(|_| stream && !cross) {
@@ -4389,11 +4433,12 @@ impl LineIndex {
         weight: &dyn tantivy::query::Weight,
         searcher: &tantivy::Searcher,
         collector: &PlacedCollector,
+        docs: Option<&ScopeDocs>,
         after: Option<u64>,
         cancel: Option<&CancelToken>,
     ) -> Result<HitCounts> {
         let mut books = std::collections::HashMap::<u64, u64>::new();
-        let read_docs = self.scope_group(searcher, collector.scope.as_ref())?.ranges;
+        let read_docs = Self::scope_group(searcher, docs).ranges;
         let pool = crate::search::searcher::pool::search_pool();
         for (ord, segment) in searcher.segment_readers().iter().enumerate() {
             CancelToken::check(cancel)?;
@@ -4913,7 +4958,7 @@ impl Scan {
 
     /// The group's scan, in catalog order; a segment it has no doc in is not opened. `later`: the
     /// groups after it.
-    fn group(&mut self, group: &OrderGroup, later: &OrderGroups) -> Result<Source> {
+    fn group(&mut self, group: &OrderGroup, later: &OrderGroups, cancel: Option<&CancelToken>) -> Result<Source> {
         let reads = |group: &OrderGroup, ord: usize| group.ranges[ord].as_ref().is_none_or(|ranges| !ranges.is_empty());
         let collector = crate::search::searcher::PlacedCollector { scope: group.scan.clone(), ..self.collector.clone() };
         let mut parts = Vec::new();
@@ -4942,6 +4987,8 @@ impl Scan {
             }
             parts.push(Source::scan(child, scorer, segment, ord as u32, self.starts[ord], ranges));
         }
+        // (a scorer built for a cancelled search may say that its segment has no hit)
+        CancelToken::check(cancel)?;
         if parts.len() == 1 {
             return Ok(parts.swap_remove(0));
         }
@@ -5019,7 +5066,7 @@ impl Source {
                         let scores = score.map(|_| Vec::new());
                         return Ok((Batch { hits: Vec::new(), docs: Vec::new(), scores, windows: None }, true));
                     };
-                    let mut source = scan.group(&group, groups)?;
+                    let mut source = scan.group(&group, groups, cancel)?;
                     if let Some(run) = cross.as_mut() {
                         run.enter(&group);
                     }
