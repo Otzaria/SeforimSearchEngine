@@ -1432,7 +1432,7 @@ way: every query, collector and statistic sees one index with more segments.
   host locates only those; Dart `countBatchPassing`, and `countLines` over a `LineBatch`: the texts as
   one block of UTF-8, also for hits over two lines. The Dart library's line regex search uses it: past
   the first 350 candidates `LineReaders` (line_readers.dart) read the texts from seforim.db as bytes on
-  up to four isolates, at most two reads of 1,024 lines each ahead of the check, which goes in hit order
+  up to four isolates per library, at most two reads of 1,024 lines each ahead of the check, which goes in hit order
   and is itself on every processor; only a line with notes or footnote markers to lay out, a footnote's
   or a user document's line is made a Dart string first) /
   `se_search_counts` (JSON `{total, books:[[book_id,lines]], validated,

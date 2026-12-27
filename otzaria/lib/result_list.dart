@@ -36,7 +36,8 @@ final class ResultList {
   Grouping? get grouping => _groups?.grouping;
 
   /// The exact total and the hits per book; null before [complete]. Built
-  /// from the held arrays at each call.
+  /// from the held arrays at each call. Not [HitCounts.exact] for a search the
+  /// engine declined ([SearchOptions.declineOverCap]): nothing was counted.
   HitCounts? get counts => complete ? _held.counts() : null;
 
   /// The word forms the search matched (what to mark in an opened book:
@@ -194,13 +195,13 @@ final class _Held {
   Uint8List? matcher;
   var terms = const <String>[];
   var wordTerms = const <List<String>>[];
-  var truncated = false;
+  var truncated = false, declined = false;
   var _total = 0, _validated = 0;
   var _books = Int64List(0), _bookHits = Int64List(0);
 
-  void add(PlacedHit h) {
-    lines.add(h.lineId);
-    next.add(h.nextLineId ?? -1);
+  void add(int line, int nextLine) {
+    lines.add(line);
+    next.add(nextLine);
   }
 
   void setCounts(HitCounts c) {
@@ -211,7 +212,7 @@ final class _Held {
   }
 
   HitCounts counts() =>
-      HitCounts(_total, {for (var i = 0; i < _books.length; i++) _books[i]: _bookHits[i]}, _validated, true);
+      HitCounts(_total, {for (var i = 0; i < _books.length; i++) _books[i]: _bookHits[i]}, _validated, !declined);
 
   int get bytes =>
       lines.bytes +
@@ -309,7 +310,7 @@ final class _SearchRun {
   Object? _ended;
 
   /// What reads the texts of its grouping, closed with it.
-  LineReaders? readers;
+  LineReads? readers;
 
   /// Groups and lists the hits held by now.
   Future<void> Function()? _show;

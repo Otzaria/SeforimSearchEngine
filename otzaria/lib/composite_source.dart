@@ -352,6 +352,13 @@ class CompositeSeforimDataSource implements SeforimDataSource, LineNotesSource, 
             for (final id in db.unreadableLineIds) compositeLineId(p.slot, id),
       };
 
+  /// Adds composite [ids] to [unreadableLineIds].
+  void addUnreadable(Iterable<int> ids) {
+    for (final e in _bySlotIds(ids, splitCompositeLineId).entries) {
+      if (_bySlot[e.key] case final SeforimSqlDb db) db.unreadableLineIds.addAll(e.value);
+    }
+  }
+
   /// [SeforimSqlDb.lenientBookLines] on each part that is one.
   set lenientBookLines(bool on) {
     for (final p in parts) {

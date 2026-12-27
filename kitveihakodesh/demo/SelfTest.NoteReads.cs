@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using KitveiHakodesh.SeforimDbReading;
+using KitveiHakodesh.SeforimDbReading.FullTextSearch;
 using KitveiHakodesh.SeforimDbReading.OtzariaIndex;
 using KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch;
 
