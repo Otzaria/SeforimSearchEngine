@@ -397,7 +397,7 @@ final docs = await lib.documents();                 // key, stamp, book id, line
 
 ## Otzaria → engine mapping
 
-The current Otzaria app is [github.com/Otzaria/otzaria](https://github.com/Otzaria/otzaria). Its query building is in the Rust package `otzaria_search_engine`. Its Dart model is in `lib/search/models/search_configuration.dart` and `lib/search/search_query_builder.dart`. The mapping is in `otzaria/lib/otzaria_query.dart`.
+The current Otzaria app is [github.com/Otzaria/otzaria](https://github.com/Otzaria/otzaria). Its query building was in the Rust package `otzaria_search_engine` (archived; the mapping below is from its last version, 7.6.2). Its Dart model is in `lib/search/models/search_configuration.dart` and `lib/search/search_query_builder.dart`. The mapping is in `otzaria/lib/otzaria_query.dart`.
 
 | Otzaria | Engine |
 |---|---|

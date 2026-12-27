@@ -131,7 +131,8 @@ A live test with both apps at once: ⬜.
 ## Semantic vectors: OXV to keyed
 
 - Today Otzaria installs OXV sets it downloads itself (`assets/semantic/catalog.json`: models from
-  Otzaria/otzaria-semantic-search, vectors from Otzaria/SeforimLibrary releases, prefix `vectors-daas-p256-windows-`).
+  the archived Otzaria/otzaria-semantic-search, moving to Otzaria/SeforimSemanticSearch's releases; vectors
+  from Otzaria/SeforimLibrary releases, prefix `vectors-daas-p256-windows-`).
   This engine opens only keyed sets; `SemanticEngine.vectorsFormat` reports `oxv` without an error.
 - Keyed publishing exists in SeforimLibrary's vector build behind `LIBRARY_VECTORS_KEYED`, off until Otzaria
   switches (SeforimSemanticSearch README). Order:
