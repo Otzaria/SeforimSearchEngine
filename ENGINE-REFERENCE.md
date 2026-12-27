@@ -2641,7 +2641,13 @@ Otzaria and Kitvei HaKodesh can open the same index folder at the same time
   running, so their files are released on return (Windows cannot delete or replace a
   file a merge holds). A merge the writer's policy started that failed (e.g. disk full)
   is its error, unless a later merge took the segments; every commit is kept either way
-  (tantivy's `wait_merging_threads` reports it). `se_writer_close` keeps returning at once.
+  (tantivy's `wait_merging_threads` reports it). `se_writer_close` keeps returning at once: it
+  cancels the writer's merges (tantivy, `SegmentUpdater::kill`: their result would be refused),
+  each stops at its next check on its own thread (every 4,096 terms or 65,536 stored documents,
+  and between the parts of a segment; none inside one part's fast fields), and closing the index and waiting (next)
+  waits for them (`Threads::watch_merges`, tantivy `WriterMerges`). Keep ONE writer open over many
+  commits: a writer opened and closed per batch cancels every merge the merge policy starts, and
+  the index grows by a segment per batch.
 - **Close an index and wait** (ABI 89, `se_index_close_wait` / `se_shared_index_close_wait`;
   Rust `LineIndex::close_wait`, C# `SeforimIndex.Dispose` / `SharedSeforimIndex.Dispose`,
   Dart `SeforimIndex.closeAndWait`, used by `SearchWorker.close` / `closeShared`): closes

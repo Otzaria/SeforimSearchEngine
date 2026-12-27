@@ -470,15 +470,18 @@ impl<T> PerSegment<T> {
 }
 
 /// The threads an index starts and leaves running on their own: the FM
-/// sidecar repair, the sidecar page warmer and the producers of streamed
-/// searches. A drop never waits for them (a host's finalizer must not
-/// block); [`LineIndex::close_wait`] stops and joins them.
+/// sidecar repair, the sidecar page warmer, the producers of streamed
+/// searches and the merges of its dropped writers (cancelled by the drop).
+/// A drop never waits for them (a host's finalizer must not block);
+/// [`LineIndex::close_wait`] stops and joins them.
 #[derive(Default)]
 pub(crate) struct Threads {
     /// Cancelled by [`LineIndex::close_wait`]: the warmer and the stream
     /// producers stop at their next check.
     pub(crate) closing: crate::search::searcher::CancelToken,
     running: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The merges of every writer opened and not known to be over.
+    merges: std::sync::Mutex<Vec<tantivy::indexer::WriterMerges>>,
 }
 
 impl Threads {
@@ -491,8 +494,19 @@ impl Threads {
         Ok(())
     }
 
-    /// Waits for every thread started so far (and any they start meanwhile).
+    /// Keeps a view of a new writer's merges, for [`Self::join_all`].
+    fn watch_merges(&self, writer: &IndexWriter) {
+        let mut merges = self.merges.lock().unwrap_or_else(|e| e.into_inner());
+        merges.retain(|m| !m.is_over());
+        merges.push(writer.merges());
+    }
+
+    /// Waits for every thread started so far (and any they start meanwhile)
+    /// and for the cancelled merges of dropped writers (not an open one's).
     fn join_all(&self) {
+        for merges in std::mem::take(&mut *self.merges.lock().unwrap_or_else(|e| e.into_inner())) {
+            merges.wait_if_closed();
+        }
         loop {
             let all = std::mem::take(&mut *self.running.lock().unwrap_or_else(|e| e.into_inner()));
             if all.is_empty() {
@@ -637,9 +651,9 @@ impl LineIndex {
     }
 
     /// Closes the index and WAITS until nothing of it runs on: the FM
-    /// sidecar repair, the background merge, the page warmer and the
-    /// producers of its streamed searches are cancelled and joined (a plain
-    /// drop only cancels them; they end on their own threads, and a sidecar
+    /// sidecar repair, the background merge, the merges of its dropped
+    /// writers, the page warmer and the producers of its streamed searches
+    /// are cancelled and joined (a plain drop only cancels them; they end on their own threads, and a sidecar
     /// repair may still write `.fmi` files). Use it before deleting or
     /// replacing the index directory. Searches of this index still held by
     /// the host end as cancelled (free them first: they keep the index files
@@ -1222,6 +1236,7 @@ impl LineIndex {
             rules: self.rules(),
             replace: self.replace.clone(),
             no_merge: self.no_merge,
+            threads: self.threads.clone(),
         }
     }
 
@@ -1253,6 +1268,7 @@ pub(crate) struct WriterParts {
     replace: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// [`OpenFlags::no_merge`]: writers never merge on their own.
     no_merge: bool,
+    threads: std::sync::Arc<Threads>,
 }
 
 impl WriterParts {
@@ -1304,8 +1320,8 @@ impl WriterParts {
             .build();
         // the background merge never takes over a replace in place
         let (tantivy_writer, replacing) = match phase {
-            crate::index::locks::update::Phase::Merging => (self.index.writer_with_options(options)?, None),
-            _ => self.replaced(self.index.writer_with_options(options)?)?,
+            crate::index::locks::update::Phase::Merging => (self.new_writer(options)?, None),
+            _ => self.replaced(self.new_writer(options)?)?,
         };
         let mut writer = LineWriter {
             writer: tantivy_writer,
@@ -1317,6 +1333,7 @@ impl WriterParts {
             _repair: self.fm_repair.writer_guard(),
             fm: self.fm.clone(),
             dir: self.dir.clone(),
+            index_threads: self.threads.clone(),
             states: Vec::new(),
             rules: self.rules,
             extra_kinds: extra_kinds(&self.index.schema(), self.fields),
@@ -1330,6 +1347,13 @@ impl WriterParts {
         if self.no_merge {
             writer.no_merges();
         }
+        Ok(writer)
+    }
+
+    /// A tantivy writer whose merges [`LineIndex::close_wait`] waits for once it is dropped.
+    fn new_writer(&self, options: IndexWriterOptions) -> Result<IndexWriter> {
+        let writer: IndexWriter = self.index.writer_with_options(options)?;
+        self.threads.watch_merges(&writer);
         Ok(writer)
     }
 
@@ -1373,7 +1397,7 @@ impl WriterParts {
             .memory_budget_per_thread(throttle::idle_budget_per_thread(threads))
             .low_priority_threads(low_priority)
             .build();
-        let (writer, replacing) = self.replaced(self.index.writer_with_options(options)?)?;
+        let (writer, replacing) = self.replaced(self.new_writer(options)?)?;
         let watcher = throttle::Watcher::start(writer.memory_budget(), threads);
         let timing = BuildTiming::from_env(threads, writer.memory_budget().per_thread(), low_priority);
         let mut writer = LineWriter {
@@ -1386,6 +1410,7 @@ impl WriterParts {
             _repair: self.fm_repair.writer_guard(),
             fm: self.fm.clone(),
             dir: self.dir.clone(),
+            index_threads: self.threads.clone(),
             states: Vec::new(),
             rules: self.rules,
             extra_kinds: extra_kinds(&self.index.schema(), self.fields),
@@ -1431,6 +1456,8 @@ pub struct LineWriter {
     /// The index's sidecar cache and directory, for [`Self::collect_garbage`].
     fm: std::sync::Arc<crate::index::fm_index::file::FmCache>,
     dir: PathBuf,
+    /// The index's threads, which keep a view of this writer's merges.
+    index_threads: std::sync::Arc<Threads>,
     /// The states code built on the engine keeps with this writer
     /// ([`Self::state`]): they take part in the next commit or rollback.
     states: Vec<Box<dyn WriterState>>,
@@ -2147,6 +2174,7 @@ impl LineWriter {
         let policy = self.writer.get_merge_policy();
         self.writer.rollback()?;
         self.writer.set_merge_policy(Box::new(SharedPolicy(policy)));
+        self.index_threads.watch_merges(&self.writer);
         // a replace in place stays this writer's: its deletes are queued again
         if self.replacing.0.is_some() {
             self.writer.delete_all_documents()?;
@@ -2309,11 +2337,10 @@ impl LineWriter {
     }
 
     /// Closes the writer and WAITS for its merges still running (a plain
-    /// drop leaves them to finish on their own threads, holding their
-    /// files; on Windows those files cannot be deleted or replaced until
-    /// they end). Anything not committed is discarded, as by a drop (its
-    /// segment files go at the next writer's cleanup). A merge the merge
-    /// policy started that failed (e.g. disk full) is the error, unless a
+    /// drop cancels them and returns at once: they stop at their next check, on
+    /// their own threads; [`LineIndex::close_wait`] waits for that). Anything not
+    /// committed is discarded, as by a drop (its segment files go at the next
+    /// writer's cleanup). A merge the merge policy started that failed (e.g. disk full) is the error, unless a
     /// later merge took its segments: every commit is kept, only those
     /// segments stay unmerged. The writer is closed either way.
     pub fn close_wait(self) -> Result<()> {
@@ -2375,7 +2402,7 @@ impl LineWriter {
             control = control.on_progress(move |stage, done, total| p(stage.into(), done, total));
         }
         let payload = split_payload(self.writer.index().load_metas()?.payload)?.host;
-        // before the commit: a policy merge it started could not be cancelled
+        // before the commit: a policy merge it started would not follow `cancel`
         self.writer
             .set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
         self.commit(payload.as_deref())?;
