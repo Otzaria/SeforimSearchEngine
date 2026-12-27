@@ -14,14 +14,14 @@ int _fnv(String s) {
 }
 
 void main() {
-  test('keys: section 0 stays alone', () {
-    expect(groupKey(Grouping.sameSection, tocEntryId: 5, lineId: 1), (0, 5));
-    expect(groupKey(Grouping.sameSection, tocEntryId: 0, lineId: 7), (2, 7));
+  test('keys: section key 0 stays alone', () {
+    expect(groupKey(Grouping.sameSection, sectionKey: 5, lineId: 1), (0, 5));
+    expect(groupKey(Grouping.sameSection, sectionKey: 0, lineId: 7), (2, 7));
   });
 
   test('groups keep catalog order of their first member', () {
     final g = groupInOrder<(int, int)>([(1, 10), (2, 20), (3, 10), (4, 0), (5, 0)],
-        (h) => groupKey(Grouping.sameSection, tocEntryId: h.$2, lineId: h.$1));
+        (h) => groupKey(Grouping.sameSection, sectionKey: h.$2, lineId: h.$1));
     expect([for (final x in g) x.members.map((m) => m.$1).toList()], [
       [1, 3],
       [2],
@@ -31,8 +31,8 @@ void main() {
   });
 
   test('identical text keys: the line hash, 0 alone', () {
-    expect(groupKey(Grouping.identicalText, tocEntryId: 5, lineId: 1, textKey: 99), (1, 99));
-    expect(groupKey(Grouping.identicalText, tocEntryId: 5, lineId: 7), (2, 7));
+    expect(groupKey(Grouping.identicalText, sectionKey: 5, lineId: 1, textKey: 99), (1, 99));
+    expect(groupKey(Grouping.identicalText, sectionKey: 5, lineId: 7), (2, 7));
   });
 
   // Otzaria 7.6.2 line_dedup_hash: letters and digits only, after HTML,

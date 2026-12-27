@@ -38,16 +38,17 @@ void _createDb(String path, void Function(Database w) fill) {
 
 /// 240 lines, all with `alpha`; every line ends with `delta`, each fifth
 /// starts with `omega` (a phrase over two lines). Sections per book: 14 lines
-/// (more than a card shows), 8 lines, 8 lines without one. A note on each
-/// seventh line.
+/// before the first heading (more than a card shows), then two of 8 lines, each
+/// opened by a heading. A TOC entry for every line (issue #76). A note on
+/// each seventh line.
 void _fillSmall(Database w) {
   var id = 1;
   for (var b = 1; b <= _books; b++) {
     w.execute('INSERT INTO book VALUES (?, 1, ?, ?, ?)', [b, 'b$b', b, b]);
     for (var k = 0; k < _lines; k++) {
-      final section = k < 14 ? b * 100 : (k < 22 ? b * 100 + 1 : null);
-      final text = '${k % 5 == 0 ? 'omega' : 'w${k % 5}'} alpha $_said ${k % 3} delta';
-      w.execute('INSERT INTO line VALUES (?, ?, ?, ?, ?, ?)', [id, b, k, text, 'ref $b:$k', section]);
+      final line = '${k % 5 == 0 ? 'omega' : 'w${k % 5}'} alpha $_said ${k % 3} delta';
+      final text = k == 14 || k == 22 ? '<h2>$line</h2>' : line;
+      w.execute('INSERT INTO line VALUES (?, ?, ?, ?, ?, ?)', [id, b, k, text, 'ref $b:$k', id]);
       if (k % 7 == 0) w.execute('INSERT INTO line_note VALUES (?, 0, 1, 1, ?)', [id, 'w1 alpha note $_said']);
       id++;
     }
@@ -56,13 +57,14 @@ void _fillSmall(Database w) {
 
 const _many = 9000;
 
-/// 9,000 lines of one book, two lines a section: more hits and more groups
-/// than one chunk of the held arrays (4,096).
+/// 9,000 lines of one book, two lines a section (a heading and a line, each
+/// with a TOC entry of its own): more hits and more groups than one chunk of
+/// the held arrays (4,096).
 void _fillMany(Database w) {
   w.execute("INSERT INTO book VALUES (1, 1, 'one', 1, 1)");
   final insert = w.prepare('INSERT INTO line VALUES (?, 1, ?, ?, NULL, ?)');
   for (var k = 0; k < _many; k++) {
-    insert.execute([k + 1, k, 'w1 alpha', k ~/ 2 + 1]);
+    insert.execute([k + 1, k, k.isEven ? '<h2>w1 alpha</h2>' : 'w1 alpha', k + 1]);
   }
   insert.close();
 }
@@ -76,6 +78,24 @@ void _fillLines(Database w, List<String> texts) {
     insert.execute([i + 1, book, i % 1000, texts[i]]);
   }
   insert.close();
+}
+
+/// The section of every library line and note, computed apart from the index:
+/// a new one at each heading line and each book, a note in its line's.
+Map<int, int> _sections(SeforimDataSource source) {
+  final out = <int, int>{};
+  for (final book in source.catalogBookOrder()) {
+    int? section;
+    for (final line in source.bookLines(book)) {
+      if (noteSourceOf(line.id) case final note?) {
+        out[line.id] = out[note.sourceLineId]!;
+      } else {
+        if (section == null || line.text.startsWith('<h')) section = line.id;
+        out[line.id] = section;
+      }
+    }
+  }
+  return out;
 }
 
 String _snippet(Snippet? s) =>
@@ -100,8 +120,10 @@ Future<List<String>> _expected(SeforimLibrary lib, SearchOptions options, Groupi
       ...await lib.source.lineTexts(library),
       for (var i = 0; i < user.length; i++) user[i]: userTexts[i]!,
     };
-    final sections = await lib.source.sectionsOf(library);
-    final locators = {for (var i = 0; i < user.length; i++) user[i]: sources[i]!.locator};
+    final sections = _sections(lib.source);
+    // the user documents hold no heading: a page of the PDF is a section, and
+    // the whole text file
+    final pages = {for (var i = 0; i < user.length; i++) user[i]: sources[i]!.key.endsWith('.pdf') ? sources[i]!.locator : 0};
     final snippets = await s.locatePairs(
         [for (final h in hits) texts[h.lineId]!], [for (final h in hits) h.nextLineId == null ? null : texts[h.nextLineId]]);
     final decided = await s.countNeedsText;
@@ -111,9 +133,9 @@ Future<List<String>> _expected(SeforimLibrary lib, SearchOptions options, Groupi
     ];
     (int, int) keyOf((PlacedHit, Snippet?) r) {
       final id = r.$1.lineId;
-      if (grouping == Grouping.identicalText) return groupKey(grouping!, tocEntryId: 0, lineId: id, textKey: lineDedupHash(texts[id]!));
+      if (grouping == Grouping.identicalText) return groupKey(grouping!, sectionKey: 0, lineId: id, textKey: lineDedupHash(texts[id]!));
       if (grouping == null) return (2, id);
-      return isUserId(id) ? (r.$1.bookId, locators[id]!) : groupKey(grouping, tocEntryId: sections[id] ?? 0, lineId: id);
+      return isUserId(id) ? (r.$1.bookId, pages[id]!) : groupKey(grouping, sectionKey: sections[id]!, lineId: id);
     }
 
     return [
@@ -245,8 +267,10 @@ void main() {
       expect(await lib.rows(list, list.length, 50), isEmpty);
       expect((await lib.rows(list, list.length - 3, 50)).length, 3);
 
+      final before = source.reads;
       final grouped = await lib.search(words(), grouping: Grouping.sameSection).last;
-      expect(grouped.groupCount, lessThan(list.length));
+      expect(source.reads, before, reason: 'the sections come from the index');
+      expect(grouped.groupCount, 3 * _books);
       expect((await lib.rows(grouped, 0, 1)).single.groupSize, greaterThan(1));
       final reads = source.reads;
       await lib.search(words(), grouping: Grouping.identicalText).last;
@@ -255,6 +279,98 @@ void main() {
       await lib.search(words(), grouping: Grouping.sameSection).last;
       expect(source.reads, reads);
       expect(lib.engineSearches, 1);
+    } finally {
+      await lib.close();
+    }
+  });
+
+  // Issue #76. Catches: a card per line in a book whose every line has a TOC
+  // entry of its own, a page that groups otherwise than the whole list, and the
+  // TOC entries (what a result's title is read from) changed with the grouping.
+  test('a TOC entry for every line: one group per heading', () async {
+    final db = '${tmp.path}/own-toc.db', idx = '${tmp.path}/own-toc-idx';
+    _createDb(db, (w) {
+      w.execute('CREATE TABLE line_toc (lineId INTEGER PRIMARY KEY, tocEntryId INTEGER)');
+      w.execute("INSERT INTO book VALUES (1, 1, 'one', 1, 1), (2, 1, 'two', 2, 2)");
+      for (var id = 1; id <= 40; id++) {
+        // book 1: chapters of 20 and 10 lines; book 2: 10 lines, no heading
+        final text = id == 1 || id == 21 ? '<h2>alpha chapter</h2>' : 'alpha line';
+        w.execute('INSERT INTO line VALUES (?, ?, ?, ?, NULL, NULL)', [id, id <= 30 ? 1 : 2, id <= 30 ? id - 1 : id - 31, text]);
+        w.execute('INSERT INTO line_toc VALUES (?, ?)', [id, 1000 + id]);
+      }
+    });
+    await SeforimLibrary.buildOrUpdateIndex(SeforimDb.opener(db), idx, nativePath: native).toList();
+    final source = SeforimDb.open(db);
+    final lib =
+        await SeforimLibrary.open(idx, source: source, opener: SeforimDb.opener(db), closeSource: true, nativePath: native);
+    try {
+      final (list, whole) = await searchRows(lib, words(), grouping: Grouping.sameSection);
+      expect([for (final h in whole) (h.lineId, h.groupSize)], [(1, 20), (21, 10), (31, 10)]);
+      expect((list.groupCount, list.hitCount), (3, 40));
+      final (_, paged) = await searchRows(lib, words(), grouping: Grouping.sameSection, window: 1);
+      expect(paged.map(_card), whole.map(_card));
+      expect(source.sectionsOf([for (var id = 1; id <= 40; id++) id]), {for (var id = 1; id <= 40; id++) id: 1000 + id});
+    } finally {
+      await lib.close();
+    }
+  });
+
+  // Issue #76. Catches: a grouping whose sections are not the ones the
+  // same-section search looks in, for a book's lines, its notes and user documents.
+  test('grouping and the same-section search mean the same sections, on random books', () async {
+    final random = Random(76);
+    // every line has `common`; a section stays within what a card shows whole
+    String line() => ['common', if (random.nextInt(4) == 0) 'left', if (random.nextInt(4) == 0) 'right'].join(' ');
+    final db = '${tmp.path}/random.db', idx = '${tmp.path}/random-idx';
+    _createDb(db, (w) {
+      var id = 1;
+      for (var b = 1; b <= 30; b++) {
+        w.execute('INSERT INTO book VALUES (?, 1, ?, ?, ?)', [b, 'b$b', b, b]);
+        var held = 0;
+        for (var k = 0, n = 1 + random.nextInt(40); k < n; k++, id++) {
+          final heading = held > mergedSiblingsCap - 2 || random.nextInt(5) == 0;
+          if (heading) held = 0;
+          final text = heading ? '<h2>${line()}</h2>' : line();
+          // TOC entries that follow no heading
+          w.execute('INSERT INTO line VALUES (?, ?, ?, ?, NULL, ?)', [id, b, k, text, random.nextInt(50)]);
+          held++;
+          if (random.nextInt(6) == 0) {
+            w.execute('INSERT INTO line_note VALUES (?, 0, 1, 1, ?)', [id, line()]);
+            held++;
+          }
+        }
+      }
+    });
+    await SeforimLibrary.buildOrUpdateIndex(SeforimDb.opener(db), idx, nativePath: native).toList();
+    final lib = await SeforimLibrary.open(idx,
+        source: SeforimDb.open(db), opener: SeforimDb.opener(db), closeSource: true, nativePath: native);
+    try {
+      await lib.openUserIndex('${tmp.path}/random-user', create: true);
+      await lib.updateUserDocuments(put: [
+        for (var d = 0; d < 10; d++)
+          UserDocuments.fromText(
+              'c:/$d.txt', [for (var i = 0; i < 30; i++) i % 10 == 3 || random.nextInt(6) == 0 ? '<h2>${line()}</h2>' : line()].join('\n')),
+        UserDocuments.fromPdfPages('c:/p.pdf', 's', [
+          for (var p = 0; p < 12; p++) PdfPageText(p, [for (var i = 0; i < 6; i++) line()].join('\n')),
+        ]),
+      ]);
+      final (_, lines) = await searchRows(lib, words('common'));
+      final texts = {for (final h in lines) h.lineId: h.text};
+      final (_, cards) = await searchRows(lib, words('common'), grouping: Grouping.sameSection);
+      final want = <int>{};
+      for (final card in cards) {
+        final members = [card.lineId, for (final s in card.siblings) s.lineId];
+        expect(members.length, card.groupSize);
+        bool has(int id, String word) => texts[id]!.contains(word);
+        if (members.any((id) => has(id, 'left')) && members.any((id) => has(id, 'right'))) {
+          want.addAll(members.where((id) => has(id, 'left') || has(id, 'right')));
+        }
+      }
+      final (_, found) = await searchRows(lib, words('left right')..sameSection = true);
+      expect({for (final h in found) h.lineId}, want);
+      expect(want.any(isUserId), isTrue);
+      expect(want.any((id) => isVirtualId(id) && !isUserId(id)), isTrue);
+      expect(cards.where((c) => c.groupSize > 1).length, greaterThan(50));
     } finally {
       await lib.close();
     }

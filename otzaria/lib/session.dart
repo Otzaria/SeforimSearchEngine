@@ -27,7 +27,6 @@ final class SearchSession implements Finalizable {
 
   static SeforimNative get _n => SeforimNative.instance;
 
-  // ignore: unused_field
   final SeforimIndex _index;
   // Keeps the cancel token alive as long as the session.
   // ignore: unused_field
@@ -59,6 +58,9 @@ final class SearchSession implements Finalizable {
     isComplete = r == 1;
     return isComplete;
   }
+
+  /// [SeforimIndex.sectionKeys] of the searched index, as it is now.
+  List<int> sectionKeys(List<int> lineIds) => _index.sectionKeys(lineIds);
 
   Pointer<Void> get _h {
     if (_handle == nullptr) throw StateError('SearchSession is closed');

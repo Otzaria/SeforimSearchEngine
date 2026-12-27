@@ -58,8 +58,9 @@ abstract class SeforimDataSource {
   /// Book titles by id, notes books included.
   FutureOr<Map<int, String>> bookTitles();
 
-  /// Each line's section (TOC entry id), for the sameSection grouping. Lines
-  /// without one are absent.
+  /// Each line's TOC entry id, e.g. for a result's title. Lines without one
+  /// are absent. Not the section results are grouped by
+  /// ([SeforimIndex.sectionKeys]).
   FutureOr<Map<int, int>> sectionsOf(Iterable<int> ids);
 
   // -- build / update reads (synchronous, on the build isolate) --

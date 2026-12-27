@@ -150,13 +150,17 @@ class IndexRules {
 
 class IndexInfo {
   const IndexInfo(
-      {required this.numLines, required this.positions, required this.keepMarks, this.textParts = false, this.payload});
+      {required this.numLines, required this.positions, required this.keepMarks, this.textParts = false, this.lineData = false, this.payload});
   final int numLines;
   final bool positions;
   final bool keepMarks;
 
   /// The index reads lines built of parts ([IndexOptions.textParts]).
   final bool textParts;
+
+  /// The index holds the per-line fields of cross-line phrases and the
+  /// same-section scope, the section key among them ([SeforimIndex.sectionKeys]).
+  final bool lineData;
 
   /// The payload committed with the last commit, or null.
   final String? payload;
@@ -174,13 +178,15 @@ class IndexInfo {
         positions: j['positions'] as bool,
         keepMarks: j['keep_marks'] as bool,
         textParts: j['text_parts'] as bool? ?? false,
+        lineData: j['line_data'] as bool? ?? false,
         payload: j['payload'] as String?,
       );
 }
 
 /// One line to index. Bare minimum: the index works in tandem with
 /// seforim.db, so it keeps only the line id, catalog position and book id
-/// (for filtered search); line index, sections etc. come from SQLite by id.
+/// (for filtered search), and per-line fields such as the section key; line
+/// index, titles etc. come from SQLite by id.
 class LineDocument {
   const LineDocument({
     required this.lineId,

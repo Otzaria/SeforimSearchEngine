@@ -258,6 +258,9 @@ final class SearchWorker {
   /// [SeforimIndex.firstValues] on the worker.
   Future<List<int>> firstValues(String field, List<int> lineIds) => _call('index', 'firstValues', (field, lineIds));
 
+  /// [SeforimIndex.sectionKeys] on the worker.
+  Future<List<int>> sectionKeys(List<int> lineIds) => _call('index', 'sectionKeys', lineIds);
+
   /// [SeforimIndex.searchStreaming] on the worker: completes as soon as the
   /// first hits are decided (issue #21); take the rest in with
   /// [AsyncSearchSession.pull].
@@ -818,6 +821,8 @@ void _workerMain((SendPort, String, String?, bool, bool) args) {
             case 'firstValues':
               final (field, ids) = b as (String, List<int>);
               value = index.firstValues(field, ids);
+            case 'sectionKeys':
+              value = index.sectionKeys(b as List<int>);
             default:
               throw StateError('unknown index op $a');
           }

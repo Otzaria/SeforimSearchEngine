@@ -409,14 +409,8 @@ final class SeforimLibrary {
   }
 
   // the user id layout (user_index.dart)
-  static const _userBase = userIdBase;
   static bool _isUser(int id) => isUserId(id);
   static int _userBookOf(int lineId) => userBookOf(lineId);
-
-  /// The sameSection key of a user line: its document + locator (e.g. one
-  /// PDF page). Negative, so it never meets a library TOC entry id.
-  static int _userSectionKey(int lineId, int locator) =>
-      -1 - (((((lineId - _userBase) >> 22) & 0x7fffff) << 32) | (locator & 0xffffffff));
 
   static const _neighbourRadius = 2;
 
@@ -489,6 +483,8 @@ final class SeforimLibrary {
   ///
   /// [grouping]: rows are groups ([SearchHit.groupSize]), in the order of
   /// their first hit; while the search runs, a group's size is the one so far.
+  /// A section ([Grouping.sameSection]) is the one [SearchOptions.sameSection]
+  /// searches in, for user lines too.
   /// [maxRows] > 0: the most rows a list shows (the totals stay the whole
   /// search's; [SearchOptions.maxHits] makes the search itself smaller).
   /// Cancelling its last subscription stops the search (complete when nothing
@@ -738,8 +734,9 @@ final class SeforimLibrary {
   }
 
   /// Groups the hits of [held] not in [groups] yet (Otzaria's grouping, by the
-  /// host: grouping.dart), reading only their sections, or with [readers] their
-  /// texts' keys: a screen of hits first, then ever more at once.
+  /// host: grouping.dart), reading only their section keys from the index, or
+  /// with [readers] their texts' keys: a screen of hits first, then ever more at
+  /// once.
   Future<void> _group(_SearchRun run, _Held held, _Groups groups, TextKeyReaders? readers,
       Future<void> Function() arrived) async {
     final sinceTurn = Stopwatch()..start();
@@ -754,7 +751,7 @@ final class SeforimLibrary {
       }
       final List<List<int>> keys;
       try {
-        keys = readers == null ? [await _sectionsOf(ids)] : await _textKeys(readers, ids);
+        keys = readers == null ? [await worker.sectionKeys(ids)] : await _textKeys(readers, ids);
       } catch (_) {
         run.check(); // its end closed the readers
         rethrow;
@@ -763,7 +760,7 @@ final class SeforimLibrary {
       sinceTurn.reset();
       for (final part in keys) {
         for (var i = 0; i < part.length; i++) {
-          // as [groupKey]: without a section or a hash, a group of its own
+          // as [groupKey]: without a key, a group of its own
           groups.add(part[i] == 0 ? null : part[i]);
           if (i & 1023 == 1023 && sinceTurn.elapsedMilliseconds >= _holdMs) {
             await arrived();
@@ -902,22 +899,6 @@ final class SeforimLibrary {
     } on SearchCancelledException {
       throw SearchEndedError('the search was stopped before its end');
     }
-  }
-
-  /// The section of each line, 0 without one (user lines: their document and
-  /// locator, e.g. one PDF page).
-  Future<List<int>> _sectionsOf(List<int> ids) async {
-    final sections = <int, int>{};
-    final lib = [for (final id in ids) if (!_isUser(id)) id];
-    if (lib.isNotEmpty) sections.addAll(await source.sectionsOf(lib));
-    final user = [for (final id in ids) if (_isUser(id)) id];
-    if (user.isNotEmpty) {
-      final (_, src) = await _locations(user);
-      for (final id in user) {
-        if (src[id] case final x?) sections[id] = _userSectionKey(id, x.locator);
-      }
-    }
-    return [for (final id in ids) sections[id] ?? 0];
   }
 
   /// Each line's [lineDedupHash] (identical-text grouping), in the order of

@@ -214,6 +214,22 @@ final class SeforimIndex implements Finalizable {
     });
   }
 
+  /// The section key of each line, aligned with [lineIds]: the key the
+  /// same-section search compares ([SearchOptions.sameSection]), so grouping
+  /// by it ([Grouping.sameSection]) and that search mean the same section. 0
+  /// when the index (as it is now) no longer holds the line. The attached
+  /// peers are read too. The cost follows [lineIds]: a term lookup per segment
+  /// and one column value each. Throws on an index without section keys, as
+  /// that search does.
+  List<int> sectionKeys(List<int> lineIds) {
+    if (!_hasSections) {
+      throw SeforimEngineException('grouping by section needs an index built with section ids: rebuild the index');
+    }
+    return firstValues('section_id', lineIds);
+  }
+
+  late final bool _hasSections = info().lineData;
+
   /// Whether [close] has run.
   bool get isClosed => _handle == nullptr;
 
