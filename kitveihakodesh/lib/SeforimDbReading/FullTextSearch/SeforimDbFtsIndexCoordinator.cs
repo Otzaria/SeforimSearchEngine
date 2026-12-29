@@ -133,7 +133,12 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// </summary>
         public void EnsureIndexing()
         {
-            if (!HasDb || _isReady || _shuttingDown) return;
+            if (!HasDb || _shuttingDown) return;
+            if (_isReady)
+            {
+                if (_dbChangedMeanwhile && !_isIndexing) LookAtDbChangeAgain();
+                return;
+            }
             lock (_lock)
             {
                 if (_isReady || _shuttingDown || _resetInFlight || _buildTask != null || _buildFailed) return;   // a reset in flight rebuilds itself
@@ -256,7 +261,7 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                         // a DB change reported while this ran is looked at now, once (issue #106 item 18). A
                         // reset in flight builds from the database as it is then, and stays "indexing"
                         bool changed = _dbChangedMeanwhile;
-                        _dbChangedMeanwhile = false;
+                        _dbChangedMeanwhile = false;   // set again when the database cannot be read
                         _isIndexing = _resetInFlight || (changed && !_shuttingDown && UpdateIfDbChanged());
                     }
                     cts.Dispose();
@@ -300,7 +305,8 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// index, updates the changed books in the background (the per-book update, issue #29),
         /// or wipes and rebuilds when that does not apply. True when work was started. While a build or
         /// an update runs the change is remembered and looked at when it ends (it may have read the changed
-        /// rows before; issue #106 item 18).
+        /// rows before; issue #106 item 18). A change that cannot be read now (the database is locked) is
+        /// remembered too, and looked at again by the next search or status.
         /// </summary>
         public bool RebuildIfDbChanged()
         {
@@ -312,25 +318,78 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
             }
         }
 
-        /// <summary>The database changed while a build or update ran (under _lock).</summary>
-        private bool _dbChangedMeanwhile;
+        /// <summary>The database changed and was not looked at yet: a build or update ran, or it could not be
+        /// read (written under _lock).</summary>
+        private volatile bool _dbChangedMeanwhile;
+
+        /// <summary>The last look at a change failed (under _lock): logged once.</summary>
+        private bool _dbChangeUnread;
+
+        private bool _lookingAtDbChange;   // under _lock
 
         /// <summary><see cref="RebuildIfDbChanged"/> with no work running (call under _lock).</summary>
         private bool UpdateIfDbChanged()
         {
-            if (!_isReady) return false;
-            string? change;
+            // a reset builds from the database as it is then, and is about to close the engine
+            if (_resetInFlight || !_isReady) return false;
+            string fingerprint;
+            try { fingerprint = _source!.ContentFingerprint(LineIndexAdapter.IndexFormatVersion); }
+            catch (Exception ex) { return DbChangeUnread(ex); }
+            return UpdateIfDbChanged(fingerprint);
+        }
+
+        /// <summary>The same, by the database's fingerprint read just now.</summary>
+        private bool UpdateIfDbChanged(string fingerprint)
+        {
+            if (_resetInFlight || !_isReady) return false;
+            string change;
             try
             {
                 var state = GetEngine().Index.ReadBuildState();
-                if (state == null || !state.Complete) return false;
-                string fingerprint = _source!.ContentFingerprint(LineIndexAdapter.IndexFormatVersion);
-                if (state.Fingerprint == fingerprint) return false;
+                _dbChangeUnread = false;
+                if (state == null || !state.Complete || state.Fingerprint == fingerprint) return false;
                 change = _source!.DescribeFingerprintChange(state.Fingerprint, fingerprint) ?? "changed";
             }
-            catch { return false; }
+            catch (Exception ex) { return DbChangeUnread(ex); }
             StartBookUpdate("changed while running: " + change);
             return true;
+        }
+
+        /// <summary>Remembers a change that could not be looked at (call under _lock). False: nothing started.</summary>
+        private bool DbChangeUnread(Exception ex)
+        {
+            if (!_dbChangeUnread) _log(FtsIndexLogLevel.Warning, "FTS: the database change could not be looked at yet", ex);
+            _dbChangeUnread = true;
+            _dbChangedMeanwhile = true;
+            return false;
+        }
+
+        /// <summary>A remembered change with no work running, once per call. In the background: a locked
+        /// database is waited for (SQLite's timeout), which no search or status may do.</summary>
+        private void LookAtDbChangeAgain()
+        {
+            lock (_lock)
+            {
+                if (!_dbChangedMeanwhile || _lookingAtDbChange || _buildTask != null || _resetInFlight || _shuttingDown) return;
+                _lookingAtDbChange = true;
+                _dbChangedMeanwhile = false;
+            }
+            _ = Task.Run(() =>
+            {
+                string? fingerprint = null;
+                Exception? unread = null;
+                try { fingerprint = _source!.ContentFingerprint(LineIndexAdapter.IndexFormatVersion); }
+                catch (Exception ex) { unread = ex; }
+                lock (_lock)
+                {
+                    _lookingAtDbChange = false;
+                    if (_shuttingDown) return;
+                    if (fingerprint == null) DbChangeUnread(unread!);
+                    else if (_buildTask != null) _dbChangedMeanwhile = true;   // looked at when that ends
+                    else if (!UpdateIfDbChanged(fingerprint)) return;
+                }
+                NotifyProgress();
+            });
         }
 
         private string? _pendingBuildReason;
@@ -580,7 +639,8 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// ending with a <c>Done</c> frame.</summary>
         /// <param name="resumeAfterLineId">Resume: stream only the hits after this line, the
         /// last one the caller already holds from an earlier, unfinished run of the same search.
-        /// 0 = from the start. A line that cannot be placed any more restarts the search
+        /// 0 = from the start. A line that cannot be placed any more, or an index between two
+        /// numberings (an update waits for its merge), restarts the search
         /// (<see cref="FtsStreamChunk.Restarted"/> on the first frame).</param>
         public async Task StreamSearch(
             string query, int maxWordDistance, bool requireOrdered, int contextWords,
@@ -618,8 +678,10 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                     bool restarted = false;
                     if (resumeAfterLineId > 0)
                     {
-                        long? position = GetEngine().PositionOfLine(resumeAfterLineId);
-                        if (position is long found) afterPosition = found;
+                        // until an update's repack is published its books stand at their new positions and
+                        // the others at their old ones: hits before the line's may not have been sent
+                        var engine = GetEngine();
+                        if (!engine.Index.BackgroundMergePending && engine.PositionOfLine(resumeAfterLineId) is long found) afterPosition = found;
                         else restarted = true;
                     }
                     await emit(new FtsStreamChunk { Stage = "validate", Restarted = restarted });

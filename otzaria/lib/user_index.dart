@@ -288,6 +288,12 @@ final class UserIndex {
   bool _replacing;
   var _closed = false;
 
+  /// True when the lines may be newer than [documents]: reading the documents
+  /// again failed. [reload] reads them, and so does the next
+  /// [SeforimLibrary.reloadIfChanged].
+  bool get isBehind => _behind;
+  var _behind = false;
+
   static const _rules = IndexRules(fullBuild: false, resort: false, peer: true);
 
   /// A user index's options: the library's plus the stored text and the path facet.
@@ -427,8 +433,10 @@ final class UserIndex {
   /// index to one segment and rebuilds its FM sidecar. Returns how many of
   /// [delete] were indexed. [cancel] stops the merge and the sidecar build:
   /// the commit is kept and the call returns as usual, the documents are
-  /// searchable, and the next update with [merge] merges them. Documents
-  /// another window or process put or deleted since are kept as it left them.
+  /// searchable, and the next update with [merge] merges them. An error of the
+  /// merge or the sidecar build is thrown, and the commit is kept then too.
+  /// Documents another window or process put or deleted since are kept as it
+  /// left them.
   Future<int> update(
       {List<(String, String, List<UserDocumentLine>, bool)> put = const [],
       List<String> delete = const [],
@@ -504,9 +512,15 @@ final class UserIndex {
       } on SearchCancelledException {
         // committed and searchable as it is
         await _worker.reloadShared(_id);
+      } catch (_) {
+        _behind = true; // the lines may be read again already
+        rethrow;
       }
-      // the lines were read again without the writer's lock: the documents with them
-      await reload();
+      // the lines were read again without the writer's lock: the documents with them. The
+      // update is committed: a failure here is not its own, [isBehind] keeps it for the next look
+      try {
+        await reload();
+      } catch (_) {}
     } else {
       await w.close();
     }
@@ -518,7 +532,13 @@ final class UserIndex {
   /// ([SeforimLibrary.reloadIfChanged] calls it).
   Future<void> reload() async {
     if (_closed) return;
-    _reg = await _committed();
+    try {
+      _reg = await _committed();
+      _behind = false;
+    } catch (_) {
+      _behind = true;
+      rethrow;
+    }
   }
 
   Future<_Registry> _committed() async =>

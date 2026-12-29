@@ -1291,16 +1291,26 @@ final class SeforimLibrary {
   /// was opened or loaded (another process or window committed); true when it
   /// did. The user index's documents are read again with it ([documents]).
   /// Cheap: call it before a search, throttled. Running searches and the
-  /// lists held go on as they are; the next search reads the new index.
+  /// lists held go on as they are; the next search reads the new index. When
+  /// the documents cannot be read it throws, and the next call reads them
+  /// again (true then too).
   Future<bool> reloadIfChanged() async {
-    var changed = true; // on an error too: the library may be reloaded, the user index not
+    final bool changed;
     try {
       changed = await worker.reloadIfChanged();
-    } finally {
-      if (changed) _reloaded();
+    } catch (_) {
+      // one of the two may be read again already
+      _reloaded();
+      try {
+        await _user?.reload();
+      } catch (_) {} // the first error is thrown; the next call reads them (isBehind)
+      rethrow;
     }
-    if (changed) await _user?.reload();
-    return changed;
+    if (changed) _reloaded();
+    final user = _user;
+    if (user == null || !(changed || user.isBehind)) return changed;
+    await user.reload();
+    return true;
   }
 
   var _reloads = 0;

@@ -231,6 +231,32 @@ namespace SeforimSearch.Demo
                 UserSpaceIndex.AttachTo(library, Array.Empty<UserSpaceIndex>());
             }
 
+            // two peers changed, the documents of one cannot be read (issue #106): the other is told, the error
+            // comes out, and the next call reads the first again
+            string held = Path.Combine(root, "told-held"), other = Path.Combine(root, "told-other");
+            using (var held1 = UserSpaceIndex.Create(held))
+            using (var other1 = UserSpaceIndex.Create(other))
+            {
+                Put(held1, "c:/h1.txt", "s1", "alpha");
+                Put(other1, "c:/o1.txt", "s1", "alpha");
+                using var held2 = UserSpaceIndex.Open(held);
+                using var other2 = UserSpaceIndex.Open(other);
+                using var library = SeforimIndex.Create(Path.Combine(root, "told-library"));
+                UserSpaceIndex.AttachTo(library, new[] { held1, other1 });
+                Put(held2, "c:/h2.txt", "s1", "alpha");
+                Put(other2, "c:/o2.txt", "s1", "alpha");
+                string payload = held2.Index.GetInfo().Payload!;
+                string log = Logs(held).Single(f => payload.Contains(Path.GetFileName(f))), away = Path.Combine(root, "told-away.log");
+                File.Move(log, away);
+                Check(Throws<SeforimEngineException>(() => library.ReloadIfChanged()), "the error comes out");
+                Check(Paths(other1) == Paths(other2), "the other peer is told: " + Paths(other1));
+                Check(Throws<SeforimEngineException>(() => library.ReloadIfChanged()), "read again at the next call");
+                File.Move(away, log);
+                Check(library.ReloadIfChanged() && Paths(held1) == Paths(held2), "read once it can be: " + Paths(held1));
+                Check(!library.ReloadIfChanged(), "and nothing is owed any more");
+                UserSpaceIndex.AttachTo(library, Array.Empty<UserSpaceIndex>());
+            }
+
             // created anew while another handle keeps it open, and that handle commits first: the new index's first
             // commit deletes every line, so no document of the old one may stay in its registry (issue #106 item 23)
             string anew = Path.Combine(root, "anew");

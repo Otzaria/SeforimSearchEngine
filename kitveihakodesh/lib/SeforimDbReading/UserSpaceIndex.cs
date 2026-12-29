@@ -316,7 +316,7 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             try
             {
                 // no other writer from here on: what the index holds now is what this writer's commits add to
-                CatchUp();
+                Index.TellReloaded();
                 var writer = new UserSpaceWriter(this, engineWriter);
                 // a registry still inside the payload (written before the log) moves to its log once, here
                 if (Committed.InPayload) writer.Commit();

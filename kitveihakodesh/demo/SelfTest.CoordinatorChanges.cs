@@ -67,6 +67,15 @@ namespace SeforimSearch.Demo
                 var expected = Enumerable.Range(1, LinesPerBook - 1).Where(k => k % 3 == 0).Select(k => (long)k + 1);
                 Check(rest.SequenceEqual(expected), when + ": the resume gives the rest: " + rest.Count + ", first " + rest.FirstOrDefault());
             }
+            // the app's stream: from the start while two numberings are mixed, whatever the line
+            void Streams(SeforimDbFtsEngine engine, bool restarts, string when)
+            {
+                var c = new SeforimDbFtsIndexCoordinator(engine);
+                int all = StreamAll(c, "beta").Sum(f => f.Results.Count), before = StreamAll(c, "beta").SelectMany(f => f.Results).TakeWhile(h => h.LineId != 1).Count() + 1;
+                var resumed = StreamAll(c, "beta", resumeAfterLineId: 1);
+                int got = resumed.Sum(f => f.Results.Count);
+                Check(resumed[0].Restarted == restarts && got == (restarts ? all : all - before), $"{when}: a resumed stream: restarted {resumed[0].Restarted}, {got} of {all} hits");
+            }
             void CutOffAfterOneBook(SeforimDbFtsEngine engine)
             {
                 engine.Index.UpdateLinesPerCommit = 0;   // a commit per book, also for one that only goes
@@ -86,6 +95,7 @@ namespace SeforimSearch.Demo
                 engine.Index.BuildLines(linesPerCommit: 500, heapBytes: 60_000_000);
                 FindsBoth(engine, "built");
                 Resumes(engine, LinesPerBook + 1, "built");
+                Streams(engine, false, "built");
             }
 
             Execute(copy, $"INSERT INTO line (id, bookId, lineIndex, content, heRef) VALUES (9001, 2, {LinesPerBook}, 'omega', ''), " +
@@ -100,11 +110,13 @@ namespace SeforimSearch.Demo
                 CutOffAfterOneBook(engine);
                 Check(engine.PositionOfLine(9003) == LinesPerBook + 3, "book 2 is new");
                 Resumes(engine, LinesPerBook + 1, "before the repack");
+                Streams(engine, true, "before the repack");
                 // several segments have no FM sidecar: not answered, never other lines
                 Check(engine.SubstringCandidates("eta", new[] { (1, 0, 10) }) == null, "before the repack: the caller reads the lines");
                 Finish(engine);
                 FindsBoth(engine, "after the repack");
                 Resumes(engine, LinesPerBook + 4, "after the repack");
+                Streams(engine, false, "after the repack");
 
                 // book 2 goes: its lines are deleted, one segment stays, book 1 is at its old place
                 Execute(copy, "DELETE FROM line WHERE bookId = 2; DELETE FROM book WHERE id = 2; UPDATE book SET contentHash = contentHash + 1;");
@@ -148,6 +160,42 @@ namespace SeforimSearch.Demo
             Check(updates == 2, "looked at once, when the first update ended: " + updates);
             Check(c.Search("sigma", 0, int.MaxValue, false, 8).Results.Select(h => h.LineId).SequenceEqual(new long[] { 9001 }), "the first change is found");
             Check(c.Search("upsilon", 0, int.MaxValue, false, 8).Results.Select(h => h.LineId).SequenceEqual(new long[] { 9002 }), "the second change is found");
+            Check(!c.RebuildIfDbChanged(), "nothing is left to do");
+            c.Shutdown();
+            c.ReleaseIdleResources();
+        }
+
+        /// <summary>Issue #106: a change reported while the database cannot be read. The mistake it catches: the
+        /// change is only looked at after a restart, or when the database changes once more.</summary>
+        private static void DbUnreadableWhenChanged(string db, string dir)
+        {
+            string copy = CopyWithHashes(db, dir, "unreadable-change.db");
+            int unread = 0;
+            var c = new SeforimDbFtsIndexCoordinator(new SeforimDbSqliteDataSource(copy), Path.Combine(dir, "index-unreadable-change"), false, (_, msg, _) =>
+            {
+                if (msg.Contains("could not be looked at")) Interlocked.Increment(ref unread);
+            });
+            c.EnsureIndexing();
+            WaitIdle(c);
+            // (no table to read: as a locked database, without its wait)
+            Execute(copy, "ALTER TABLE line RENAME TO line_away;");
+            Check(!c.RebuildIfDbChanged(), "nothing starts");
+            for (int i = 0; i < 20; i++)
+            {
+                Check(c.Status().IsReady, "the index answers meanwhile");
+                Thread.Sleep(10);
+            }
+            Execute(copy, "BEGIN; ALTER TABLE line_away RENAME TO line;" +
+                          $"INSERT INTO line (id, bookId, lineIndex, content, heRef) VALUES (9001, 1, {LinesPerBook}, 'sigma', '');" +
+                          "UPDATE book SET contentHash = 1001 WHERE id = 1; COMMIT;");
+            var until = DateTime.UtcNow.AddMinutes(1);
+            while (c.Search("sigma", 0, int.MaxValue, false, 8).Results.Count == 0)
+            {
+                if (DateTime.UtcNow > until) throw new TimeoutException("the change was never looked at again");
+                Thread.Sleep(20);
+            }
+            WaitIdle(c);
+            Check(Volatile.Read(ref unread) == 1, "logged once: " + unread);
             Check(!c.RebuildIfDbChanged(), "nothing is left to do");
             c.Shutdown();
             c.ReleaseIdleResources();

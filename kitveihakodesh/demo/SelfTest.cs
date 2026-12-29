@@ -61,6 +61,7 @@ namespace SeforimSearch.Demo
                 ("coordinator (Core drop-in): build, progress, status, search, lines, reset, DB change", CoordinatorLifecycle),
                 ("an update not repacked yet (issue #106 items 16, 17): in-book find and resume use the index's own positions", PositionsBeforeRepack),
                 ("coordinator (issue #106 item 18): a database change during an update is looked at when it ends", DbChangedDuringUpdate),
+                ("coordinator (issue #106): a change reported while the database cannot be read is looked at again", DbUnreadableWhenChanged),
                 ("coordinator (issue #106 item 20): busy, and not closed, while the engine repacks after an update", BusyWhileMerging),
                 ("snippet texts (issue #106 item 21): a failed read is asked again, a line that is gone is not", SnippetTextsMissing),
                 ("coordinator (issue #106 item 22): a handed-in index that does not open is a failed state", ExternalIndexDamaged),

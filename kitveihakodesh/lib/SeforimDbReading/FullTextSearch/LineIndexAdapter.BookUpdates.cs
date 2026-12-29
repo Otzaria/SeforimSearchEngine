@@ -219,6 +219,11 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
             }
         }
 
+        /// <summary>True while a background merge is recorded and not published: an update that renumbers the
+        /// books records its own before it writes the first one
+        /// (<see cref="SeforimIndex.BackgroundMergePending"/>); a small file is looked for.</summary>
+        public bool BackgroundMergePending => Engine().BackgroundMergePending;
+
         /// <summary>Waits for the background merge; throws its error.</summary>
         public void WaitBackgroundMerge() => Engine().WaitBackgroundMerge();
 

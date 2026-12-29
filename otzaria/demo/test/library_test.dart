@@ -276,6 +276,48 @@ void main() {
     }
   });
 
+  // Issue #106: the lines are read again, their documents cannot be. The
+  // mistake it catches: the next look says "nothing changed", and the
+  // documents stay old.
+  test('documents that cannot be read are read again at the next look', () async {
+    await SeforimLibrary.buildOrUpdateIndex(SeforimDb.opener(dbPath), idx, nativePath: native).toList();
+    final dir = '${tmp.path}/user-behind';
+    final lib = await openSeforimLibrary(idx, dbPath: dbPath, nativePath: native);
+    try {
+      await lib.openUserIndex(dir, create: true);
+      await lib.updateUserDocuments(put: [UserDocuments.fromText('c:/one.txt', 'omega one')]);
+      expect(lib.userIndex!.isBehind, isFalse);
+
+      SeforimNative.load(native);
+      final other = SeforimIndex.openShared(dir)..setRules(const IndexRules(fullBuild: false, resort: false, peer: true));
+      final good = other.info().payload;
+      // a commit is seen by its lines
+      const book = userIdBase + 7, line = userIdBase + (7 << 22);
+      void commit(String? payload, void Function(IndexWriter w) write) {
+        final w = other.openWriter(heapBytes: 30000000, threads: 1);
+        write(w);
+        w.commit(payload);
+        w.close();
+      }
+
+      try {
+        commit('no registry', (w) => w.add(const LineDocument(lineId: line, position: line, bookId: book, text: 'sigma')));
+        await expectLater(lib.reloadIfChanged(), throwsA(isA<SeforimEngineException>()));
+        expect(lib.userIndex!.isBehind, isTrue);
+        await expectLater(lib.reloadIfChanged(), throwsA(isA<SeforimEngineException>()));
+        commit(good, (w) => w.deleteBook(book));
+      } finally {
+        other.close();
+      }
+      expect(await lib.reloadIfChanged(), isTrue);
+      expect(lib.userIndex!.isBehind, isFalse);
+      expect([for (final d in await lib.documents()) d.key], ['c:/one.txt']);
+      expect(await lib.reloadIfChanged(), isFalse);
+    } finally {
+      await lib.close();
+    }
+  });
+
   // Issue #106 item 14: rows shown while an update runs kept the old titles
   // for good, so a new document had none.
   test('rows read during an update: a new document has its title', () async {

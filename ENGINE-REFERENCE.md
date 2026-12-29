@@ -1797,7 +1797,10 @@ way: every query, collector and statistic sees one index with more segments.
     `LineIndexAdapter.Search(..., afterPosition)`. Positions there are
     FtsLib's (from 1); the demo passes `afterPosition - 1` to the engine
     (whose positions start at 0). A line that cannot be placed (null) means
-    restart from the start, with `Restarted` on the first frame.
+    restart from the start, with `Restarted` on the first frame. So does a
+    stream resumed while an update's merge is recorded and not published
+    (`BackgroundMergePending`, one file looked for): the updated books stand
+    at new positions, the others at old ones.
   - C# demo stream coordinator (Core's ftsSearchStream, ported step for
     step): `SeforimDbFtsIndexCoordinator.StreamSearch(query,
     maxWordDistance, requireOrdered, contextWords, emit, clientCt,
@@ -2694,7 +2697,8 @@ Otzaria and Kitvei HaKodesh can open the same index folder at the same time
   `ReloadIfChanged()`, Dart `changed` / `reloadIfChanged()` (`SeforimLibrary.reloadIfChanged()`
   also reads the book titles and the user index's documents again; `SeforimLibrary.info()`); a C#
   `UserSpaceIndex` reads its documents again whoever reloads it (its `Index`, a set, a library it is
-  attached to); the same for the
+  attached to). Documents that cannot be read then: the call throws, every other peer is still told, and the
+  next call reads them again (Dart `UserIndex.isBehind`); the same for the
   documents index (`se_docs_changed` / `se_docs_reload_if_changed`). Call it before a
   search, throttled.
 - **Builders wait for each other:** the Dart builder (`buildIndexFromDb`, `SeforimIndexBuilder.ensure` /
@@ -2894,7 +2898,9 @@ stay available):
   through `BuildLines`, ready once a commit lands, merge + FM sidecar as the
   final `IsMerging` phase), `RebuildIfDbChanged` (content fingerprint changed:
   the per-book update, else a wipe and rebuild; asked while a build or update
-  runs, it is remembered and looked at once when that ends), `ResetIndex(reason)`,
+  runs, it is remembered and looked at once when that ends; a database that
+  cannot be read then (locked) is looked at again, in the background, by the
+  next search or status; during a reset nothing starts), `ResetIndex(reason)`,
   `Status()` / `StreamIndexingProgress(emit, ct)` (`FtsIndexStatus`, ends on
   ready+idle, no DB, or failed), `Shutdown`, `ReleaseIdleResources`,
   `IsBusy` (the engine's merge after an update too: the index is not closed
