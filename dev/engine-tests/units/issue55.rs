@@ -118,7 +118,11 @@ fn a_negative_quoted_phrase_takes_no_word_options() {
             ("", r#","grammar_prefixes":true"#),
             ("", r#","alternatives":["אהרן"]"#),
         ] {
-            assert_eq!(ids(&index, &q(&format!("{search}{scope}"), word)), vec![2, 3, 4], "{search}{word}{scope}");
+            assert_eq!(
+                ids(&index, &q(&format!("{search}{scope}"), word)),
+                vec![2, 3, 4],
+                "{search}{word}{scope}"
+            );
         }
     }
 }
