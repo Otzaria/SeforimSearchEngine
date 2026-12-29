@@ -1281,10 +1281,14 @@ mod ordered {
         assert!(error.contains("no query is named 'a'"), "{error}");
     }
 
+    /// Held by a test that changes the sizes of parts and windows, which all tests share.
+    static SIZES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Rows read, held against the rules and sorted in many parts, in one part, and worked out from
     /// the documents. (A search pool of one thread does not split: there all are one part.)
     #[test]
     fn many_parts_are_as_one() {
+        let _alone = SIZES.lock();
         let (steps, conditions) = (steps(), conditions());
         let (_dir, index, docs) = documents(31, 1200, 3);
         let query = json!({"type":"all"});
@@ -1311,7 +1315,7 @@ mod ordered {
             for part_rows in [1, 7, 150, 500] {
                 assert_eq!(read(part_rows), one, "{part_rows}, {request:?}");
             }
-            // every window as bits, none, and only the fuller ones
+            // every window as bits, and none
             for (window_rows, part_rows) in [(1, usize::MAX), (1, 150), (usize::MAX, usize::MAX)] {
                 order::set_window_rows_for_tests(window_rows);
                 assert_eq!(read(part_rows), one, "{window_rows}, {part_rows}, {request:?}");
@@ -1332,6 +1336,7 @@ mod ordered {
     /// part and in parts that begin inside a window.
     #[test]
     fn windows_are_as_rows() {
+        let _alone = SIZES.lock();
         let (steps, conditions) = (steps(), conditions());
         let (_dir, index, _) = documents(47, 9000, 1);
         // (by its place: whole windows, every 90th row, whole windows again)
