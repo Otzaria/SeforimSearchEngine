@@ -200,6 +200,35 @@ namespace SeforimSearch.Demo
                 Check(Paths(two) == "c:/a.txt=s1 c:/b.txt=s1 c:/c.txt=s1", "the second handle keeps the first one's document: " + Paths(two));
                 one.Reload();
                 Check(Paths(one) == Paths(two) && Hits(one, "alpha") == 3, "the first handle after a reload: " + Paths(one));
+
+                // the engine's own way to follow another process (issue #106 item 23): the lines and their documents,
+                // through the index itself, a set that holds it as a peer, and a library it is attached to
+                Put(two, "c:/d.txt", "s1", "alpha");
+                Check(one.Index.ReloadIfChanged(), "changed by the second handle");
+                Check(Paths(one) == Paths(two) && Hits(one, "alpha") == 4, "documents after ReloadIfChanged: " + Paths(one));
+                Check(!one.Index.ReloadIfChanged(), "nothing changed since");
+
+                using var lead = UserSpaceIndex.Create(Path.Combine(root, "shared-lead"));
+                Put(lead, "c:/lead.txt", "s1", "alpha");
+                var set = new UserSpaceIndexSet(new[] { lead, one });
+                Put(two, "c:/a.txt", "s2", "alpha");
+                Check(set.Index.ReloadIfChanged() && Paths(one) == Paths(two), "a set's ReloadIfChanged: " + Paths(one));
+                using (var s = set.Index.Search(new SearchOptions(FtsQuerySyntax.Terms("alpha"))))
+                {
+                    var ids = s.AllHits().Select(h => h.LineId).ToList();
+                    Check(ids.Count == 5 && set.LineSources(ids).All(x => x != null), "every line of the set has its document");
+                }
+                UserSpaceIndex.AttachTo(lead.Index, Array.Empty<UserSpaceIndex>());
+
+                using var library = SeforimIndex.Create(Path.Combine(root, "shared-library"));
+                UserSpaceIndex.AttachTo(library, new[] { one });
+                Put(two, "c:/e.txt", "s1", "alpha");
+                Check(library.ReloadIfChanged() && Paths(one) == Paths(two), "a library's ReloadIfChanged: " + Paths(one));
+                // disposed while attached: the library goes on with its lines, its documents are not read
+                using (var third = UserSpaceIndex.Open(shared)) UserSpaceIndex.AttachTo(library, new[] { third });
+                Put(two, "c:/f.txt", "s1", "alpha");
+                Check(library.ReloadIfChanged(), "a peer disposed while attached is still followed");
+                UserSpaceIndex.AttachTo(library, Array.Empty<UserSpaceIndex>());
             }
 
             // pool: a number is held by a committed or queued document only

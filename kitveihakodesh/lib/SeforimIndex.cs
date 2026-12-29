@@ -200,6 +200,7 @@ namespace KitveiHakodesh.Search
             using var registration = ct.Register(s => NativeMethods.se_cancel_token_cancel(((CancelTokenHandle)s!).DangerousGetHandle()), token);
             int built = NativeMethods.se_index_build_fm_sidecar(_handle, token);
             if (built < 0) throw Interop.Fail(Interop.LastError());
+            Reloaded?.Invoke();   // the build reads the last commit, maybe another handle's
             return built == 1;
         }
 
@@ -245,6 +246,21 @@ namespace KitveiHakodesh.Search
         public void Reload()
         {
             Interop.Check(NativeMethods.se_index_reload(_handle));
+            Reloaded?.Invoke();
+        }
+
+        /// <summary>Called when this index was read again from the disk, for what a host keeps beside its lines
+        /// (a user index's documents, <c>UserSpaceIndex</c>).</summary>
+        internal volatile Action? Reloaded;
+
+        /// <summary>The attached peers (<see cref="AttachPeers"/>).</summary>
+        private volatile IReadOnlyList<SharedSeforimIndex> _peers = Array.Empty<SharedSeforimIndex>();
+
+        /// <summary>A reload that takes the peers with it: theirs are told too.</summary>
+        private void TellReloaded()
+        {
+            Reloaded?.Invoke();
+            foreach (var peer in _peers) peer.Index.TellReloaded();
         }
 
         /// <summary>True when the last commit on disk is not this index's snapshot (another process or
@@ -265,6 +281,7 @@ namespace KitveiHakodesh.Search
         {
             int r = NativeMethods.se_index_reload_if_changed(_handle);
             if (r < 0) throw Interop.Fail(Interop.LastError());
+            if (r == 1) TellReloaded();
             return r == 1;
         }
 

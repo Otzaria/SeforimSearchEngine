@@ -114,6 +114,8 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
                 throw;
             }
             Uid = DocumentNumberPool.Register(this);
+            // lines read again bring their documents, whoever asked for it (this index, a set, a library it is attached to)
+            Index.Reloaded = CatchUp;
         }
 
         /// <summary>The documents of the last commit; null when they are <paramref name="known"/>'s.</summary>
@@ -123,7 +125,7 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             if (known != null)
             {
                 if (info.Payload == known.Payload) return null;
-                Index.Reload();   // another handle committed: its lines come with its documents
+                if (Index.Changed) Index.Reload();   // another handle committed: its lines come with its documents
                 info = Index.GetInfo();
             }
             while (true)
@@ -154,12 +156,21 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         {
             lock (CommitGate)
             {
-                var read = ReadCommitted(Committed);
-                if (read == null) return;
-                Committed = read;
-                DocumentNumberPool.Sync(Uid, read);
+                // disposed (it stays open in an index it is attached to), or already reading: the reload is its own
+                if (_disposed || _catchingUp) return;
+                _catchingUp = true;
+                try
+                {
+                    var read = ReadCommitted(Committed);
+                    if (read == null) return;
+                    Committed = read;
+                    DocumentNumberPool.Sync(Uid, read);
+                }
+                finally { _catchingUp = false; }
             }
         }
+
+        private bool _disposed, _catchingUp;   // under CommitGate
 
         /// <summary>The index directory.</summary>
         public string Directory { get; }
@@ -284,11 +295,12 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             }
         }
 
-        /// <summary>Re-reads the committed documents (after another handle wrote the index).</summary>
+        /// <summary>Reads the index and its documents again (after another handle wrote it). A reload through
+        /// <see cref="Index"/>, a set or a library it is attached to (<see cref="SeforimIndex.ReloadIfChanged"/>)
+        /// reads the documents too.</summary>
         public void Reload()
         {
-            Index.Reload();
-            CatchUp();
+            Index.Reload();   // the documents follow (Reloaded)
         }
 
         /// <summary>Opens the index's writer (one per index directory). <paramref name="lowPriority"/>: background
@@ -341,6 +353,8 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
 
         public void Dispose()
         {
+            Index.Reloaded = null;
+            lock (CommitGate) _disposed = true;
             DocumentNumberPool.Drop(Uid);
             _shared.Dispose();
         }

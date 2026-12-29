@@ -2677,7 +2677,9 @@ Otzaria and Kitvei HaKodesh can open the same index folder at the same time
   segments and delete stamps with the snapshot, peers included) and
   `se_index_reload_if_changed` (reloads only then; 1 / 0 / -1). C# `Changed` /
   `ReloadIfChanged()`, Dart `changed` / `reloadIfChanged()` (`SeforimLibrary.reloadIfChanged()`
-  also reads the book titles again; `SeforimLibrary.info()`); the same for the
+  also reads the book titles and the user index's documents again; `SeforimLibrary.info()`); a C#
+  `UserSpaceIndex` reads its documents again whoever reloads it (its `Index`, a set, a library it is
+  attached to); the same for the
   documents index (`se_docs_changed` / `se_docs_reload_if_changed`). Call it before a
   search, throttled.
 - **Builders wait for each other:** the Dart builder (`buildIndexFromDb`, `SeforimIndexBuilder.ensure` /
@@ -3514,6 +3516,8 @@ or file formats is in the engine: the host extracts the text and feeds lines.
   stored). The registry (path -> number, stamp, locators, stored flag) is in
   the user index's commit payload (Dart) or in a log whose committed length is the payload (C#), so it lands
   atomically with the lines. All of it is the apps' code (stage 11).
+  Several windows or processes may hold one user index: a writer starts from the last commit's
+  registry, read once it holds the writer's lock, so it keeps what the others put (issue #106 item 13).
 - **Streamed put** (ABI 55): `begin_document(path, stamp, store_text)` ->
   book id, `add_document_lines(batch)` (indexes and `scope_key` continue over
   the whole document), `end_document()`; the same result as one
