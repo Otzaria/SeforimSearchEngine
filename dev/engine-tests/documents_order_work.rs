@@ -44,7 +44,8 @@ fn a_search_and_its_order_open_each_step_list_once() {
         );
         TermLists::opened() - before
     };
-    let opened_by = |query: &DocQuery, order, matches| opened_with(query, json!({"order": order}), matches);
+    let opened_by =
+        |query: &DocQuery, order, matches| opened_with(query, json!({"order": order}), matches);
     let opened = |order: serde_json::Value| opened_by(&query, order, 750);
     assert_eq!(opened(json!([])), 0);
     // three words, in every step
@@ -55,7 +56,8 @@ fn a_search_and_its_order_open_each_step_list_once() {
     ]);
     assert_eq!(opened(steps), 3 * segments);
     // and in the rules that leave rows out: the second text has no "b" after its "a"
-    let in_order = json!({"by":"first_of","queries":[{"type":"in_order","field":"seq","words":["a","b"]}]});
+    let in_order =
+        json!({"by":"first_of","queries":[{"type":"in_order","field":"seq","words":["a","b"]}]});
     let words = json!({"by":"words","field":"seq","sets":[{"values":["c"]}]});
     let request = json!({"leave_out":[{"by":[in_order]},{"group":[in_order],"by":[words]}],"order":[words, in_order]});
     assert_eq!(opened_with(&query, request, 500), 3 * segments);
@@ -63,7 +65,10 @@ fn a_search_and_its_order_open_each_step_list_once() {
     let request = json!({"leave_out":[{"by":[words]}],"order":[term_step("c")]});
     assert_eq!(opened_with(&query, request, 500), segments);
     // no row asks the second query: all match the first
-    assert_eq!(opened(json!([{"by":"first_of","queries":[term("a"), term("d")]}])), segments);
+    assert_eq!(
+        opened(json!([{"by":"first_of","queries":[term("a"), term("d")]}])),
+        segments
+    );
     // the words of a set are opened together
     let together =
         json!([{"by":"first_of","queries":[{"type":"terms","field":"seq","values":["c","d"]}]}]);
@@ -84,7 +89,8 @@ fn a_search_and_its_order_open_each_step_list_once() {
     assert_eq!(opened_with(&by_name, request, 750), 2 * segments);
     // a rule's answer is handed to the order and the flags: they make no scorer of the prefix again
     let queries = json!([{"name":"typed","query":{"type":"prefix","field":"seq","value":"c"}}]);
-    let rule = json!({"group":[{"by":"first_of","queries":[named]}],"by":[{"by":"column","field":"id"}]});
+    let rule =
+        json!({"group":[{"by":"first_of","queries":[named]}],"by":[{"by":"column","field":"id"}]});
     let alone = opened_with(&query, json!({"queries":queries,"leave_out":[rule]}), 2);
     assert!(alone > 0);
     let order = json!([{"by":"column","field":"id","when":named}]);
@@ -98,7 +104,8 @@ fn a_search_and_its_order_open_each_step_list_once() {
     assert!(index.plan_for_tests(&request, &token).is_err());
     assert_eq!(TermLists::opened(), before);
     // one row found: of a step's own word, in half the documents, the block there is read alone
-    let one: DocQuery = serde_json::from_value(json!({"type":"term","field":"id","value":1})).unwrap();
+    let one: DocQuery =
+        serde_json::from_value(json!({"type":"term","field":"id","value":1})).unwrap();
     let read_by = |order: serde_json::Value| {
         let before = TermLists::postings_read();
         opened_by(&one, order, 1);
@@ -108,8 +115,5 @@ fn a_search_and_its_order_open_each_step_list_once() {
     assert!((1..=128).contains(&own), "{own}");
     // no match: nothing is opened
     let none: DocQuery = serde_json::from_value(term("none")).unwrap();
-    assert_eq!(
-        opened_by(&none, json!([term_step("a"), prefix]), 0),
-        0
-    );
+    assert_eq!(opened_by(&none, json!([term_step("a"), prefix]), 0), 0);
 }
