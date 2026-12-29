@@ -1427,8 +1427,7 @@ way: every query, collector and statistic sees one index with more segments.
   Otzaria's `releaseMemory`): `se_index_release_memory` (C# `ReleaseMemory()`,
   Dart `releaseMemory()`, also on `SearchWorker`; `LineIndex::release_memory`)
   drops every rebuildable cache without closing the index: the FM sidecar
-  mapping, the line-search long-word flags, the cross-line boundary lines and the
-  book maps kept per segment and the reader's segment readers (a fresh snapshot). A user regex's words are
+  mapping, the line-search long-word flags, the book maps kept per segment and the reader's segment readers (a fresh snapshot). A user regex's words are
   compiled once per request and kept only while it runs (no process-wide cache).
   Each reopens lazily on the next search. Running searches and open sessions
   keep the `Arc`s they hold, so a mapping is freed only when its last holder
@@ -1461,11 +1460,9 @@ way: every query, collector and statistic sees one index with more segments.
   ranges alone and jumps over the rest (`LineIndex::scope_doc_ranges`), so its
   work follows the books searched, not the library (issue #56;
   `LineIndex::docs_visited` counts it for the tests). Not limited to the
-  books: finding a word's dictionary terms, and the first read of a segment's
-  cross-line boundary lines (kept after it).
+  books: finding a word's dictionary terms.
   Each book's first and last doc is read from a segment's book column once
-  and kept by segment id (`LineIndex::book_docs`, a `PerSegment` as the
-  cross-line boundary docs: at 64 segments those outside the search go; 20
+  and kept by segment id (`LineIndex::book_docs`, a `PerSegment`: at 64 segments those outside the search go; 20
   to 40 bytes per book of the segment), deletes and attached peers included.
 - **Filtered search by lines of a book** (an in-book search, C ABI 93):
   `line_ranges` (`[[book_id, first_line, last_line], ...]`, inclusive; C#
@@ -1617,26 +1614,26 @@ way: every query, collector and statistic sees one index with more segments.
     first: `Matcher::cross_span`), a slot counts on L only with a word
     within that span of L's last content word and on L+1 only within it of
     L+1's first (a crossing match holds a word on each line; 7.6.2 reads
-    this from its `lineEdge` field, here from the positions). A boundary
-    line, whose book's next line is not its next doc (two books share
-    positions; or it is not in its segment and another segment has positions
-    there), has that line found by position and book (a
-    galloping search in each segment) and its pair decided on the same
-    slots, rule and line checks; one outside the search's books or
-    positions is not looked up. One segment has them
-    too: a plain merge (one asked with no book order, an open's merge of
-    several segments with no repack recorded) keeps the positions two books
-    share. Which docs are boundary docs depends on no query: a segment's
-    position and book columns are read for them once, at the first cross-line search
-    over it, and the docs are kept on the index that leads the search
-    (`BoundaryDocs`; 4 bytes each, a few per segment in catalog order, at
-    worst every line of segments whose lines interleave) until the
-    segment's deletes change; `release_memory` drops them. So a search costs by the
-    number of boundary lines, not of lines. They are not found by bisection
-    (p(b) - p(a) = b - a): live lines of two books may share a position
-    until a per-book update's repack, which can hide a gap
-    (`cross_line_finds_the_next_line_among_shared_positions`,
-    `cross_line_shared_positions_in_one_segment`). Every line index
+    this from its `lineEdge` field, here from the positions). A
+    line's next line can also be another doc than the next one: two books
+    share positions in one segment (several books updated in one commit, a
+    plain merge with no book order, an open's merge of several segments
+    with no repack recorded), or its book goes on in another segment or
+    peer. Those pairs (`Way::apart_pairs`) are looked for only where there
+    can be one (`places`): in a segment, at the docs whose position the
+    position column's metadata does not show to go up by one
+    (`loose_docs`, tantivy's `ColumnValues::consecutive_runs`: blocks of 512
+    lines stored as a line of slope one with no bits; no position is read;
+    a segment's first and last position do not tell, a gap can hide a
+    shared one); between two segments, at the docs whose positions meet. One
+    built or repacked segment has none, so its search does nothing more,
+    the first as the next. Elsewhere the search goes over the lines there
+    that hold a slot: L's, L+1's, or the rarest slots' on both, whichever
+    are fewest; those whose next doc is their next line are passed over;
+    the others have it looked up by position and book (the docs beside
+    it, or a galloping search in the other segment), then the line checks,
+    then the same slots and rule. So its cost follows the matches there, not
+    the library; nothing is kept between searches. Every line index
     is sorted by position (the sort role is required), so no lookup table
     is needed. A streamed search keeps the docsets from chunk to chunk, and
     jumps over the lines outside the books it reads (their doc ranges).

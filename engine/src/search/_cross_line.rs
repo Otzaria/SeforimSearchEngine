@@ -38,8 +38,10 @@
 //!    `0..s` on `L` and `s..` on `L + 1`; in any order every slot (or
 //!    `min`) on either line with a slot on each. A line whose next line is
 //!    not its next doc (lines of one book in several segments, two books on
-//!    the same positions until a repack) is a boundary line: its book's next line is
-//!    found by position and its pair decided the same way. A streamed
+//!    the same positions until a repack) is found from the lines that hold a
+//!    slot, only where there can be one ([`places`]: nowhere in one built or
+//!    repacked segment): its book's next line is looked up by position and
+//!    the pair decided the same way ([`Way::apart_pairs`]). A streamed
 //!    search keeps the docsets from chunk to chunk.
 //! 3. Line checks: `L + 1` alive in the same book, no flag on either line,
 //!    the book filter and the negative query on `L` (Otzaria applies its
@@ -60,7 +62,7 @@
 //! brute-force text reference (every line pair located on its texts), on
 //! one to five segments, an updated line and a build on three threads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{atomic::AtomicU64, Arc};
 
 use crate::{PreparedQueryGroups, Proximity, SlotTerms, SnippetWindowLocator};
@@ -70,10 +72,10 @@ use tantivy::query::Weight;
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED};
 
-use crate::index::lines::{LineIndex, PerSegment, LINE_FLAG_LEADING_MARKER, LINE_FLAG_NO_CROSS, LINE_FLAG_TRAILING_MARKER};
+use crate::index::lines::{LineIndex, LINE_FLAG_LEADING_MARKER, LINE_FLAG_NO_CROSS, LINE_FLAG_TRAILING_MARKER};
 use crate::search::snippets::from_positions::{marked_postings, DocKey, PositionSource, NONE};
 use crate::search::searcher::pool::search_pool;
-use crate::search::searcher::{CancelToken, PlacedHit};
+use crate::search::searcher::{intersect_ranges, merge_ranges, CancelToken, PlacedHit};
 use crate::search::_doc_union::{DocUnion, TermLists};
 use crate::search::_same_section::SectionColumns;
 use crate::{Error, Result};
@@ -166,8 +168,9 @@ pub(crate) struct CrossIndex {
     pub positions: bool,
     /// Every pair decided on the positions (see `find`).
     pub decide: bool,
-    /// The index's kept boundary docs.
-    pub boundary: Arc<BoundaryDocs>,
+    /// Counts the lines looked at for a next line that is not the next doc
+    /// (`LineIndex::boundary_position_reads`).
+    pub boundary_reads: Arc<AtomicU64>,
     /// Counts the candidate lines gone over (`LineIndex::docs_visited`).
     pub visited: Arc<AtomicU64>,
 }
@@ -196,7 +199,7 @@ impl CrossIndex {
             flags,
             positions: index.options.positions,
             decide,
-            boundary: index.boundary_docs.clone(),
+            boundary_reads: index.boundary_reads.clone(),
             visited: index.docs_visited.clone(),
         })
     }
@@ -225,6 +228,8 @@ struct LineColumns {
     last: Column<u64>,
     flags: Column<u64>,
     sections: Option<SectionColumns>,
+    /// The docs whose next line may be further on than the next doc ([`loose_docs`]).
+    loose: DocRanges,
 }
 
 /// A candidate pair: `L` and `L + 1` as (position, segment, doc).
@@ -244,9 +249,9 @@ pub(crate) struct CrossColumns {
     /// Each way of matching's state, kept from one chunk of a streamed
     /// search to the next ([`Way`]).
     ways: Vec<Option<Way>>,
-    /// The lines whose next line may be another than their segment's next doc
-    /// ([`boundary_lines`]), found at the first pass that needs them.
-    boundary: Option<Boundary>,
+    /// Where the searched lines may have a next line that is not the next doc
+    /// ([`places`]), found at the first pass over the searched docs.
+    places: Option<Vec<Place>>,
 }
 
 impl CrossColumns {
@@ -262,6 +267,7 @@ impl CrossColumns {
             let position = crate::index::lines::fast_u64(segment, ix.fields.position)?;
             max_position = max_position.max(position.max_value());
             columns.push(LineColumns {
+                loose: loose_docs(&position, segment.max_doc()),
                 position,
                 line_id: crate::index::lines::fast_u64(segment, ix.fields.line_id)?,
                 book_id: crate::index::lines::fast_u64(segment, ix.fields.book_id)?,
@@ -271,7 +277,7 @@ impl CrossColumns {
                 sections: if sections { Some(SectionColumns::open(segment, ix.fields.section_id)?) } else { None },
             });
         }
-        Ok(CrossColumns { columns, max_position, ways: Vec::new(), boundary: None })
+        Ok(CrossColumns { columns, max_position, ways: Vec::new(), places: None })
     }
 
     /// The last position of the index.
@@ -279,9 +285,10 @@ impl CrossColumns {
         self.max_position
     }
 
-    /// The next pass may go back to an earlier line: the docsets, which only
-    /// move forward, are opened again (the position readers are kept).
+    /// The next pass may go back to an earlier line, or over other docs: the docsets, which
+    /// only move forward, are opened again (the position readers are kept).
     pub(crate) fn restart(&mut self) {
+        self.places = None;
         for way in self.ways.iter_mut().flatten() {
             way.end = u64::MAX;
         }
@@ -304,7 +311,7 @@ pub(crate) fn find(
             &mut own
         }
     };
-    let CrossColumns { columns, max_position, ways, boundary } = cols;
+    let CrossColumns { columns, max_position, ways, places } = cols;
     let (columns, max_position) = (&columns[..], *max_position);
     // bits over the positions base..=end (the lines L and L + 1 in range)
     let (base, end) = match input.range {
@@ -312,7 +319,7 @@ pub(crate) fn find(
         None => (0, max_position + 1),
     };
     let pass = Pass { ix, searcher, columns, base, end, input };
-    let found = slots_found(&pass, ways, boundary)?;
+    let found = slots_found(&pass, ways, places)?;
 
     let mut out = CrossOutput::default();
     for (exact, pair) in found.into_values() {
@@ -390,9 +397,9 @@ fn apply_rule(
 /// The cross-line pass proper: per way of matching, per segment, tantivy's
 /// intersection over each slot's postings on `L` and its postings on
 /// `L + 1` shifted one doc down ([`Way`]), the lines whose next line is
-/// not the next doc checked on their own ([`boundary_pairs`]), then the
+/// not the next doc checked on their own ([`Way::apart_pairs`]), then the
 /// pairs' positions read again.
-fn slots_found(pass: &Pass<'_, '_>, ways: &mut Vec<Option<Way>>, boundary: &mut Option<Boundary>) -> Result<Found> {
+fn slots_found(pass: &Pass<'_, '_>, ways: &mut Vec<Option<Way>>, found_places: &mut Option<Vec<Place>>) -> Result<Found> {
     let (ix, searcher, columns, input) = (pass.ix, pass.searcher, pass.columns, pass.input);
     let mut locator = SnippetWindowLocator::new(0);
     locator.set_word_span(true);
@@ -426,12 +433,9 @@ fn slots_found(pass: &Pass<'_, '_>, ways: &mut Vec<Option<Way>>, boundary: &mut 
         let Some(way) = ways[i].as_mut() else { continue };
         let mut pairs = way.pairs(pass)?;
         way.end = pass.end;
-        if boundary.is_none() {
-            *boundary = Some(boundary_lines(pass)?);
-        }
-        if let Some(b) = boundary.as_ref() {
-            pairs.extend(boundary_pairs(pass, b, m.terms, shape)?);
-        }
+        let places = found_places.get_or_insert_with(|| places(pass));
+        let apart = way.apart_pairs(pass, places, m.terms, &pairs)?;
+        pairs.extend(apart);
         let pairs = drop_negative(pairs, searcher, input)?;
         check(input.cancel)?;
         let source = &mut way.source;
@@ -545,6 +549,12 @@ impl Shape {
             let either = (0..k).filter(|&s| on_left[s] || on_right[s]).count();
             either >= self.min && on_left.contains(&true) && on_right.contains(&true)
         }
+    }
+
+    /// Whether slot `s` counts on `L` (`left`) or on `L + 1`: in order slot 0 never counts on
+    /// `L + 1` nor the last slot on `L`.
+    fn on_side(&self, s: usize, left: bool) -> bool {
+        !(self.ordered && s == if left { self.k - 1 } else { 0 })
     }
 
     /// The slots that drive the candidates: a pair holds at least `min` of
@@ -721,6 +731,12 @@ struct WaySegment {
 struct Way {
     shape: Shape,
     segments: Vec<WaySegment>,
+    /// Per segment the slots' posting lists (None: not opened, no line `L` is searched there).
+    lists: Vec<Option<SlotLists>>,
+    /// The slots one of which every pair holds ([`Shape::drivers`]).
+    rarest: Vec<usize>,
+    /// The pairs that are not a doc and its next one (None: not opened yet).
+    apart: Option<Apart>,
     /// The last chunk's last position.
     end: u64,
     /// The position reader deciding the pairs (opened at the first pair).
@@ -747,26 +763,30 @@ impl Way {
         let option = record_option(shape);
         let segments = pass.searcher.segment_readers();
         let mut opened = Vec::with_capacity(segments.len());
+        let mut lists = Vec::with_capacity(segments.len());
         let mut size = vec![0u64; k];
         // (a pair is found from its `L`: a segment with no searched line needs no postings)
         let searched = |ord: usize| pass.input.docs[ord].as_ref().is_none_or(|r| !r.is_empty());
         for (ord, segment) in segments.iter().enumerate() {
             if !searched(ord) {
                 opened.push(None);
+                lists.push(None);
                 continue;
             }
-            let mut left = Vec::with_capacity(k);
-            let mut right = Vec::with_capacity(k);
-            for (s, t) in terms.iter().enumerate() {
-                // both sides read the slot's one set of posting lists
-                let lists = search_pool().install(|| TermLists::of_terms(segment, pass.ix.text, t, option))?.map(Arc::new);
-                let side = || lists.clone().map(|lists| -> Shared { Arc::new(std::sync::Mutex::new(DocUnion::new(lists))) });
-                // in order slot 0 is never on L + 1 and the last slot never on L
-                left.push(if shape.ordered && s == k - 1 { None } else { side() });
-                right.push(if shape.ordered && s == 0 { None } else { side() });
-                size[s] += left[s].as_ref().or(right[s].as_ref()).map_or(0, |u| u64::from(lock(u).docs()));
+            // both sides read the slot's one set of posting lists
+            let slots = slot_lists(pass, segment, terms, option)?;
+            let side = |left: bool| -> Vec<Option<Shared>> {
+                let union = |(s, l): (usize, &Option<Arc<TermLists>>)| -> Option<Shared> {
+                    let l = l.clone().filter(|_| shape.on_side(s, left))?;
+                    Some(Arc::new(std::sync::Mutex::new(DocUnion::new(l))))
+                };
+                slots.iter().enumerate().map(union).collect()
+            };
+            opened.push(Some((side(true), side(false))));
+            for (size, l) in size.iter_mut().zip(&slots) {
+                *size += l.as_ref().map_or(0, |l| l.docs());
             }
-            opened.push(Some((left, right)));
+            lists.push(Some(slots));
         }
         // the driving slots: all of them (an intersection), or the
         // `k - min + 1` rarest (by their terms' summed doc counts)
@@ -804,9 +824,13 @@ impl Way {
             };
             out.push(WaySegment { left, right, candidates, marked, none });
         }
+        by_size.truncate(drivers);
         Ok(Way {
             shape,
             segments: out,
+            lists,
+            rarest: by_size,
+            apart: None,
             end: 0,
             source: None,
             on_left: vec![false; k],
@@ -816,7 +840,7 @@ impl Way {
     }
 
     /// This pass's pairs whose `L + 1` is `L`'s next doc in its segment
-    /// (the others: [`boundary_pairs`]), with the line checks passed.
+    /// (the others: [`Self::apart_pairs`]), with the line checks passed.
     fn pairs(&mut self, pass: &Pass<'_, '_>) -> Result<Vec<Pair>> {
         let mut out = Vec::new();
         for (ord, segment) in pass.searcher.segment_readers().iter().enumerate() {
@@ -934,267 +958,398 @@ fn slots_on(
     }
 }
 
-/// Per segment, its boundary docs ([`SegmentBoundary`]). They depend on no query, only on
-/// the segment and its deletes, so each segment is read once and kept until
-/// its deletes change ([`LineIndex::release_memory`] drops all). Not found by
-/// bisection: live lines of two books may share a position until a per-book
-/// update's repack (`crate::index::merge_updates`), which would hide a gap.
-#[derive(Default)]
-pub(crate) struct BoundaryDocs {
-    kept: PerSegment<SegmentBoundary>,
-    /// Positions read to find and place boundary lines (for the tests).
-    pub(crate) reads: AtomicU64,
+/// Doc ranges, inclusive, ascending and apart.
+type DocRanges = Vec<(DocId, DocId)>;
+
+/// A slot's posting lists in one segment, per slot (None: not in it).
+type SlotLists = Vec<Option<Arc<TermLists>>>;
+
+fn slot_lists(pass: &Pass<'_, '_>, segment: &SegmentReader, terms: &[SlotTerms], option: IndexRecordOption) -> Result<SlotLists> {
+    let mut lists = Vec::with_capacity(terms.len());
+    for t in terms {
+        lists.push(search_pool().install(|| TermLists::of_terms(segment, pass.ix.text, t, option))?.map(Arc::new));
+    }
+    Ok(lists)
 }
 
-/// The alive docs of a segment whose next doc is not their book's next line, ascending.
-#[derive(Default)]
-struct SegmentBoundary {
-    /// The book's next line is further on in this segment (positions two books share).
-    here: Vec<DocId>,
-    /// It is not in this segment: another may hold it, or there is none (the book ends, a gap).
-    away: Vec<DocId>,
-}
-
-/// A column's values asked in (nearly) ascending doc order, read in blocks.
-struct Ahead<'a> {
-    column: &'a Column<u64>,
-    max_doc: DocId,
-    start: DocId,
-    block: Vec<u64>,
-}
-
-impl<'a> Ahead<'a> {
-    fn new(column: &'a Column<u64>, max_doc: DocId) -> Self {
-        Ahead { column, max_doc, start: 0, block: Vec::new() }
-    }
-
-    fn at(&mut self, d: DocId) -> u64 {
-        if !matches!(self.column.index, tantivy::columnar::ColumnIndex::Full) {
-            return self.column.first(d).unwrap_or(0);
-        }
-        if d < self.start || (d - self.start) as usize >= self.block.len() {
-            self.start = d;
-            self.block.resize((self.max_doc - d).min(65_536) as usize, 0);
-            self.column.values.get_range(u64::from(d), &mut self.block);
-        }
-        self.block[(d - self.start) as usize]
-    }
-}
-
-impl BoundaryDocs {
-    pub(crate) fn clear(&self) {
-        self.kept.clear();
-    }
-
-    fn count(&self, reads: u64) {
-        self.reads.fetch_add(reads, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The boundary docs of `searcher`'s `segment`.
-    fn of(&self, searcher: &Searcher, segment: &SegmentReader, columns: &LineColumns, cancel: Option<&CancelToken>) -> Result<Arc<SegmentBoundary>> {
-        self.kept.get_or_read(searcher, segment, segment.delete_opstamp(), || {
-            let max_doc = segment.max_doc();
-            let alive = segment.alive_bitset();
-            let is_alive = |d: DocId| alive.is_none_or(|a| a.is_alive(d));
-            let mut position = Ahead::new(&columns.position, max_doc);
-            let mut book = Ahead::new(&columns.book_id, max_doc);
-            let mut out = SegmentBoundary::default();
-            // the docs of one position (`a..b`) against those of the next one (`b..c`)
-            let mut end_of = |a: DocId| {
-                let p = position.at(a);
-                let mut b = a + 1;
-                while b < max_doc && position.at(b) == p {
-                    b += 1;
-                }
-                (p, b)
-            };
-            let mut books: HashSet<u64> = HashSet::new();
-            let (mut a, mut seen) = (0, 0);
-            let mut group = (max_doc > 0).then(|| end_of(0));
-            while let Some((p, b)) = group {
-                if b - seen >= 65_536 {
-                    check(cancel)?;
-                    seen = b;
-                }
-                let next = (b < max_doc).then(|| end_of(b));
-                let after = next.filter(|n| n.0 == p + 1).map_or(b, |n| n.1);
-                // the one doc after a line of a position of its own: nothing to collect
-                let one = after == b + 1;
-                let first = (after > b && is_alive(b)).then(|| book.at(b));
-                books.clear();
-                if !one {
-                    for e in (b..after).filter(|&e| is_alive(e)) {
-                        books.insert(book.at(e));
-                    }
-                }
-                for d in (a..b).filter(|&d| is_alive(d)) {
-                    let own = book.at(d);
-                    if d + 1 == b && first == Some(own) {
-                        continue;
-                    }
-                    let here = if one { first == Some(own) } else { books.contains(&own) };
-                    let list = if here { &mut out.here } else { &mut out.away };
-                    list.push(d);
-                }
-                (a, group) = (b, next);
-            }
-            self.count(u64::from(max_doc));
-            out.here.shrink_to_fit();
-            out.away.shrink_to_fit();
-            Ok(out)
-        })
-    }
-}
-
-/// The lines whose next line may be another than their segment's next doc,
-/// ascending: (position, segment, doc).
-type Boundary = Vec<(u64, u32, DocId)>;
-
-/// This search's boundary lines ([`BoundaryDocs`]). Every segment is sorted
-/// by position (the sort role is required: `crate::index::lines::line_fields`).
-/// One segment has them too: a plain merge keeps the positions two books
-/// share until a repack. A line whose next one is not in its own segment
-/// counts only where another segment has positions.
-fn boundary_lines(pass: &Pass<'_, '_>) -> Result<Boundary> {
-    let mut lines = Vec::new();
-    for (ord, segment) in pass.searcher.segment_readers().iter().enumerate() {
-        let position = |d: DocId| pass.columns[ord].position.first(d).unwrap_or(0);
-        let kept = pass.ix.boundary.of(pass.searcher, segment, &pass.columns[ord], pass.input.cancel)?;
-        lines.extend(kept.here.iter().map(|&d| (position(d), ord as u32, d)));
-        // those whose next position lies in another segment's positions
-        let away = &kept.away;
-        let mut within: Vec<(usize, usize)> = (pass.columns.iter().enumerate())
-            .filter(|&(other, _)| other != ord)
-            .map(|(_, c)| {
-                let (first, last) = (c.position.min_value(), c.position.max_value());
-                (away.partition_point(|&d| position(d) + 1 < first), away.partition_point(|&d| position(d) < last))
-            })
-            .collect();
-        within.sort_unstable();
-        let mut done = 0;
-        for (from, to) in within {
-            lines.extend(away[from.max(done).min(to)..to].iter().map(|&d| (position(d), ord as u32, d)));
-            done = done.max(to);
-        }
-    }
-    pass.ix.boundary.count(lines.len() as u64);
-    lines.sort_unstable();
-    Ok(lines)
-}
-
-/// The alive line of `book` at the position after `left`'s, `position`
-/// (two books' lines may share it until a repack).
-fn next_line_of(pass: &Pass<'_, '_>, book: u64, position: u64, left: (u32, DocId)) -> Option<(u32, DocId)> {
-    for (ord, segment) in pass.searcher.segment_readers().iter().enumerate() {
-        let columns = &pass.columns[ord];
-        let max_doc = segment.max_doc();
-        // (in its own segment it comes after it)
-        let from = if ord as u32 == left.0 { left.1 } else { 0 };
-        let mut d = first_at_or_after(&columns.position, from, max_doc, position);
-        while d < max_doc && columns.position.first(d) == Some(position) {
-            if !segment.is_deleted(d) && columns.book_id.first(d) == Some(book) {
-                return Some((ord as u32, d));
-            }
-            d += 1;
-        }
-    }
-    None
-}
-
-/// The pairs of this pass whose `L` is a boundary line ([`Boundary`]): its
-/// book's next line found by position in any segment, the line checks, every slot
-/// read at the two lines from fresh unions (docs asked in ascending order
-/// per segment), then the way's rule.
-fn boundary_pairs(pass: &Pass<'_, '_>, boundary: &Boundary, terms: &[SlotTerms], shape: Shape) -> Result<Vec<Pair>> {
-    let lo = boundary.partition_point(|x| x.0 < pass.base);
-    let hi = boundary.partition_point(|x| x.0 < pass.end);
-    if lo >= hi {
-        return Ok(Vec::new());
-    }
-    let mut pairs = Vec::new();
-    for &(p, ord, doc) in &boundary[lo..hi] {
-        // a line outside the search's books or positions is not looked up
-        let book = pass.columns[ord as usize].book_id.first(doc).unwrap_or(0);
-        if pass.input.books.is_some_and(|b| !b.admits(book, p)) {
+/// The docs of a segment that may have their book's next line further on in the segment than
+/// the next doc: two books share positions there until a repack. Told from the position column's
+/// metadata (`consecutive_runs`), no position is read: in a run of positions that go up by one,
+/// `d + 1` is the only doc at the next position. A built or repacked index is one run, so it has
+/// none. (The segment's ends do not tell: a gap can hide a shared position.)
+fn loose_docs(position: &Column<u64>, max_doc: DocId) -> DocRanges {
+    let runs = match position.index {
+        tantivy::columnar::ColumnIndex::Full => position.values.consecutive_runs(),
+        _ => Vec::new(),
+    };
+    let mut loose = Vec::new();
+    let mut from = 0;
+    for run in runs {
+        // `d + 2` is in the run too (the next doc's position is not repeated), or there is none
+        let end = run.end.saturating_sub(if run.end == max_doc { 1 } else { 2 });
+        if end <= run.start {
             continue;
         }
-        let Some(right) = next_line_of(pass, book, p + 1, (ord, doc)) else { continue };
-        let pair = Pair { position: p, left: (ord, doc), right };
-        // before any postings are read for it
-        if line_checks(&pair, pass.columns, pass.input) {
-            pairs.push(pair);
+        if from < run.start {
+            loose.push((from, run.start - 1));
         }
+        from = end;
     }
-    if pairs.is_empty() {
-        return Ok(Vec::new());
+    // (the last doc has no next one)
+    if from + 1 < max_doc {
+        loose.push((from, max_doc - 2));
     }
-    // per segment the docs to read (L and L + 1 lines), ascending
+    loose
+}
+
+/// Where a searched line and its book's next line may be other than a doc and its next one: the
+/// docs of segment `left` that may be such an `L`, those of `right` that may be its `L + 1`.
+struct Place {
+    left: usize,
+    left_docs: DocRanges,
+    right: usize,
+    right_docs: DocRanges,
+}
+
+/// The [`Place`]s of a search: a segment with itself where its positions are not known to go up
+/// by one ([`loose_docs`]), two segments where their positions meet. None for one built or repacked
+/// segment, nor for a peer whose positions lie past the library's.
+fn places(pass: &Pass<'_, '_>) -> Vec<Place> {
     let segments = pass.searcher.segment_readers();
-    let mut wanted: Vec<Vec<DocId>> = vec![Vec::new(); segments.len()];
-    for pair in &pairs {
-        wanted[pair.left.0 as usize].push(pair.left.1);
-        wanted[pair.right.0 as usize].push(pair.right.1);
-    }
-    // (segment, doc) -> per slot: held near the end / near the start
-    let k = shape.k;
-    let option = record_option(shape);
-    let mut sides: HashMap<(u32, DocId), Vec<u8>> = HashMap::new();
-    let mut positions = Vec::new();
-    for (ord, segment) in segments.iter().enumerate() {
-        let docs = &mut wanted[ord];
-        if docs.is_empty() {
-            continue;
-        }
-        docs.sort_unstable();
-        docs.dedup();
-        let columns = &pass.columns[ord];
-        let mut marked = match pass.input.marked {
-            Some(field) => match marked_postings(segment, field)? {
-                Some(m) => Some(m),
-                None => continue,
-            },
-            None => None,
+    let mut out = Vec::new();
+    for (a, left) in pass.columns.iter().enumerate() {
+        let max_doc = segments[a].max_doc();
+        let scope = pass.input.docs[a].as_deref();
+        let searched = match scope {
+            Some(ranges) => ranges.first().zip(ranges.last()).map(|(first, last)| (first.0, last.1)),
+            None => max_doc.checked_sub(1).map(|last| (0, last)),
         };
-        let marked_docs: Vec<bool> = docs.iter().map(|&d| marked_at(&mut marked, d)).collect();
-        for (s, t) in terms.iter().enumerate() {
-            check(pass.input.cancel)?;
-            let Some(mut u) = search_pool().install(|| DocUnion::open(segment, pass.ix.text, t, option))? else { continue };
-            for (i, &d) in docs.iter().enumerate() {
-                if !marked_docs[i] || u.seek(d) != d {
+        let Some((first, last)) = searched else { continue };
+        let in_scope = |docs: &[(DocId, DocId)]| scope.map_or_else(|| docs.to_vec(), |ranges| intersect_ranges(docs, ranges));
+
+        let left_docs = in_scope(&left.loose);
+        if !left_docs.is_empty() {
+            // the two docs after a loose range are its last line's next position at most
+            let right_docs = (left.loose.iter())
+                .filter(|&&docs| !in_scope(&[docs]).is_empty())
+                .map(|&(from, to)| (from + 1, (to + 2).min(max_doc - 1)))
+                .collect();
+            out.push(Place { left: a, left_docs, right: a, right_docs });
+        }
+
+        let at = |d: DocId| left.position.first(d).unwrap_or(0);
+        let (first, last) = match scope {
+            Some(_) => (at(first), at(last)),
+            None => (left.position.min_value(), left.position.max_value()),
+        };
+        for (b, right) in pass.columns.iter().enumerate() {
+            if b == a || segments[b].max_doc() == 0 {
+                continue;
+            }
+            // the positions of `L` whose next one lies in the other segment's
+            let Some(end) = right.position.max_value().checked_sub(1) else { continue };
+            let (from, to) = (first.max(right.position.min_value().saturating_sub(1)), last.min(end));
+            if from > to {
+                continue;
+            }
+            let docs_at = |c: &LineColumns, max_doc: DocId, from: u64, to: u64| {
+                let start = first_at_or_after(&c.position, 0, max_doc, from);
+                let end = first_at_or_after(&c.position, start, max_doc, to.saturating_add(1));
+                (start < end).then(|| (start, end - 1))
+            };
+            let Some(left_docs) = docs_at(left, max_doc, from, to) else { continue };
+            let Some(right_docs) = docs_at(right, segments[b].max_doc(), from + 1, to + 1) else { continue };
+            let left_docs = in_scope(&[left_docs]);
+            if !left_docs.is_empty() {
+                out.push(Place { left: a, left_docs, right: b, right_docs: vec![right_docs] });
+            }
+        }
+    }
+    out
+}
+
+/// A way of matching's search for the pairs that are not a doc and its next one ([`Place`]).
+struct Apart {
+    probes: Vec<Probe>,
+    /// Per segment the slots' postings read at the found pairs' `L` (`[0]`) and `L + 1` (`[1]`)
+    /// (opened at the first pair there; each asked in ascending order).
+    reads: [Vec<Option<SideRead>>; 2],
+}
+
+struct SideRead {
+    unions: Vec<Option<DocUnion>>,
+    marked: Option<tantivy::postings::SegmentPostings>,
+}
+
+/// The docs of one segment that hold one of some slots, each looked at once as an `L` (`left`) or
+/// as an `L + 1`: its other line is looked up in the partners. Kept from chunk to chunk.
+struct Probe {
+    ord: usize,
+    left: bool,
+    set: AnySet,
+    /// The docs to look at (every partner's), and the range at the current one.
+    docs: DocRanges,
+    at: usize,
+    partners: Vec<Partner>,
+}
+
+/// A segment where a probe's docs in `docs` may have their other line.
+struct Partner {
+    other: usize,
+    docs: DocRanges,
+    at: usize,
+    /// The other segment's first doc not passed (the positions asked ascend).
+    cursor: DocId,
+}
+
+impl Partner {
+    /// The live line of `book` at position `target` that is the line before / after `doc` of
+    /// segment `ord` and not the doc next to it ([`Way::pairs`] has those).
+    fn line(&mut self, pass: &Pass<'_, '_>, ord: usize, left: bool, doc: DocId, book: u64, target: u64) -> Option<(u32, DocId)> {
+        let segment = &pass.searcher.segment_readers()[self.other];
+        let columns = &pass.columns[self.other];
+        let max_doc = segment.max_doc();
+        let position = |d: DocId| columns.position.first(d).unwrap_or(0);
+        let is_it = |d: &DocId| position(*d) == target && !segment.is_deleted(*d) && columns.book_id.first(*d) == Some(book);
+        let found = if self.other != ord {
+            self.cursor = first_at_or_after(&columns.position, self.cursor, max_doc, target);
+            (self.cursor..max_doc).take_while(|&d| position(d) == target).find(is_it)
+        } else if left {
+            (doc + 1..max_doc).take_while(|&d| position(d) <= target).find(is_it).filter(|&d| d != doc + 1)
+        } else {
+            (0..doc).rev().take_while(|&d| position(d) >= target).find(is_it).filter(|&d| d + 1 != doc)
+        };
+        found.map(|d| (self.other as u32, d))
+    }
+}
+
+impl Probe {
+    /// This pass's pairs of the probe's docs. `near`: the pairs of a doc and its next one, by `L`
+    /// ([`Way::pairs`]): their lines have their other line and are not looked at. `looked` counts
+    /// the others.
+    fn find(&mut self, pass: &Pass<'_, '_>, near: &[Pair], pairs: &mut Vec<Pair>, looked: &mut u64) -> Result<()> {
+        let segment = &pass.searcher.segment_readers()[self.ord];
+        let columns = &pass.columns[self.ord];
+        let ord = self.ord as u32;
+        let is_near = |l: DocId| near.binary_search_by_key(&(ord, l), |p| p.left).is_ok();
+        // the positions of this pass's lines `L`, or `L + 1`
+        let (base, end) = if self.left { (pass.base, pass.end) } else { (pass.base + 1, pass.end + 1) };
+        let mut seen = 0u32;
+        let mut doc = self.set.doc();
+        while doc != TERMINATED {
+            seen = seen.wrapping_add(1);
+            if seen.is_multiple_of(4096) {
+                check(pass.input.cancel)?;
+            }
+            while self.docs.get(self.at).is_some_and(|r| r.1 < doc) {
+                self.at += 1;
+            }
+            let Some(&(first, _)) = self.docs.get(self.at) else { break };
+            if doc < first {
+                doc = self.set.seek(first);
+                continue;
+            }
+            let own_left = if self.left { Some(doc) } else { doc.checked_sub(1) };
+            if segment.is_deleted(doc) || own_left.is_some_and(is_near) {
+                doc = self.set.advance();
+                continue;
+            }
+            let position = columns.position.first(doc).unwrap_or(0);
+            if pass.input.range.is_some() {
+                if position >= end {
+                    break; // the next chunk's (left where it is)
+                }
+                if position < base {
+                    doc = self.set.seek(first_at_or_after(&columns.position, doc, segment.max_doc(), base));
                     continue;
                 }
-                if shape.span.is_some() {
-                    positions.clear();
-                    u.positions(&mut positions);
+            }
+            *looked += 1;
+            let target = if self.left { position.checked_add(1) } else { position.checked_sub(1) };
+            if let Some(target) = target {
+                let book = columns.book_id.first(doc).unwrap_or(0);
+                for partner in &mut self.partners {
+                    while partner.docs.get(partner.at).is_some_and(|r| r.1 < doc) {
+                        partner.at += 1;
+                    }
+                    if partner.docs.get(partner.at).is_none_or(|r| r.0 > doc) {
+                        continue;
+                    }
+                    let Some(other) = partner.line(pass, self.ord, self.left, doc, book, target) else { continue };
+                    pairs.push(if self.left {
+                        Pair { position, left: (ord, doc), right: other }
+                    } else {
+                        Pair { position: target, left: other, right: (ord, doc) }
+                    });
                 }
-                let words = columns.last.first(d).unwrap_or(0);
-                let first = columns.first.first(d).unwrap_or(0);
-                let mut edges = 0u8;
-                if near_break(&positions, true, words, first, shape.span) {
-                    edges |= 1;
-                }
-                if near_break(&positions, false, words, first, shape.span) {
-                    edges |= 2;
-                }
-                sides.entry((ord as u32, d)).or_insert_with(|| vec![0; k])[s] = edges;
+            }
+            doc = self.set.advance();
+        }
+        Ok(())
+    }
+}
+
+impl Way {
+    /// The slots one of which every pair's `L` (`left`) or `L + 1` holds; `rarest`: of the
+    /// slots one of which every pair holds on either line ([`Shape::drivers`]), those that count
+    /// on that side.
+    fn asked(&self, left: bool, rarest: bool) -> Vec<usize> {
+        let Shape { k, ordered, .. } = self.shape;
+        if rarest {
+            self.rarest.iter().copied().filter(|&s| self.shape.on_side(s, left)).collect()
+        } else if ordered {
+            vec![if left { 0 } else { k - 1 }]
+        } else {
+            (0..k).collect()
+        }
+    }
+
+    /// Chooses, for each of `places`, the docs to go over: those holding a slot of `L` in its
+    /// left segment, a slot of `L + 1` in its right one, or one of the rarest slots in both,
+    /// whichever are fewest there. A segment no line `L` is searched in has no posting lists open:
+    /// then the searched lines are gone over.
+    fn open_apart(&self, pass: &Pass<'_, '_>, places: &[Place]) -> Apart {
+        let segments = pass.searcher.segment_readers();
+        let cost = |ord: usize, left: bool, rarest: bool, docs: &DocRanges| -> u64 {
+            let Some(lists) = &self.lists[ord] else { return u64::MAX };
+            let held: u64 = self.asked(left, rarest).iter().filter_map(|&s| lists[s].as_ref()).map(|l| l.docs()).sum();
+            let span: u64 = docs.iter().map(|r| u64::from(r.1 - r.0) + 1).sum();
+            // (as if spread evenly over the segment)
+            span.min((u128::from(held) * u128::from(span) / u128::from(segments[ord].max_doc().max(1))) as u64)
+        };
+        // (segment, side, the rarest slots) -> where its docs' other lines may be
+        let mut plan: BTreeMap<(usize, bool, bool), Vec<Partner>> = BTreeMap::new();
+        for place in places {
+            let Place { left, left_docs, right, right_docs } = place;
+            // (a vocalized search, and no marked line there)
+            if [*left, *right].iter().any(|&o| self.lists[o].is_some() && self.segments[o].none) {
+                continue;
+            }
+            let by_left = cost(*left, true, false, left_docs);
+            let by_right = cost(*right, false, false, right_docs);
+            let by_rarest = cost(*left, true, true, left_docs).saturating_add(cost(*right, false, true, right_docs));
+            let least = by_left.min(by_right).min(by_rarest);
+            let mut add = |ord: usize, side: bool, rarest: bool, docs: &DocRanges, other: usize| {
+                plan.entry((ord, side, rarest)).or_default().push(Partner { other, docs: docs.clone(), at: 0, cursor: 0 });
+            };
+            if least == by_left {
+                add(*left, true, false, left_docs, *right);
+            } else if least == by_right {
+                add(*right, false, false, right_docs, *left);
+            } else {
+                add(*left, true, true, left_docs, *right);
+                add(*right, false, true, right_docs, *left);
             }
         }
-    }
-    let mut on_left = vec![false; k];
-    let mut on_right = vec![false; k];
-    let mut out = Vec::new();
-    for pair in pairs {
-        let (Some(l), Some(r)) = (sides.get(&pair.left), sides.get(&pair.right)) else { continue };
-        for s in 0..k {
-            // in order slot 0 never counts on L + 1 nor the last slot on L
-            on_left[s] = l[s] & 1 != 0 && !(shape.ordered && s == k - 1);
-            on_right[s] = r[s] & 2 != 0 && !(shape.ordered && s == 0);
+        let mut probes = Vec::new();
+        for ((ord, left, rarest), partners) in plan {
+            let Some(lists) = &self.lists[ord] else { continue };
+            let sets: Vec<_> = (self.asked(left, rarest).into_iter())
+                .filter_map(|s| lists[s].clone())
+                .map(|l| {
+                    let union: Shared = Arc::new(std::sync::Mutex::new(DocUnion::new(l)));
+                    Box::new(SideSet::new(union, false)) as Box<dyn tantivy::query::Scorer>
+                })
+                .collect();
+            if sets.is_empty() {
+                continue;
+            }
+            let docs = merge_ranges(partners.iter().flat_map(|p| p.docs.iter().copied()).collect());
+            probes.push(Probe { ord, left, set: AnySet::new(sets), docs, at: 0, partners });
         }
-        if shape.passes(&on_left, &on_right) {
-            out.push(pair);
-        }
+        let none = || segments.iter().map(|_| None).collect();
+        Apart { probes, reads: [none(), none()] }
     }
-    Ok(out)
+
+    /// This pass's pairs whose `L + 1` is not `L`'s next doc: found from the lines that hold a
+    /// slot ([`Probe`]), then the line checks, then every slot read at the two lines and the
+    /// way's rule. `near`: this pass's other pairs ([`Self::pairs`]).
+    fn apart_pairs(&mut self, pass: &Pass<'_, '_>, places: &[Place], terms: &[SlotTerms], near: &[Pair]) -> Result<Vec<Pair>> {
+        if places.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.apart.is_none() {
+            self.apart = Some(self.open_apart(pass, places));
+        }
+        let mut pairs = Vec::new();
+        let mut looked = 0;
+        for probe in self.apart.iter_mut().flat_map(|a| &mut a.probes) {
+            probe.find(pass, near, &mut pairs, &mut looked)?;
+        }
+        pass.ix.boundary_reads.fetch_add(looked, std::sync::atomic::Ordering::Relaxed);
+        // before any postings are read for them
+        pairs.retain(|pair| line_checks(pair, pass.columns, pass.input));
+        // (one found from both its lines)
+        pairs.sort_unstable_by_key(|p| (p.left, p.right));
+        pairs.dedup_by_key(|p| (p.left, p.right));
+        if pairs.is_empty() {
+            return Ok(pairs);
+        }
+        let on_left = self.held(pass, terms, &pairs, true)?;
+        let on_right = self.held(pass, terms, &pairs, false)?;
+        let (k, shape) = (self.shape.k, self.shape);
+        let passed = |i: usize| shape.passes(&on_left[i * k..(i + 1) * k], &on_right[i * k..(i + 1) * k]);
+        Ok(pairs.into_iter().enumerate().filter(|&(i, _)| passed(i)).map(|(_, pair)| pair).collect())
+    }
+
+    /// For each of `pairs` the `k` slots: whether its `L` (`left`) holds the slot near its end,
+    /// or its `L + 1` near its start.
+    fn held(&mut self, pass: &Pass<'_, '_>, terms: &[SlotTerms], pairs: &[Pair], left: bool) -> Result<Vec<bool>> {
+        let Way { shape, lists, apart, positions, .. } = self;
+        let k = shape.k;
+        let mut out = vec![false; pairs.len() * k];
+        let Some(apart) = apart.as_mut() else { return Ok(out) };
+        let reads = &mut apart.reads[usize::from(!left)];
+        let line = |i: usize| if left { pairs[i].left } else { pairs[i].right };
+        let mut order: Vec<usize> = (0..pairs.len()).collect();
+        order.sort_unstable_by_key(|&i| line(i));
+        let mut before: Option<usize> = None;
+        for i in order {
+            let (ord, doc) = line(i);
+            if let Some(same) = before.replace(i).filter(|&j| line(j) == (ord, doc)) {
+                out.copy_within(same * k..(same + 1) * k, i * k);
+                continue;
+            }
+            let ord = ord as usize;
+            if reads[ord].is_none() {
+                check(pass.input.cancel)?;
+                let segment = &pass.searcher.segment_readers()[ord];
+                if lists[ord].is_none() {
+                    lists[ord] = Some(slot_lists(pass, segment, terms, record_option(*shape))?);
+                }
+                let marked = match pass.input.marked {
+                    Some(field) => marked_postings(segment, field)?,
+                    None => None,
+                };
+                // (a vocalized search, and no marked line there: no slot counts)
+                let any = pass.input.marked.is_none() || marked.is_some();
+                let union = |(s, l): (usize, &Option<Arc<TermLists>>)| {
+                    l.clone().filter(|_| any && shape.on_side(s, left)).map(DocUnion::new)
+                };
+                let unions = lists[ord].iter().flatten().enumerate().map(union).collect();
+                reads[ord] = Some(SideRead { unions, marked });
+            }
+            let Some(read) = reads[ord].as_mut() else { continue };
+            if !marked_at(&mut read.marked, doc) {
+                continue;
+            }
+            let columns = &pass.columns[ord];
+            let edges = if left { &columns.last } else { &columns.first };
+            let edge = edges.first(doc).unwrap_or(0);
+            for (s, union) in read.unions.iter_mut().enumerate() {
+                let Some(union) = union else { continue };
+                if union.seek(doc) != doc {
+                    continue;
+                }
+                positions.clear();
+                if shape.span.is_some() {
+                    union.positions(positions);
+                }
+                out[i * k + s] = near_break(positions, left, edge, edge, shape.span);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// The line checks of a candidate pair: `L` not an exact in-line hit,

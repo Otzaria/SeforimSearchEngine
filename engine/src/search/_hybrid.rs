@@ -628,8 +628,10 @@ struct ShortNumbers {
 }
 
 impl FusionNames {
-    /// Ids from here up are renamed too, so a number given is never another line's own.
-    const FIRST: u64 = 1 << 31;
+    /// The last 2^24 numbers of the 32 bits: more than a pool and the ranking's books together,
+    /// and past the ids a vector set holds. Ids from here up are renamed too, so a number given is
+    /// never another line's own.
+    const FIRST: u64 = (1 << 32) - (1 << 24);
 }
 
 impl ShortNumbers {

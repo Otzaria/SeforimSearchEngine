@@ -2597,7 +2597,7 @@ fn cross_edit(index: &LineIndex, gone: &[u64], lines: &[LineDoc]) {
     w.commit(None).unwrap();
 }
 
-/// The kept boundary lines follow every change, on one open index searched
+/// The pairs that are not a doc and its next one follow every change, on one open index searched
 /// after each: the hits equal the text reference with a deleted line, gaps
 /// between books, a peer attached (a book going on into it), a line updated
 /// in the library and in the peer, a line deleted from a segment read
@@ -2787,9 +2787,10 @@ fn cross_line_shared_positions_in_one_segment() {
     }
 }
 
-/// A search looks up only the lines whose next one may be in another place, the
-/// same number whatever the size of the library: each segment's positions
-/// are read once, and again only when its deletes change.
+/// A cross-line search over one built segment looks at no line for a next line that is not the
+/// next doc. With a peer, an updated book in a segment of its own or two books on the same
+/// positions it looks at those of its own lines there that have none, at the first search as
+/// at the next, the same number whatever the size of the library.
 #[test]
 fn cross_line_boundary_reads_do_not_grow_with_the_index() {
     let text = format!("{XB} {XF} {XA}");
@@ -2799,37 +2800,51 @@ fn cross_line_boundary_reads_do_not_grow_with_the_index() {
         ..ftslib_query_syntax::opts_plain(&format!("{XA} {XB}"))
     };
     let scoped = SearchOptions { books: Some(vec![90]), ..options.clone() };
-    let mut per_search = Vec::new();
+    let reads_of = |index: &LineIndex, o: &SearchOptions, hits: u64| {
+        let before = index.boundary_position_reads();
+        assert_eq!(index.search_options(o).unwrap().hits.len() as u64, hits);
+        index.boundary_position_reads() - before
+    };
+    let mut per_size = Vec::new();
     for lines in [500u64, 5000] {
-        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let library = LineIndex::create_sample(dirs[0].path(), IndexOptions::default()).unwrap();
         let docs: Vec<LineDoc> = (0..lines).map(|i| xline(i, i / 100, &text, false)).collect();
         cross_edit(&library, &[], &docs);
-        // the positions the boundary lines of `o`'s search cost
-        let reads = |o: &SearchOptions, hits: u64| {
-            let before = library.boundary_position_reads();
-            assert_eq!(library.search_options(o).unwrap().hits.len() as u64, hits);
-            library.boundary_position_reads() - before
-        };
+        let reads = |o: &SearchOptions, hits: u64| reads_of(&library, o, hits);
         let pairs = lines - lines / 100;
-        // every line once, then nothing
-        assert_eq!([reads(&options, pairs), reads(&options, pairs)], [lines, 0], "one segment");
+        assert_eq!([reads(&options, pairs), reads(&options, pairs)], [0, 0], "one segment");
         // two personal books of 3 lines, far apart
         let peer = std::sync::Arc::new(LineIndex::create_sample(dirs[1].path(), IndexOptions::default()).unwrap());
         let mine: Vec<LineDoc> = (0..6u64).map(|i| xline((1 << 40) + (i / 3 << 22) + i % 3, 90 + i / 3, &text, false)).collect();
         cross_edit(&peer, &[], &mine);
         library.attach_peers(vec![peer.clone()]).unwrap();
-        // the peer's lines once; no book goes on in the other index
-        assert_eq!(reads(&options, pairs + 4), 6);
-        let next = [reads(&options, pairs + 4), reads(&scoped, 2)];
-        assert_eq!(next, [0, 0]);
-        // the peer changes: its own lines are read again, never the library's
+        // the first book's last line (the peer's last doc has no next one)
+        let with_peer = [reads(&options, pairs + 4), reads(&options, pairs + 4), reads(&scoped, 2)];
+        assert_eq!(with_peer, [1, 1, 1]);
+        // the peer's last line goes: the one before it has no next line
         cross_edit(&peer, &[mine[5].line_id], &[]);
-        let changed = reads(&options, pairs + 3);
-        assert_eq!(changed, 6);
-        per_search.push((next, changed));
+        assert_eq!(reads(&options, pairs + 3), 2);
+        library.attach_peers(Vec::new()).unwrap();
+        // book 1 updated, in a segment of its own: the line before it and its last one
+        let updated: Vec<u64> = (100..200).collect();
+        cross_edit(&library, &updated, &docs[100..200]);
+        assert_eq!(library.searcher().segment_readers().len(), 2);
+        assert_eq!(reads(&options, pairs), 2, "an updated book");
+
+        // a book on the positions of lines 10..=12, in the same segment: the lines there, and the
+        // last lines of the books in their block of positions (512 lines)
+        let shared = LineIndex::create_sample(dirs[2].path(), IndexOptions::default()).unwrap();
+        let twins = (0..3u64).map(|i| LineDoc { position: 10 + i, ..xline((1 << 30) + i, 1 << 20, &text, false) });
+        cross_edit(&shared, &[], &docs.iter().cloned().chain(twins).collect::<Vec<_>>());
+        assert_eq!(shared.searcher().segment_readers().len(), 1);
+        for _ in 0..2 {
+            let looked = reads_of(&shared, &options, pairs + 2);
+            assert!((1..=11).contains(&looked), "shared positions: {looked} of {lines} lines");
+        }
+        per_size.push(with_peer);
     }
-    assert_eq!(per_search[0], per_search[1]);
+    assert_eq!(per_size[0], per_size[1]);
 }
 
 /// Searches scoped to books read each segment's book column once, with a
@@ -2886,7 +2901,7 @@ fn scoped_searches_read_each_segments_books_once() {
 /// equal one pass over every line (`SearchPaths::stream` off).
 /// Period 3 (an in-line hit, then a pair across the break) and over 1,024
 /// in-line hits: several chunks, each ending right before a pair's first
-/// line.
+/// line. Also with a line and its next one in other segments.
 #[test]
 fn cross_line_streamed_chunks_equal_one_pass() {
     let texts: Vec<String> = (0..4200usize)
@@ -2897,34 +2912,37 @@ fn cross_line_streamed_chunks_equal_one_pass() {
         })
         .collect();
     let docs: Vec<LineDoc> = texts.iter().enumerate().map(|(i, t)| xline(i as u64, 1 + (i / 700) as u64, t, false)).collect();
-    let dir = tempfile::tempdir().unwrap();
-    let index = LineIndex::create_sample(dir.path(), IndexOptions::default()).unwrap();
-    let mut w = index.writer(50_000_000, 1).unwrap();
-    for d in &docs {
-        w.add(d).unwrap();
-    }
-    w.commit(None).unwrap();
     let base = |q: String| SearchOptions { cross_line: true, ..ftslib_query_syntax::opts_plain(&q) };
     let requests = [
         SearchOptions { proximity: Some(ProximitySpec::Ordered { gaps: vec![0] }), ..base(format!("{XA} {XB}")) },
         SearchOptions { proximity: Some(ProximitySpec::AnyOrder { distance: 1 }), ..base(format!("{XB} {XA}")) },
         base(format!("{XA} {XB}")),
     ];
-    for (n, o) in requests.iter().enumerate() {
-        let request = o.to_request(false).unwrap();
+    // in one segment, then five lines here and five there over three
+    for segments in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = LineIndex::create_sample(dir.path(), IndexOptions::default()).unwrap();
+        for segment in 0..segments {
+            let part: Vec<LineDoc> = docs.iter().filter(|d| d.line_id / 5 % segments == segment).cloned().collect();
+            cross_edit(&index, &[], &part);
+        }
+        assert_eq!(index.searcher().segment_readers().len() as u64, segments);
+        for (n, o) in requests.iter().enumerate() {
+            let request = o.to_request(false).unwrap();
+            index.set_search_paths(seforim_engine::SearchPaths::default());
+            let mut s = index.search_streaming(&request, None).unwrap();
+            while !s.pull(s.hits.len() + 1, Some(std::time::Duration::from_secs(10))).unwrap() {}
+            index.set_search_paths(seforim_engine::SearchPaths { stream: false, ..Default::default() });
+            let one = index.search(&request).unwrap();
+            let got: Vec<(u64, Option<u64>)> = s.hits.iter().map(|h| (h.line_id, h.next_line_id)).collect();
+            let want: Vec<(u64, Option<u64>)> = one.hits.iter().map(|h| (h.line_id, h.next_line_id)).collect();
+            assert_eq!(got, want, "{segments} segments, request {n}");
+            // every pair line (1 mod 3) crosses, but a book's last line (1399, 3499)
+            let crossed = got.iter().filter(|h| h.0 % 3 == 1 && h.1.is_some()).count();
+            assert_eq!(crossed, 1398, "{segments} segments, request {n}");
+        }
         index.set_search_paths(seforim_engine::SearchPaths::default());
-        let mut s = index.search_streaming(&request, None).unwrap();
-        while !s.pull(s.hits.len() + 1, Some(std::time::Duration::from_secs(10))).unwrap() {}
-        index.set_search_paths(seforim_engine::SearchPaths { stream: false, ..Default::default() });
-        let one = index.search(&request).unwrap();
-        let got: Vec<(u64, Option<u64>)> = s.hits.iter().map(|h| (h.line_id, h.next_line_id)).collect();
-        let want: Vec<(u64, Option<u64>)> = one.hits.iter().map(|h| (h.line_id, h.next_line_id)).collect();
-        assert_eq!(got, want, "request {n}");
-        // every pair line (1 mod 3) crosses, but a book's last line (1399, 3499)
-        let crossed = got.iter().filter(|h| h.0 % 3 == 1 && h.1.is_some()).count();
-        assert_eq!(crossed, 1398, "request {n}");
     }
-    index.set_search_paths(seforim_engine::SearchPaths::default());
 }
 
 /// Two common slots over a large index (102,000 lines, a no-cross line

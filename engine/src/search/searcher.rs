@@ -1308,7 +1308,7 @@ impl HitScope {
 }
 
 /// The parts of `a` inside `b` (inclusive ranges; `b` sorted and apart).
-fn intersect_ranges<T: Copy + Ord>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
+pub(crate) fn intersect_ranges<T: Copy + Ord>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut out = Vec::new();
     for &(x0, x1) in a {
         let from = b.partition_point(|&(_, y1)| y1 < x0);
@@ -2134,7 +2134,7 @@ impl LineIndex {
     /// per segment and kept ([`crate::index::lines::PerSegment`]). Memory: per book of the segment
     /// 16 bytes, 20 to 40 with the table's free room.
     fn book_docs(&self, searcher: &tantivy::Searcher, segment: &SegmentReader) -> Result<Arc<BookDocs>> {
-        self.book_docs.get_or_read(searcher, segment, None, || {
+        self.book_docs.get_or_read(searcher, segment, || {
             let column = crate::index::lines::fast_u64(segment, self.fields.book_id)?;
             let mut map: std::collections::HashMap<u64, (DocId, DocId)> = std::collections::HashMap::new();
             // a book's docs are one run in catalog order: the map is touched
