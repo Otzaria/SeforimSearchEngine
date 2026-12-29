@@ -280,6 +280,26 @@ fn a_divine_name_matches_in_any_spelling() {
     assert_ne!(other_words(&format!("qq {shin}{he_geresh} ")).as_deref(), Some("rr ss tt"));
 }
 
+/// Issue #106 item 6: a divine name typed letter by letter (its short form, a line with another
+/// placeholder) is answered as the same text in a new session.
+#[test]
+fn a_divine_name_typed_by_letters_matches_as_a_fresh_text() {
+    let he_geresh = "\u{05D4}'";
+    let placeholder = "\u{05D9}\u{05E7}\u{05D5}\u{05E7}";
+    // (the second line holds the letter typed first, so the half-typed word leaves lines too)
+    let lib = lib(&[(1, &format!("zz aa {placeholder} bb cc")), (2, "zz aa \u{05D4}\u{05E8} dd ee")], 1);
+    let whole = format!("zz aa {he_geresh} b");
+    let mut typed = lib.index.completion(CompletionOptions::default());
+    for (at, c) in whole.char_indices() {
+        let text = &whole[..at + c.len_utf8()];
+        let fresh = run(&lib, &mut lib.index.completion(CompletionOptions::default()), text);
+        assert_eq!(run(&lib, &mut typed, text), fresh, "{text:?}");
+        if text.ends_with("' ") {
+            assert_eq!(words(&fresh).as_deref(), Some("bb cc"));
+        }
+    }
+}
+
 /// A plain hyphen in another word stays (the words on both sides stay apart).
 #[test]
 fn a_hyphen_outside_a_divine_name_stays() {

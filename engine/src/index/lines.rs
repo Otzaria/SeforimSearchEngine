@@ -314,8 +314,8 @@ pub enum ExtraValue {
     U64s(Vec<u64>),
     /// A text (str) field's value.
     Text(String),
-    /// A facet field's path (`/a/b`).
-    Facet(String),
+    /// A facet field's path.
+    Facet(tantivy::schema::Facet),
 }
 
 /// The type a host-valued column has in the schema ([`LineWriter::extra_field`]).
@@ -1892,7 +1892,7 @@ impl LineWriter {
             match value {
                 ExtraValue::U64s(values) => values.iter().for_each(|&v| document.add_u64(*field, v)),
                 ExtraValue::Text(text) => document.add_text(*field, text),
-                ExtraValue::Facet(path) => document.add_facet(*field, tantivy::schema::Facet::from(path.as_str())),
+                ExtraValue::Facet(path) => document.add_facet(*field, path.clone()),
             }
         }
         document

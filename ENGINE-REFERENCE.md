@@ -83,8 +83,8 @@ this section only describes how the engine implements it.
 - `order` (ABI 100): the matches, and everything read for them, in the order the host asks for
   instead of index order; see "The order of a documents search" below.
 - `document` reads a match's stored fields from the view its search ran on; `terms` lists a field's terms by
-  prefix with document counts; `delete` by query, `delete_all`, commit with a
-  payload, `merge_all`.
+  prefix with document counts; `delete` by query (`all` = everything; only
+  documents added before the delete), commit with a payload, `merge_all`.
 C ABI (version 42, `engine/src/ffi.rs`): `se_docs_create` / `_open` /
 `_close` / `_info` / `_reload`; `se_docs_writer_open` / `_add` / `_delete` /
 `_commit` / `_rollback` / `_merge` / `_close`; `se_docs_search` and its matches
@@ -1612,20 +1612,22 @@ way: every query, collector and statistic sees one index with more segments.
     L+1's first (a crossing match holds a word on each line; 7.6.2 reads
     this from its `lineEdge` field, here from the positions). A boundary
     line, whose next line is not its next doc (before a deleted doc; on
-    several segments also a segment's last doc, a gap in the positions or a
-    position two lines share), has its next line found by position (a
+    several segments also a segment's last doc, a gap in the positions, a
+    position two lines share, or a book's end where another segment has
+    positions), has its book's next line found by position and book (a
     galloping search in each segment) and its pair decided on the same
     slots, rule and line checks; one outside the search's books or
     positions is not looked up. On one segment with no deletes there are
     none. Which docs are boundary docs depends on no query: a segment's
-    position column is read for them once, at the first cross-line search
+    position and book columns are read for them once, at the first cross-line search
     over it, and the docs are kept on the index that leads the search
-    (`BoundaryDocs`; 4 bytes each: a few per segment in catalog order, at
-    worst every line of segments whose lines interleave) until the
+    (`BoundaryDocs`; 4 bytes each, a few per segment in catalog order, at
+    worst every line of segments whose lines interleave, and 16 bytes per book's end) until the
     segment's deletes change; `release_memory` drops them. So a search costs by the
     number of boundary lines, not of lines. They are not found by bisection
     (p(b) - p(a) = b - a): live lines of two books may share a position
-    until a per-book update's repack, which can hide a gap. Every line index
+    until a per-book update's repack, which can hide a gap
+    (`cross_line_finds_the_next_line_among_shared_positions`). Every line index
     is sorted by position (the sort role is required), so no lookup table
     is needed. A streamed search keeps the docsets from chunk to chunk, and
     jumps over the lines outside the books it reads (their doc ranges).
@@ -1740,7 +1742,9 @@ way: every query, collector and statistic sees one index with more segments.
     Distance, order and proximity do not
   apply; phrase alternatives still add their own lines; `cross_line` is
   ignored. Both index flavours; no text check (`count_needs_text` false).
-  Relevance: the count score (1 per slot the line holds).
+  Relevance: the count score (1 per slot the line holds); one word is ranked
+  as without the scope (tiers, or its BM25), as Otzaria 7.6.2's
+  `build_query_from_patterns` does.
   - The negative query's scope (`exclude.same_section`, C# / Dart
     `ExcludeOptions.SameSection` / `sameSection`, Otzaria demo
     `--exclude-scope section`): a section holding every negative word
@@ -2077,7 +2081,9 @@ way: every query, collector and statistic sees one index with more segments.
     `phrase` on negative words (issue #55): outside the same-section scope all
     the negative words must form that one quoted phrase, and only lines
     holding it as typed are dropped (an excluded phrase alternative); any
-    other mix of a negative phrase with negative words is refused.
+    other mix of a negative phrase with negative words is refused. In every
+    scope the phrase's words are literal, as a positive phrase's: word options
+    and alternatives do not reach them (issue #106).
     `fuzzy_distance` on a word (C# `FuzzyDistance`, Dart `fuzzyDistance`; 0 to
     2) makes the word and its alternatives fuzzy words at that distance
     (`GroupSpec::Fuzzy`); 0 means no fuzzy expansion and is
@@ -2503,7 +2509,8 @@ way: every query, collector and statistic sees one index with more segments.
       (Otzaria's per-word `TermSetQuery`s); a fuzzy slot scores as above.
     - per-pair `gaps` in either order (`require_ordered` false; no Otzaria
       counterpart): as any order.
-    - each phrase alternative (acronyms): its phrase BM25 (1 for one word);
+    - each phrase alternative (acronyms): its phrase BM25, slop = the sum of
+      the gaps it is matched with (0 without its own; 1 for one word);
       when the main query is several words anywhere, 1 per word, all
       required (Otzaria builds the alternative in the main query's
       paragraph scope; no positions needed then). Added to the main
@@ -3102,7 +3109,8 @@ positions needed.
   rank that holds the phrase decides.
 - **Killed early:** past `line_limit` candidate lines the match stops inside
   the intersection (`TooMany`). It goes on from there as the user types;
-  deleting a letter returns to the step before. `work_limit` bounds one call
+  deleting a letter returns to the step before. A divine name just finished starts again
+  from the words before it: its other spellings need not begin as the letters typed. `work_limit` bounds one call
   (`Paused`: call again to go on).
 - **Texts:** under the limit the step is `NeedTexts`; the host feeds those
   lines (`add_texts`) and the words are checked there, adjacent and in order.
@@ -3255,7 +3263,8 @@ a text-level negative) every window is decided during the search; otherwise
 position read, and `se_search_copy_windows` reads the positions of the hits
 it is asked for only, in that call (nothing kept; the same windows). A cross-line
 pair has no descriptor (`WordWindow::NONE`, most pairs are decided from the slots'
-lines): finishing locates it from its two lines. A text that
+lines): finishing locates it from its two lines. A line that matches by itself and may
+also go on in the next line keeps its own window. A text that
 disagrees with the positions (the line changed since indexing) finishes as
 no snippet. Off (default): nothing kept, nothing costs.
 

@@ -3482,9 +3482,11 @@ impl LineIndex {
             Some(ids) => ids.iter().map(|&i| &request.groups[i]).collect(),
             None => request.groups.iter().collect(),
         };
+        // (one word in a section is any line holding it: Otzaria ranks it as without the scope,
+        // `build_query_from_patterns`)
         let shape = order::Shape::of(
             main_slots.len(),
-            partial || section,
+            partial || (section && main_slots.len() > 1),
             proximity.as_ref(),
             request.gaps.as_deref(),
             request.require_ordered,
@@ -4080,10 +4082,11 @@ impl LineIndex {
         for ((alt_sinks, _), ((groups, own_gaps), lists)) in alternatives.iter().zip(of_alternatives) {
             let terms: Vec<SlotTerms> = alt_sinks.iter().map(slot_terms).collect();
             if terms.iter().all(|g| !g.is_empty()) {
-                if relevance {
-                    phrase_plans.push((groups, terms.clone(), lists));
-                }
                 let gaps = own_gaps.clone().unwrap_or_else(|| vec![0; terms.len().saturating_sub(1)]);
+                if relevance {
+                    let slop = order::slop_of(&gaps);
+                    phrase_plans.push(order::PhrasePlan { slots: groups, terms: terms.clone(), lists, slop });
+                }
                 session.matchers.push(Matcher {
                     original_group_count: terms.len(),
                     prepared: Arc::new(
@@ -4584,6 +4587,8 @@ impl LineIndex {
             marked: if session.negative.iter().any(|n| n.vocalized) { self.fields.marked } else { None },
             locator,
             windows: session.word_windows,
+            // else no in-line hit is among the pairs (`CrossInput::inline_exact`)
+            cross_windows: session.word_windows && session.count_needs_text,
         })
     }
 
@@ -5374,18 +5379,21 @@ pub(crate) struct HitFilter {
     pub locator: SnippetWindowLocator,
     /// Keep each passing hit's word-level descriptor (`SearchRequest::word_windows`).
     pub windows: bool,
+    /// Look for one in a cross-line pair's own line too: a line that matches by itself.
+    pub cross_windows: bool,
 }
 
 impl HitFilter {
     /// Whether each of `docs` passes, from its positions alone, and (with
     /// `windows`) each one's word-level descriptor and words, from the same
-    /// read (none for a cross-line pair or a doc that does not pass).
+    /// read (none for a match across two lines or a doc that does not pass).
     pub(crate) fn passes(&mut self, docs: &[(u64, u32, DocId)], crossing: &[bool]) -> Result<(Vec<bool>, HitWindows)> {
         // a cross-line pair's positions are read only for a text-level
-        // negative (the cross-line pass applied the query-level ones)
+        // negative (the cross-line pass applied the query-level ones) and for
+        // the window of a line that matches by itself
         let cross_negatives = self.negative.iter().any(|n| !n.required);
         let keys: Vec<Option<DocKey>> =
-            docs.iter().zip(crossing).map(|(&(_, s, d), &c)| (!c || cross_negatives).then_some((s, d))).collect();
+            docs.iter().zip(crossing).map(|(&(_, s, d), &c)| (!c || cross_negatives || self.cross_windows).then_some((s, d))).collect();
         let occurrences = self.source.occurrences(&keys)?;
         let marked = match self.marked {
             Some(field) => Some(self.source.marked_docs(field, &keys)?),
@@ -5396,20 +5404,26 @@ impl HitFilter {
         let mut kept = HitWindows::default();
         for (i, o) in occurrences.iter().enumerate() {
             if crossing[i] {
-                kept.push_none(usize::from(self.windows));
                 // a cross-line pair the cross-line pass already decided on
                 // the joined positions (`next_line_id`): it passes across,
                 // unless a text-level negative (a distance / order rule
                 // checked on the words) drops its line
-                if cross_negatives {
+                if cross_negatives || self.cross_windows {
                     self.locator.tokenize_occurrences(o);
-                    let line_marked = marked.as_ref().is_none_or(|m| m[i]);
-                    if crate::search::snippets::session::excluded_tokenized(&self.negative, &mut self.locator, line_marked, maps) {
-                        out.push(false);
-                        continue;
-                    }
                 }
-                out.push(true);
+                let line_marked = marked.as_ref().is_none_or(|m| m[i]);
+                let passes = !cross_negatives
+                    || !crate::search::snippets::session::excluded_tokenized(&self.negative, &mut self.locator, line_marked, maps);
+                out.push(passes);
+                let window = if passes && self.cross_windows {
+                    crate::search::snippets::session::window_tokenized(&self.matchers, &mut self.locator, maps)
+                } else {
+                    None
+                };
+                match window {
+                    Some(w) if w.is_some() => kept.push(w, self.locator.last_window_terms()),
+                    _ => kept.push_none(usize::from(self.windows)),
+                }
                 continue;
             }
             self.locator.tokenize_occurrences(o);

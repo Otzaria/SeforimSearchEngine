@@ -267,7 +267,12 @@ impl Phrase {
         if next.words.len() < n || next.words[..n] != self.words[..] {
             return false;
         }
-        self.prefix.is_empty() || starts(&self.prefix, next.words.get(n).unwrap_or(&next.prefix))
+        if self.prefix.is_empty() {
+            return true;
+        }
+        // a divine name once finished is also matched in spellings the half-typed one does not start
+        let others = next.forms.get(n).map_or(&[][..], |f| f.as_slice());
+        starts(&self.prefix, next.words.get(n).unwrap_or(&next.prefix)) && others.iter().all(|f| starts(&self.prefix, f))
     }
 }
 

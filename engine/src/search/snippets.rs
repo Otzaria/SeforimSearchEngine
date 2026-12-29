@@ -3314,6 +3314,11 @@ pub(crate) fn decide_tokenized(
     if negated(negative, locator, || marked, maps) {
         return None;
     }
+    window_tokenized(matchers, locator, maps)
+}
+
+/// [`decide_tokenized`] without the negatives.
+pub(crate) fn window_tokenized(matchers: &[Matcher], locator: &mut SnippetWindowLocator, maps: TermMaps<'_>) -> Option<WordWindow> {
     for (i, m) in matchers.iter().enumerate() {
         if m.locate(locator, false, maps.matcher(i)).is_some() {
             // no window known: no descriptor (finishing then locates from the text)
@@ -3331,7 +3336,8 @@ pub(crate) fn decide_tokenized(
 /// its best window as the word positions of the first and last matched
 /// words. Decided from the index positions with no text; turned into text
 /// offsets by [`SearchResult::finish_windows`](crate::SearchResult::finish_windows). [`WordWindow::NONE`]: no
-/// word-level descriptor (a cross-line pair: located from its two lines).
+/// word-level descriptor (a match across two lines: located from both; a line that matches by
+/// itself has its own window, also when it may go on in the next line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WordWindow {
     pub matcher: u32,

@@ -2711,6 +2711,39 @@ fn cross_line_boundary_lines_follow_every_change() {
     }
 }
 
+/// Issue #106 item 4: two books' lines on the same positions (per-book updates before their
+/// repack), in every split of the lines over two segments: each line's next line is its own
+/// book's. (A far line in a third segment: an index of one segment is a repacked one.)
+#[test]
+fn cross_line_finds_the_next_line_among_shared_positions() {
+    let text = format!("{XB} {XF} {XA}");
+    let twin = |id: u64, position: u64, book: u64| LineDoc { position, ..xline(id, book, &text, false) };
+    let lines = [twin(110, 10, 1), twin(210, 10, 2), twin(111, 11, 1), twin(211, 11, 2)];
+    let both = SearchOptions {
+        proximity: Some(ProximitySpec::Ordered { gaps: vec![0] }),
+        cross_line: true,
+        ..ftslib_query_syntax::opts_plain(&format!("{XA} {XB}"))
+    };
+    let second = SearchOptions { books: Some(vec![2]), ..both.clone() };
+    for split in 0..1u32 << lines.len() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = LineIndex::create_sample(dir.path(), IndexOptions::default()).unwrap();
+        cross_edit(&index, &[], &[twin(500, 500, 3)]);
+        for segment in 0..2 {
+            let part: Vec<LineDoc> =
+                lines.iter().enumerate().filter(|(i, _)| split >> i & 1 == segment).map(|(_, l)| l.clone()).collect();
+            if !part.is_empty() {
+                cross_edit(&index, &[], &part);
+            }
+        }
+        for (o, want) in [(&both, vec![(110, Some(111)), (210, Some(211))]), (&second, vec![(210, Some(211))])] {
+            let mut got: Vec<_> = index.search_options(o).unwrap().hits.iter().map(|h| (h.line_id, h.next_line_id)).collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "split {split:04b}");
+        }
+    }
+}
+
 /// A search with a peer attached reads a position per boundary line, the
 /// same number whatever the size of the library: each segment's positions
 /// are read once, and again only when its deletes change.

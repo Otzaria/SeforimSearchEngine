@@ -182,7 +182,8 @@ pub unsafe extern "C" fn se_docs_writer_add_batch(writer: *mut DocWriter, batch:
 }
 
 /// Deletes every document matching the query tree `query_json` (see
-/// `se_docs_search`); `{"type":"all"}` deletes everything. 0 / -1.
+/// `se_docs_search`); `{"type":"all"}` deletes everything. A delete applies to
+/// the documents added before it, never to later ones. 0 / -1.
 ///
 /// # Safety
 /// As `se_docs_writer_add`.
@@ -191,11 +192,7 @@ pub unsafe extern "C" fn se_docs_writer_delete(writer: *mut DocWriter, query_jso
     guard(-1, || {
         let writer = writer.as_mut().ok_or("null writer")?;
         let query: DocQuery = in_value(query_json, query_len)?;
-        match query {
-            DocQuery::All => writer.delete_all(),
-            query => writer.delete(&query),
-        }
-        .map_err(err)?;
+        writer.delete(&query).map_err(err)?;
         Ok(0)
     })
 }
@@ -5585,7 +5582,7 @@ pub unsafe extern "C" fn se_index_set_rules(index: *const LineIndex, json: *cons
 /// "scope_key"?,"no_cross"?,"values"?:{"<field>": value}}`; a value is a
 /// string for a text or facet field (a facet as `/a/b`) and an array of
 /// numbers for a u64 field. Lines are checked whole before any is queued
-/// (an unknown field or a wrong value type adds none). Returns the number of
+/// (an unknown field, a wrong value type or a facet without its `/` adds none). Returns the number of
 /// lines queued, -1 on error.
 ///
 /// # Safety
@@ -5620,7 +5617,8 @@ pub unsafe extern "C" fn se_writer_add_lines_values(writer: *mut LineWriter, jso
                         if let Some(f) = w.extra_field(&name, ExtraKind::Text).ok().flatten() {
                             (f, ExtraValue::Text(s))
                         } else if let Some(f) = w.extra_field(&name, ExtraKind::Facet).ok().flatten() {
-                            (f, ExtraValue::Facet(s))
+                            let path = tantivy::schema::Facet::from_text(&s);
+                            (f, ExtraValue::Facet(path.map_err(|_| fail(format!("{name}: a facet is a path like /a/b")))?))
                         } else {
                             return Err(fail(format!("{name} is not a text or facet column of the schema")));
                         }

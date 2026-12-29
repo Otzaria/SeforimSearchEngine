@@ -89,6 +89,40 @@ fn a_negative_quoted_phrase_drops_only_the_phrase() {
     }
 }
 
+/// Issue #106 item 2: a negative quoted phrase is literal: word options (the search's or the
+/// word's own) and alternatives do not widen it, in the line or in the section.
+#[test]
+fn a_negative_quoted_phrase_takes_no_word_options() {
+    let docs = [
+        line(1, "תורה משה קבל"),
+        line(2, "תורה ומשה קבל"),
+        line(3, "תורה משה שקבל"),
+        line(4, "תורה אהרן קבל"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let index = build(dir.path(), true, &docs);
+    let q = |search: &str, word: &str| {
+        format!(
+            r#"{{"terms":[{{"text":"תורה"}},{{"text":"משה","exclude":true,"phrase":1{word}}},{{"text":"קבל","exclude":true,"phrase":1}}]{search}}}"#
+        )
+    };
+    // (no scope key: every line is a section of its own)
+    for scope in [
+        "",
+        r#","exclude":{"same_section":true}"#,
+        r#","exclude":{"same_section":true,"same_section_adjacent":true}"#,
+    ] {
+        for (search, word) in [
+            ("", ""),
+            (r#","grammar_prefixes":true"#, ""),
+            ("", r#","grammar_prefixes":true"#),
+            ("", r#","alternatives":["אהרן"]"#),
+        ] {
+            assert_eq!(ids(&index, &q(&format!("{search}{scope}"), word)), vec![2, 3, 4], "{search}{word}{scope}");
+        }
+    }
+}
+
 /// Item 24: a word's `max_expanded_terms` reaches its alternatives; a word
 /// alternative's own value wins.
 #[test]

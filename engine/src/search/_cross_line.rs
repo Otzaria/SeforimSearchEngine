@@ -38,7 +38,8 @@
 //!    `0..s` on `L` and `s..` on `L + 1`; in any order every slot (or
 //!    `min`) on either line with a slot on each. A line whose next line is
 //!    not its next doc (a deleted next doc, a segment's last doc, lines of
-//!    one book in several segments) is a boundary line: its next line is
+//!    one book in several segments, two books on the same positions until a
+//!    repack) is a boundary line: its book's next line is
 //!    found by position and its pair decided the same way. A streamed
 //!    search keeps the docsets from chunk to chunk.
 //! 3. Line checks: `L + 1` alive in the same book, no flag on either line,
@@ -244,7 +245,7 @@ pub(crate) struct CrossColumns {
     /// Each way of matching's state, kept from one chunk of a streamed
     /// search to the next ([`Way`]).
     ways: Vec<Option<Way>>,
-    /// The lines whose next line is not their segment's next doc
+    /// The lines whose next line may be another than their segment's next doc
     /// ([`boundary_lines`]), found at the first pass that needs them.
     boundary: Option<Boundary>,
 }
@@ -934,19 +935,29 @@ fn slots_on(
     }
 }
 
-/// Per segment, its boundary docs: the alive docs whose next doc is not alive
-/// at the next position (a deleted next doc, a gap, a position shared with
-/// another line, the segment's last doc). They depend on no query, only on
+/// Per segment, its boundary docs ([`SegmentBoundary`]). They depend on no query, only on
 /// the segment and its deletes, so each segment is read once and kept until
 /// its deletes change ([`LineIndex::release_memory`] drops all). Not found by
 /// bisection: live lines of two books may share a position until a per-book
 /// update's repack (`crate::index::merge_updates`), which would hide a gap.
-/// Memory: 4 bytes per boundary doc.
 #[derive(Default)]
 pub(crate) struct BoundaryDocs {
-    kept: PerSegment<Vec<DocId>>,
+    kept: PerSegment<SegmentBoundary>,
     /// Positions read to find and place boundary lines (for the tests).
     pub(crate) reads: AtomicU64,
+}
+
+/// The alive docs of a segment whose next doc is not their book's next line.
+#[derive(Default)]
+struct SegmentBoundary {
+    /// The next doc is not alive at the next position (a deleted next doc, a gap, a position
+    /// shared with another line, the segment's last doc), or it is another book's there and the
+    /// book's own line shares that position further on. Ascending.
+    docs: Vec<DocId>,
+    /// The next doc is another book's line at the next position, and this segment holds no line
+    /// of the doc's book there: the book ends, or goes on at a shared position of another
+    /// segment. (position, doc), ascending.
+    book_ends: Vec<(u64, DocId)>,
 }
 
 impl BoundaryDocs {
@@ -958,30 +969,45 @@ impl BoundaryDocs {
         self.reads.fetch_add(reads, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The boundary docs of `searcher`'s `segment`, ascending.
-    fn of(&self, searcher: &Searcher, segment: &SegmentReader, position: &Column<u64>, cancel: Option<&CancelToken>) -> Result<Arc<Vec<DocId>>> {
+    /// The boundary docs of `searcher`'s `segment`.
+    fn of(&self, searcher: &Searcher, segment: &SegmentReader, columns: &LineColumns, cancel: Option<&CancelToken>) -> Result<Arc<SegmentBoundary>> {
         self.kept.get_or_read(searcher, segment, segment.delete_opstamp(), || {
             let max_doc = segment.max_doc();
             let alive = segment.alive_bitset();
-            let mut docs = Vec::new();
-            // the position of the doc before, when alive
-            let mut before: Option<u64> = None;
+            let is_alive = |d: DocId| alive.is_none_or(|a| a.is_alive(d));
+            let position = |d: DocId| columns.position.first(d).unwrap_or(0);
+            let book = |d: DocId| columns.book_id.first(d).unwrap_or(0);
+            let mut out = SegmentBoundary::default();
+            // the doc before, when alive: its position and book
+            let mut before: Option<(u64, u64)> = None;
             for d in 0..max_doc {
                 if d % 65_536 == 0 {
                     check(cancel)?;
                 }
-                let p = alive.is_none_or(|a| a.is_alive(d)).then(|| position.first(d).unwrap_or(0));
-                if before.is_some_and(|b| p != Some(b + 1)) {
-                    docs.push(d - 1);
+                let here = is_alive(d).then(|| (position(d), book(d)));
+                match (before, here) {
+                    (None, _) => {}
+                    (Some((p, own)), Some((next, other))) if next == p + 1 => {
+                        if own != other {
+                            let mut shared = (d + 1..max_doc).take_while(|&e| position(e) == next);
+                            if shared.any(|e| is_alive(e) && book(e) == own) {
+                                out.docs.push(d - 1);
+                            } else {
+                                out.book_ends.push((p, d - 1));
+                            }
+                        }
+                    }
+                    (Some(_), _) => out.docs.push(d - 1),
                 }
-                before = p;
+                before = here;
             }
             if before.is_some() {
-                docs.push(max_doc - 1);
+                out.docs.push(max_doc - 1);
             }
             self.count(u64::from(max_doc));
-            docs.shrink_to_fit();
-            Ok(docs)
+            out.docs.shrink_to_fit();
+            out.book_ends.shrink_to_fit();
+            Ok(out)
         })
     }
 }
@@ -992,8 +1018,10 @@ type Boundary = Vec<(u64, u32, DocId)>;
 
 /// This search's boundary lines ([`BoundaryDocs`]). Every segment is sorted
 /// by position (the sort role is required: `crate::index::lines::line_fields`),
-/// so on one segment a line's next line can only be its next doc, unless that
+/// and an index merged to one segment is repacked (no two lines share a position),
+/// so there a line's next line can only be its next doc, unless that
 /// doc is deleted (an update's old copy): only lines before a deleted doc.
+/// On several segments a book's end counts only where another segment has positions.
 fn boundary_lines(pass: &Pass<'_, '_>) -> Result<Boundary> {
     let segments = pass.searcher.segment_readers();
     let one = segments.len() == 1;
@@ -1003,25 +1031,43 @@ fn boundary_lines(pass: &Pass<'_, '_>) -> Result<Boundary> {
             continue;
         }
         let position = &pass.columns[ord].position;
-        let docs = pass.ix.boundary.of(pass.searcher, segment, position, pass.input.cancel)?;
+        let kept = pass.ix.boundary.of(pass.searcher, segment, &pass.columns[ord], pass.input.cancel)?;
         let before_deleted = |d: DocId| d + 1 < segment.max_doc() && segment.is_deleted(d + 1);
         lines.extend(
-            docs.iter().filter(|&&d| !one || before_deleted(d)).map(|&d| (position.first(d).unwrap_or(0), ord as u32, d)),
+            kept.docs.iter().filter(|&&d| !one || before_deleted(d)).map(|&d| (position.first(d).unwrap_or(0), ord as u32, d)),
         );
+        // the book ends whose next position lies in another segment's positions
+        let ends = &kept.book_ends;
+        let mut within: Vec<(usize, usize)> = (pass.columns.iter().enumerate())
+            .filter(|&(other, _)| other != ord)
+            .map(|(_, c)| {
+                let (first, last) = (c.position.min_value(), c.position.max_value());
+                (ends.partition_point(|e| e.0 + 1 < first), ends.partition_point(|e| e.0 < last))
+            })
+            .collect();
+        within.sort_unstable();
+        let mut done = 0;
+        for (from, to) in within {
+            lines.extend(ends[from.max(done).min(to)..to].iter().map(|&(p, d)| (p, ord as u32, d)));
+            done = done.max(to);
+        }
     }
     pass.ix.boundary.count(lines.len() as u64);
     lines.sort_unstable();
     Ok(lines)
 }
 
-/// The alive line at `position` (segment, doc), other than `not`.
-fn line_at(pass: &Pass<'_, '_>, position: u64, not: (u32, DocId)) -> Option<(u32, DocId)> {
+/// The alive line of `book` at the position after `left`'s, `position`
+/// (two books' lines may share it until a repack).
+fn next_line_of(pass: &Pass<'_, '_>, book: u64, position: u64, left: (u32, DocId)) -> Option<(u32, DocId)> {
     for (ord, segment) in pass.searcher.segment_readers().iter().enumerate() {
-        let column = &pass.columns[ord].position;
+        let columns = &pass.columns[ord];
         let max_doc = segment.max_doc();
-        let mut d = first_at_or_after(column, 0, max_doc, position);
-        while d < max_doc && column.first(d) == Some(position) {
-            if !segment.is_deleted(d) && (ord as u32, d) != not {
+        // (in its own segment it comes after it)
+        let from = if ord as u32 == left.0 { left.1 } else { 0 };
+        let mut d = first_at_or_after(&columns.position, from, max_doc, position);
+        while d < max_doc && columns.position.first(d) == Some(position) {
+            if !segment.is_deleted(d) && columns.book_id.first(d) == Some(book) {
                 return Some((ord as u32, d));
             }
             d += 1;
@@ -1031,7 +1077,7 @@ fn line_at(pass: &Pass<'_, '_>, position: u64, not: (u32, DocId)) -> Option<(u32
 }
 
 /// The pairs of this pass whose `L` is a boundary line ([`Boundary`]): its
-/// next line found by position in any segment, the line checks, every slot
+/// book's next line found by position in any segment, the line checks, every slot
 /// read at the two lines from fresh unions (docs asked in ascending order
 /// per segment), then the way's rule.
 fn boundary_pairs(pass: &Pass<'_, '_>, boundary: &Boundary, terms: &[SlotTerms], shape: Shape) -> Result<Vec<Pair>> {
@@ -1047,7 +1093,7 @@ fn boundary_pairs(pass: &Pass<'_, '_>, boundary: &Boundary, terms: &[SlotTerms],
         if pass.input.books.is_some_and(|b| !b.admits(book, p)) {
             continue;
         }
-        let Some(right) = line_at(pass, p + 1, (ord, doc)) else { continue };
+        let Some(right) = next_line_of(pass, book, p + 1, (ord, doc)) else { continue };
         let pair = Pair { position: p, left: (ord, doc), right };
         // before any postings are read for it
         if line_checks(&pair, pass.columns, pass.input) {
