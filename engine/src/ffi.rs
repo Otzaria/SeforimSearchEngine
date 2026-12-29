@@ -251,7 +251,7 @@ pub unsafe extern "C" fn se_docs_writer_close(writer: *mut DocWriter) {
     }
 }
 
-/// Runs a query tree and returns EVERY match (no cap), in index order
+/// Runs a query tree and returns EVERY match (no cap; `leave_out` rules aside), in index order
 /// (segment, then document: the sort key's order inside a segment) or in the
 /// request's `order`.
 ///
@@ -268,8 +268,14 @@ pub unsafe extern "C" fn se_docs_writer_close(writer: *mut DocWriter) {
 /// "value"}], "scores": bool}`: the columns, the terms whose positions are
 /// read per match, and whether scores are computed. `"order": [step]`: the
 /// order the matches come in, most important step first (ENGINE-REFERENCE.md,
-/// "The order of a documents search"); inside a step a query may also be
-/// `covered {field, values, count}` (all the document's own words are among the values).
+/// "The order of a documents search"); inside a step, or a flag beside `order` or `leave_out`, a query may also be
+/// `covered {field, values, count}` (all the document's own words are among the values) or
+/// `in_order {field, words}` (those it has of the words stand there in this order).
+/// `"leave_out": [{"group": [step], "by": [step], "against": query, "unless": query}]`: rules,
+/// one after the other, that leave out a match when another of its group comes before it
+/// (ENGINE-REFERENCE.md, "Leaving matches out"). `"queries": [{"name", "query"}]`: queries that
+/// stand once there and as `named {name}` wherever a query stands, in the search's own too
+/// (built there at every use, so names within names multiply).
 ///
 /// `cancel` (may be null, from `se_cancel_token_new`): cancelling it stops the
 /// search, which then returns null with a cancelled error.

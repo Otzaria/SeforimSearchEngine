@@ -147,7 +147,7 @@ namespace KitveiHakodesh.Search
                 NativeMethods.se_docs_writer_open(_handle, (ulong)heapBytes, (uint)threads)));
         }
 
-        /// <summary>Runs a query tree and returns EVERY match (no cap), in index order (segment, then
+        /// <summary>Runs a query tree and returns EVERY match (no cap; <c>leave_out</c> rules aside), in index order (segment, then
         /// document: the sort key's order inside a segment) or in the request's <c>order</c>. Query nodes, by <c>"type"</c>: all;
         /// term {field, value}; terms {field, values}; prefix {field, value}; wildcard {field, pattern};
         /// regex {field, pattern}; fuzzy {field, value, distance, transposition, prefix, max_expansions,
@@ -159,11 +159,18 @@ namespace KitveiHakodesh.Search
         /// "scores": bool}</c> (presence and flags: see <see cref="DocumentMatches.Presence"/> and
         /// <see cref="DocumentMatches.Flags"/>); <c>"order": [step]</c> (not with scores) = the order the
         /// matches come in, most important step first. A step, by <c>"by"</c>: first_of {queries};
-        /// column {field, descending}; words {field, sets: [{values, wanted}]}; closeness {field, words};
-        /// each with an optional <c>"when"</c> query (the rows the step tells apart). In a step a term /
+        /// column {field, descending}; words {field, sets: [{values, wanted, when}]}
+        /// (a row not matching a set's optional when counts as holding it in full); closeness {field, words};
+        /// each with an optional <c>"when"</c> query (the rows the step tells apart). In a step, or a flag beside order or leave_out, a term /
         /// terms / range query also reads a fast number field that is not indexed, and covered {field,
-        /// values, count} matches a document whose own words are all among the values. Details:
-        /// ENGINE-REFERENCE.md, "The order of a documents search". Cancelling <paramref name="ct"/> stops the search
+        /// values, count} matches a document whose own words are all among the values, in_order {field, words}
+        /// one where those it has of the words stand in this order (one with none of them matches too). <c>"leave_out": [{"group": [step], "by":
+        /// [step], "against": query, "unless": query}]</c> (not with scores) = rules, one after the other, that
+        /// leave out a match when another of its group (against: only one matching this) comes before it,
+        /// never one matching unless. <c>"queries": [{"name", "query"}]</c> =
+        /// queries that stand once there and as named {name} wherever a query stands: in the search's own, in flags,
+        /// steps and rules, and in a later entry of the list (the search's own query is built with a copy at every use, so
+        /// names within names multiply). Details: ENGINE-REFERENCE.md, "The order of a documents search". Cancelling <paramref name="ct"/> stops the search
         /// (checked per segment and every 4096 docs) with <see cref="OperationCanceledException"/>.</summary>
         public DocumentMatches Search(string queryJson, string? requestJson = null, CancellationToken ct = default)
         {

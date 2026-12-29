@@ -57,7 +57,9 @@ this section only describes how the engine implements it.
   `{"text","tokens":[{"text","position"}]}` when the host tokenizes itself.
 - Queries are a tree (`DocQuery`): `all`, `term`, `terms`, `prefix`, `wildcard`
   (`*`, `?`, `\` escape), `regex`, `fuzzy`, `range`, `bool` (`must` / `should` /
-  `must_not`), `const`, `boost`. A text value is one dictionary term. `fuzzy`
+  `must_not`), `const`, `boost`, `named` (a query the search's request gives once, below). `terms` of up to 16
+  values is a union of term queries, which an intersection skips through, of more a tantivy `TermSetQuery` (one
+  score for a match either way). A text value is one dictionary term. `fuzzy`
   takes optional `max_expansions` (ONE cap over all segments, 0 = uncapped; a delete refuses it) and
   `expansion_rank` (`edits`: fewest edits, shortest, bytes; or
   `relative_similarity`: Lucene's `1 - edits / min(chars)` order, ties by bytes,
@@ -105,37 +107,77 @@ the wire documents and indexes them through the same path (test
 
 The host sends the order, the engine carries it out: request key `order`, a list of steps, the most
 important first (ABI 100, `engine/src/index/documents.rs`, module `order`). Rows equal in every step
-stay in index order. Every match comes back; not together with `scores`.
+stay in index order. Every match comes back, but those the `leave_out` rules take out (below); not together with `scores`.
 
 - `{"by":"first_of","queries":[query, ...]}`: by the first of the queries a row matches, rows matching
   none last (one query: its matches first).
 - `{"by":"column","field":f,"descending":bool}`: by a fast field's first value (number, text or bytes);
   rows without one last, either way.
-- `{"by":"words","field":f,"sets":[{"values":[word, ...],"wanted":n}, ...]}`: rows holding more of the
+- `{"by":"words","field":f,"sets":[{"values":[word, ...],"wanted":n,"when":query}, ...]}`: rows holding more of the
   sets first; a set counts its words' occurrences up to `wanted` (default 1; more needs positions in the field).
+  A set's optional `when`: the set is asked only of the rows matching it, any other row counts as holding all
+  `wanted`. So two readings of a query with different numbers of words, each reading's sets under its own `when` in one
+  step, are compared by how many words a row lacks in its own reading.
 - `{"by":"closeness","field":f,"words":[word, ...]}`: more of the different words found first, then the
   found ones in the order given, then the smallest distance from the first to the last of them (words standing at one position:
   distance 0). The field needs positions.
 - Any step takes `"when": query`: it tells apart only the rows matching it. Every other row is in the
   step equal to a row with nothing to show there (none of the queries, no value, none of the words): last. So a rule that depends on which reading of a query found a row is one step per reading.
 
-A query inside a step is a query tree as above, asked of the found rows alone. There `term`, `terms`
-and `range` on a fast number field read its column (it need not be indexed), and one node more exists:
-`{"type":"covered","field":f,"values":[word, ...],"count":c}`, a document whose own different words
-in `f` are all among the values (`c` = the fast u64 field of how many it has).
+A query asked in several places stands once in the request key `queries`,
+`[{"name":n,"query":query}, ...]`, and as `{"type":"named","name":n}` wherever a query stands: in the search's own
+query, in `flags`, in steps, sets and rules, and in later entries of the list (an entry names only earlier ones, so none holds itself).
+A name unknown or given twice is refused; so is any `named` in a delete query, which has no request. It also works without
+`order` and `leave_out`. The steps and rules plan it once and test it once per row; a use in the search's own query, or in
+`flags` without `order` and `leave_out`, is a tantivy query and scorer of its own: names within names multiply there.
 
-How it works: the terms of the search and of all steps are split into groups no query tells apart, and each
-group's postings (`TermLists`) are opened once per segment, through `SharedTermLists`. The search reads them
-in ordinary tantivy boolean queries; the steps ask the same lists by row (`DocUnion::holds` / `term_freq` /
-positions), one cursor per group for all steps, and stop at the first answer. A row's numbers are packed into one
+`flags` beside `order` or `leave_out` are steps of one query each, outside the order: read for the kept rows with the
+order's own steps, not at all when a rule or the order has the same step. So a flag may then be any query a step may ask,
+and its bit takes room in the row's key.
+
+A query inside a step is a query tree as above, asked of the found rows alone. There `term`, `terms`
+and `range` on a fast number field read its column (it need not be indexed), and two nodes more exist:
+`{"type":"covered","field":f,"values":[word, ...],"count":c}`, a document whose own different words
+in `f` are all among the values (`c` = the fast u64 field of how many it has); and
+`{"type":"in_order","field":f,"words":[word, ...]}`, a document in which those of the words it has stand in the
+order given (a word given twice must stand there twice). A document with none of the words matches. The field needs positions.
+
+How it works: the search runs as it does without an order. The steps then ask the found rows alone, each segment's in
+index order. Each different set of words the steps ask has its postings (`TermLists`) opened once per segment, when a row
+first asks it and only from the segment's first match to its last (`TermLists::open_within`), and one cursor for all steps
+(`DocUnion::holds` / `term_freq` / positions); a step stops at the first answer. A row's numbers are packed into one
 fixed-width key, and the rows are sorted by it once. Not tantivy's `TopDocs` / `TopNComputer`: they pick
 the best n of many and reserve room for 2n, here every row is kept. Equal prefix, wildcard, regex, fuzzy and range
 queries, of the steps and of the search, have one weight (a pattern's dictionary walk runs once per segment)
-and the steps one scorer, made when a row first asks it. Lists only the steps ask are opened only in a segment
-with a match. Work: the search as without an order, then per row the steps asked (closeness: the words'
+and the steps one scorer (one more when both a `leave_out` rule and the order's own steps ask it), made when a row first asks it.
+Such a scorer opens its lists over the whole segment, not only where the matches are, and each scorer anew. A named query
+is tested once per row (once more in the kept rows when both a rule and the order's own steps ask it, unless a rule has it
+as a `first_of` step of its own: then its answer is taken from the key); a query written
+out in several places is tested in each. The steps are checked and planned before the search, from the request and the schema,
+so a wrong one is refused also when nothing is found (only the room of a row's key, 2048 bits, depends on what is found). Then no
+step reads anything, nor makes the weight of a query of its own (a capped or ranked fuzzy one walks the dictionary for it). Work: the search as without an order, then per row the steps asked (closeness: the words'
 positions in the row times the words), then sorting the rows; a text or bytes column over several
-segments also reads the rows' values. Tests: `units/index/documents.rs` (module `ordered`, against the rules worked out from the
-documents), `documents_order_work.rs` (lists opened).
+segments also reads the rows' values (all found when a rule asks the column, else of the kept ones). Tests: `units/index/documents.rs` (module `ordered`, against the rules worked out from the
+documents), `documents_order_work.rs` (lists opened, postings read).
+
+#### Leaving matches out
+
+Request key `leave_out`, a list of rules of the same steps and queries, with `order` or without it:
+`{"group":[step, ...],"by":[step, ...],"against":query,"unless":query}`. A match is left out when another match
+of its group (equal in all `group` steps; no step: all matches) comes strictly before it by the `by` steps.
+`against` (optional): only matches it matches put others out. `unless` (optional): matches it matches are never
+left out, but do put others out. The rules apply one after the other, each to the matches kept so far; then the
+kept ones are ordered, and only for them columns, positions, presence and flags are read. Not with `scores`.
+
+To compare matches of two readings of a query in one step, join the readings in its query:
+`first_of [or(and(TYPED, in_order A), and(not TYPED, in_order B))]`. Two steps with `when` tell the readings apart.
+
+How it works: every different step of the rules and the order (`against` and `unless` too, as steps of one
+query) has its own bits in the row's one key and is read once per row: the rules' for every match found, the others for the
+kept ones. A rule looks at its steps' bits: one pass finds each group's first match (a hash map from the group's
+bits to a row number), one holds every match against it. Work: the matches times the rules, no sort; a
+group may span segments. tantivy has no field collapsing: its `top_hits` under `terms` / `composite` buckets returns field values
+and no addresses, and groups by columns alone.
 
 ### The line index on the host's schema
 
@@ -4448,7 +4490,7 @@ covers one-letter cores at the cap's cut); README "Differences from FtsLib" name
 `SE_ABI_VERSION` (`engine/src/ffi.rs`): what each version changed, newest first (moved here from the
 constant's comment). Add the new version's line here with every bump.
 
-- 100: documents search request key `order` (steps `first_of`, `column`, `words`, `closeness`, each with an optional `when`; query node `covered` inside a step): the matches come in that order; Dart `DocumentsIndex.search(order:)`, C# in the request JSON
+- 100: documents search request key `order` (steps `first_of`, `column`, `words`, `closeness`, each with an optional `when`; query nodes `covered` and `in_order` inside a step or a flag beside them): the matches come in that order; request key `leave_out` (rules of the same steps): matches another of their group comes before are left out; request key `queries` with the query node `named`: a query given once and named where it is asked; Dart `DocumentsIndex.search(queries:, order:, leaveOut:)`, C# in the request JSON
 - 99: the regex words of a search in one book, found from the book: se_book_regex_open / _wanted / _add_texts / _request / _free (Dart `BookRegex`; no C# wrapper: the C# package has no regex word); request fields `regex_terms` (beside a word's `regex`; `terms` in a low-level `regex` group), `regex_terms_stamp` and `one_book` (the scope is one book for the regex rules: a book with its notes book); `max_hits` does not cut a line regex in one book; combined search option `semantic.ranking_books` (`{primary, era, category}`: the books whose lines get the ranking's metadata bonuses; Dart / C# `RankingBooks`); `need_texts` can name the semantic side's lines too, asked for after the full-text ones, when the identical-text key is read from the texts; `scan_threads` of se_sss_open is no longer read (one scan runs on one thread), and the `scanThreads` parameters are gone: Dart `SemanticEngine.open`, `AsyncSemanticEngine.open`, `SeforimLibrary.openSemantic`, C# `SemanticEngine.Open`
 - 98: combined search result field `semantic_skipped` (with `semantic_available` false: the semantic side was not asked, so nothing is wrong with it; C# `SemanticSkipped`, Dart `semanticSkipped`); the semantic lines carry the library index's section and `columns.line_hash`, as the full-text ones; SeforimSemanticSearch b4a4aea
 - 97: a saved matcher: se_search_save_matcher (a finished search's matcher as bytes, with a format version of their own) and se_highlighter_open / _highlight / _take_new_terms / _close (the texts located with no index; C# `SearchSession.SaveMatcher` + `Highlighter`, Dart `SearchSession.saveMatcher` + `Highlighter`); error kind 8 (saved matcher unreadable); se_search_window_words (each hit's window and its words from one read of its positions; C# `GetWindowWords`, Dart `windowWords`); a packed snippet's header has an eighth value, window_term_count, and those term ids after the marks (C# `Snippet.WindowTerms`, Dart `Snippet.windowTerms`); among equally tight windows (in words) the one with the typed words in query order, then of typed words only, then the earliest; se_writer_merge_and_close and se_index_build_fm_sidecar take a cancel token as their last argument (null = none); se_sss_window_passages (the passage of a semantic hit's window: the notes placed and the line cut by the set's own recipe, points kept; C# `WindowPassages`, Dart `windowPassages`)

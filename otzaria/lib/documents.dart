@@ -108,7 +108,7 @@ final class DocumentsIndex implements Finalizable {
   DocumentsWriter writer({int heapBytes = 50000000, int threads = 1}) =>
       DocumentsWriter._(_n.checkPtr(_n.docsWriterOpen(_h, heapBytes, threads)));
 
-  /// Runs the query tree [query] and returns EVERY match (no cap), in index
+  /// Runs the query tree [query] and returns EVERY match (no cap; [leaveOut] aside), in index
   /// order (segment, then document: the sort key's order inside a segment).
   ///
   /// Nodes, by `"type"`: `all`; `term {field, value}`; `terms {field,
@@ -127,12 +127,22 @@ final class DocumentsIndex implements Finalizable {
   /// [scores] = compute scores; [order] (not with [scores]) = the order the
   /// matches come in instead, most important step first. A step, by `"by"`:
   /// `first_of {queries}`; `column {field, descending}`; `words {field, sets:
-  /// [{values, wanted}]}`; `closeness {field, words}`; each with an optional
-  /// `when` query (the rows the step tells apart). In a step a `term` / `terms`
+  /// [{values, wanted, when}]}` (a row not matching a set's optional `when`
+  /// counts as holding it in full); `closeness {field, words}`; each with an optional
+  /// `when` query (the rows the step tells apart). In a step, or a flag beside
+  /// [order] or [leaveOut], a `term` / `terms`
   /// / `range` query also reads a fast number field that is not indexed, and
   /// `covered {field, values, count}` matches a document whose own words are
-  /// all among the values (ENGINE-REFERENCE.md, "The order of a documents
-  /// search"). Cancelling [cancel] stops the search (checked
+  /// all among the values, `in_order {field, words}` one where those it has of
+  /// the words stand in this order (one with none of them matches too). [leaveOut] (not with [scores]) = rules
+  /// `{group: [step], by: [step], against: query, unless: query}`, one after
+  /// the other, that leave out a match when another of its group (`against`:
+  /// only one matching this) comes before it, never one matching `unless`
+  /// (ENGINE-REFERENCE.md, "The order of a documents search"). [queries] =
+  /// queries given once and used by name, as `named {name}`, wherever a query
+  /// stands: in [query], [flags], steps and rules, and in a later one of the
+  /// list ([query] is built with a copy at every use, so names within names
+  /// multiply). Cancelling [cancel] stops the search (checked
   /// per segment and every 4096 docs) with a [SearchCancelledException].
   /// Free the result with
   /// [DocumentMatches.free].
@@ -143,7 +153,9 @@ final class DocumentsIndex implements Finalizable {
     List<({String field, Object value})> presence = const [],
     List<Map<String, Object?>> flags = const [],
     bool scores = false,
+    List<({String name, Map<String, Object?> query})> queries = const [],
     List<Map<String, Object?>>? order,
+    List<Map<String, Object?>> leaveOut = const [],
     SearchCancelToken? cancel,
   }) {
     final request = jsonEncode({
@@ -156,7 +168,12 @@ final class DocumentsIndex implements Finalizable {
       ],
       'flags': flags,
       'scores': scores,
+      if (queries.isNotEmpty)
+        'queries': [
+          for (final q in queries) {'name': q.name, 'query': q.query}
+        ],
       if (order != null) 'order': order,
+      if (leaveOut.isNotEmpty) 'leave_out': leaveOut,
     });
     return using((a) {
       final (q, ql) = utf8Native(jsonEncode(query), a);

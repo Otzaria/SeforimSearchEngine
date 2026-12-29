@@ -107,6 +107,21 @@ void main() {
     ]);
     expect(m.numbers(0).values, [2, 3, 1]);
     m.free();
+    m = index.search({'type': 'all'}, fast: ['id'], leaveOut: [
+      {
+        'by': [
+          {'by': 'column', 'field': 'id', 'descending': true}
+        ],
+        'unless': {'type': 'term', 'field': 'words', 'value': 'x'},
+      }
+    ]);
+    expect(m.numbers(0).values, [2, 3]);
+    m.free();
+    m = index.search({'type': 'named', 'name': 'x'}, fast: ['id'], queries: [
+      (name: 'x', query: {'type': 'term', 'field': 'words', 'value': 'x'})
+    ]);
+    expect(m.numbers(0).values, [2]);
+    m.free();
 
     expect(index.terms('words', ''), [('x', 1), ('y', 2)]);
     expect(index.terms('words', '', limit: 1), [('x', 1)]);

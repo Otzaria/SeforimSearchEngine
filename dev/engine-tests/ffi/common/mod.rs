@@ -495,6 +495,12 @@ pub fn docs_round_trip(msgpack: bool) {
         assert_eq!(se_docs_matches_numbers(m, 0, counts.as_mut_ptr(), ids.as_mut_ptr()), 0);
         assert_eq!(ids, [2, 3, 1]);
         se_docs_matches_free(m);
+        let request = enc(msgpack, &json!({"leave_out":[{"by":[{"by":"first_of","queries":[
+            {"type":"in_order","field":"words","words":["y","y"]}]}],"unless":{"type":"term","field":"id","value":1}}]}));
+        let m = se_docs_search(index, all.as_ptr(), all.len(), request.as_ptr(), request.len(), ptr::null());
+        assert!(!m.is_null(), "{:?}", CStr::from_ptr(se_last_error()));
+        assert_eq!(se_docs_matches_count(m), 2); // ids 1 and 2 have one y, not two; 1 stays all the same
+        se_docs_matches_free(m);
 
         let terms = take(msgpack, se_docs_terms(index, b"words".as_ptr(), 5, b"".as_ptr(), 0, 0));
         assert_eq!(terms, json!([["x", 1], ["y", 2]]));

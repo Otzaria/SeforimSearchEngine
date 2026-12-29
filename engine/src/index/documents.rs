@@ -197,33 +197,54 @@ mod batch {
 /// Every step gives a row a number (larger = first), and a row's numbers are packed, most
 /// important step first, into one key the rows are sorted by.
 ///
-/// The words of the search and of its steps are read from the same lists: the distinct terms of
-/// all of them are split into groups no query tells apart, and each group's postings are opened
-/// once per segment (tantivy's `TermLists`), read by the search through one cursor and by the
-/// steps through another (`DocUnion`). Any other query (a prefix, a pattern, a fuzzy word, a range)
-/// has one weight, however often it is asked.
+/// The search runs as without an order. Its steps ask only the rows it found, each segment's in
+/// ascending order: a word set's postings (tantivy's `TermLists`) are opened when a row first asks
+/// it, from the segment's first found row to its last, once for all steps. A prefix, a pattern, a
+/// fuzzy word or a range has one weight for the search and the steps, however often it is asked. A
+/// named query ([`NamedQuery`]) is planned once, and tested once per row.
+///
+/// Rows can be left out first ([`LeaveOut`]). All steps, of the rules and of the order, have their
+/// place in the one key: those the rules ask are read for every row found, the others for the rows
+/// kept, and none twice. A request's flags are steps of one query each, outside the order.
 pub mod order {
-    use std::collections::BTreeMap;
+    use std::borrow::Cow;
+    use std::cell::OnceCell;
+    use std::ops::Range;
     use std::sync::{Arc, OnceLock};
 
+    use rustc_hash::FxHashMap;
     use serde::{Deserialize, Serialize};
     use tantivy::columnar::{Cardinality, Column, ColumnType, MonotonicallyMappableToU64};
     use tantivy::postings::Postings;
-    use tantivy::query::{
-        BooleanQuery, ConstScorer, DocUnion, EmptyScorer, EnableScoring, Explanation, Query, Scorer, SharedTermLists,
-        TermLists, Weight,
-    };
+    use tantivy::query::{DocUnion, EmptyScorer, EnableScoring, Explanation, Query, Scorer, TermLists, Weight};
     use tantivy::schema::{Field, IndexRecordOption};
-    use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
+    use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term, TERMINATED};
 
-    use super::{bad, batch_terms, DocIndex, DocQuery};
+    use super::{bad, batch_terms, place_named, DocIndex, DocQuery, NamedQuery};
     use crate::index::schema::{FieldSpec, FieldType};
     use crate::search::order::smallest_range;
     use crate::search::searcher::CancelToken;
-    use crate::{Error, Result};
+    use crate::Result;
+
+    /// A rule that leaves rows out: a row goes when another of its group comes strictly before it.
+    /// Rules apply one after the other, each to the rows kept so far.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct LeaveOut {
+        /// Rows equal in all these steps are a group (none: all rows are one).
+        #[serde(default)]
+        pub group: Vec<OrderStep>,
+        /// The order within the group.
+        pub by: Vec<OrderStep>,
+        /// Only rows this query matches put others out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub against: Option<DocQuery>,
+        /// Rows this query matches are never left out (they do put others out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unless: Option<DocQuery>,
+    }
 
     /// One step of an order. Rows a step leaves equal go by the next one, at last by index order.
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct OrderStep {
         #[serde(flatten)]
         pub by: OrderBy,
@@ -233,7 +254,7 @@ pub mod order {
         pub when: Option<DocQuery>,
     }
 
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "by", rename_all = "snake_case")]
     pub enum OrderBy {
         /// By the first of the queries a row matches; rows matching none last.
@@ -252,132 +273,95 @@ pub mod order {
         Closeness { field: String, words: Vec<String> },
     }
 
-    /// Words that count as one: `wanted` occurrences of any of them count, no more.
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    /// Words that count as one: `wanted` occurrences of any of them count, no more. With `when`, only
+    /// for the rows that query matches; every other row counts as holding all `wanted`.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct WordSet {
         pub values: Vec<String>,
         #[serde(default = "one")]
         pub wanted: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub when: Option<DocQuery>,
     }
 
     fn one() -> u32 {
         1
     }
 
-    /// What one search and its steps ask for, gathered while their queries are built: term sets
-    /// ("any of these terms"), and the other queries, equal ones once.
-    pub(super) struct Asked<'a> {
+    /// The queries of a search and its steps that are no terms (a prefix, a pattern, a fuzzy word, a
+    /// range), equal ones once: a weight walks the dictionary once per segment for all who ask.
+    pub(super) struct Others<'a> {
         index: &'a DocIndex,
-        searcher: &'a tantivy::Searcher,
-        sets: Vec<(Vec<Term>, IndexRecordOption)>,
-        lists: Arc<OnceLock<Lists>>,
-        others: Vec<(DocQuery, Arc<dyn Weight>)>,
+        queries: Vec<(DocQuery, SharedQuery)>,
     }
 
-    impl<'a> Asked<'a> {
-        pub(super) fn new(index: &'a DocIndex, searcher: &'a tantivy::Searcher) -> Asked<'a> {
-            Asked { index, searcher, sets: Vec::new(), lists: Arc::default(), others: Vec::new() }
+    impl<'a> Others<'a> {
+        pub(super) fn new(index: &'a DocIndex) -> Others<'a> {
+            Others { index, queries: Vec::new() }
         }
 
-        /// The place of a query that is no term set in `others`.
-        fn other(&mut self, query: &DocQuery) -> Result<usize> {
-            if let Some(place) = self.others.iter().position(|(q, _)| q == query) {
+        fn place(&mut self, query: &DocQuery) -> Result<usize> {
+            if let Some(place) = self.queries.iter().position(|(q, _)| q == query) {
                 return Ok(place);
             }
-            let weight = self.index.build_query(query)?.weight(EnableScoring::disabled_from_searcher(self.searcher))?;
-            self.others.push((query.clone(), weight.into()));
-            Ok(self.others.len() - 1)
+            let shared = SharedQuery { query: self.index.build_query(query)?.into(), weight: Arc::default() };
+            self.queries.push((query.clone(), shared));
+            Ok(self.queries.len() - 1)
         }
 
-        /// Such a query, on the weight its equals share.
-        pub(super) fn other_query(&mut self, query: &DocQuery) -> Result<Box<dyn Query>> {
-            let place = self.other(query)?;
-            Ok(Box::new(SharedQuery(self.others[place].1.clone())))
-        }
-
-        fn add(&mut self, terms: Vec<Term>, option: IndexRecordOption) -> usize {
-            self.sets.push((terms, option));
-            self.sets.len() - 1
-        }
-
-        /// The query of the documents holding any of `terms`.
-        pub(super) fn query(&mut self, terms: Vec<Term>) -> Box<dyn Query> {
-            let set = self.add(terms, IndexRecordOption::Basic);
-            Box::new(ListsQuery { lists: self.lists.clone(), of: Of::Set(set) })
-        }
-
-        /// Groups the terms that are in the same sets. No set is added after.
-        fn group(&self) {
-            let mut sets_of: BTreeMap<&Term, Vec<usize>> = BTreeMap::new();
-            for (set, (terms, _)) in self.sets.iter().enumerate() {
-                for term in terms {
-                    let sets = sets_of.entry(term).or_default();
-                    if sets.last() != Some(&set) {
-                        sets.push(set);
-                    }
-                }
-            }
-            let mut together: BTreeMap<(Field, Vec<usize>), Vec<Term>> = BTreeMap::new();
-            for (term, sets) in sets_of {
-                together.entry((term.field(), sets)).or_default().push(term.clone());
-            }
-            let mut groups_of = vec![Vec::new(); self.sets.len()];
-            let groups = together.into_iter().enumerate().map(|(group, ((field, sets), terms))| {
-                sets.iter().for_each(|&set| groups_of[set].push(group));
-                let option = sets.iter().map(|&set| self.sets[set].1).max().unwrap_or_default();
-                Group { field, terms, option, shared: SharedTermLists::default() }
-            });
-            let groups = groups.collect();
-            let _ = self.lists.set(Lists { groups, groups_of });
+        /// The query on the weight its equals share.
+        pub(super) fn query(&mut self, query: &DocQuery) -> Result<Box<dyn Query>> {
+            let place = self.place(query)?;
+            Ok(Box::new(self.queries[place].1.clone()))
         }
     }
 
-    /// Terms of one field that are in the same sets.
-    struct Group {
+    /// Terms of one field, any of which will do (sorted, each once).
+    struct TermSet {
         field: Field,
         terms: Vec<Term>,
         option: IndexRecordOption,
-        shared: SharedTermLists,
     }
 
-    impl Group {
-        /// Its lists in the segment: those still held, else opened.
-        fn open(&self, segment: &SegmentReader) -> tantivy::Result<Arc<TermLists>> {
-            let opened = self.shared.get_or_open(segment.segment_id(), || -> tantivy::Result<_> {
-                let inverted = segment.inverted_index(self.field)?;
-                let mut infos = Vec::with_capacity(self.terms.len());
-                for term in &self.terms {
-                    infos.extend(inverted.get_term_info(term)?);
-                }
-                Ok(Some(vec![TermLists::open(&inverted, &infos, self.option, segment.max_doc())?]))
-            })?;
-            Ok(opened.into_iter().flatten().next().expect("one group's lists"))
+    impl TermSet {
+        /// Its lists in the segment, for a reader of `docs` alone.
+        fn open(&self, segment: &SegmentReader, docs: Range<DocId>) -> tantivy::Result<TermLists> {
+            let inverted = segment.inverted_index(self.field)?;
+            let mut infos = Vec::with_capacity(self.terms.len());
+            for term in &self.terms {
+                infos.extend(inverted.get_term_info(term)?);
+            }
+            Ok(TermLists::open_within(&inverted, &infos, self.option, segment.max_doc(), docs)?)
         }
     }
 
-    struct Lists {
-        groups: Vec<Group>,
-        /// Per term set, the groups it is made of.
-        groups_of: Vec<Vec<usize>>,
+    /// A query whose weight is made once, by the first who asks (a capped fuzzy query's walks the
+    /// dictionary for it).
+    #[derive(Clone)]
+    struct SharedQuery {
+        query: Arc<dyn Query>,
+        weight: Arc<OnceLock<SharedWeight>>,
     }
 
-    /// A query on a weight made already.
     #[derive(Clone)]
-    struct SharedQuery(Arc<dyn Weight>);
+    struct SharedWeight(Arc<dyn Weight>);
 
     impl std::fmt::Debug for SharedQuery {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("SharedQuery")
+            std::fmt::Debug::fmt(&self.query, f)
         }
     }
 
     impl Query for SharedQuery {
-        fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-            Ok(Box::new(self.clone()))
+        fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+            if self.weight.get().is_none() {
+                let _ = self.weight.set(SharedWeight(self.query.weight(scoring)?.into()));
+            }
+            Ok(Box::new(self.weight.get().expect("set above").clone()))
         }
     }
 
-    impl Weight for SharedQuery {
+    impl Weight for SharedWeight {
         fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
             self.0.scorer(segment, boost)
         }
@@ -387,77 +371,19 @@ pub mod order {
         }
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum Of {
-        Set(usize),
-        Group(usize),
-    }
-
-    /// The documents holding a term of a set, read from the search's lists.
-    #[derive(Clone)]
-    struct ListsQuery {
-        lists: Arc<OnceLock<Lists>>,
-        of: Of,
-    }
-
-    impl std::fmt::Debug for ListsQuery {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("ListsQuery").field("of", &self.of).finish_non_exhaustive()
-        }
-    }
-
-    fn lists_of(lists: &OnceLock<Lists>) -> &Lists {
-        lists.get().expect("the term sets are grouped before the search")
-    }
-
-    impl Query for ListsQuery {
-        fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-            let group = match self.of {
-                Of::Group(group) => group,
-                Of::Set(set) => match lists_of(&self.lists).groups_of[set][..] {
-                    [group] => group,
-                    ref groups => {
-                        let of = |&group: &usize| -> Box<dyn Query> {
-                            Box::new(ListsQuery { lists: self.lists.clone(), of: Of::Group(group) })
-                        };
-                        return BooleanQuery::union(groups.iter().map(of).collect()).weight(scoring);
-                    }
-                },
-            };
-            Ok(Box::new(ListsWeight { lists: self.lists.clone(), group }))
-        }
-    }
-
-    struct ListsWeight {
-        lists: Arc<OnceLock<Lists>>,
-        group: usize,
-    }
-
-    impl Weight for ListsWeight {
-        fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-            let lists = lists_of(&self.lists).groups[self.group].open(segment)?;
-            if lists.docs() == 0 {
-                return Ok(Box::new(EmptyScorer));
-            }
-            Ok(Box::new(ConstScorer::new(DocUnion::scanning(lists), boost)))
-        }
-
-        fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-            let found = self.scorer(segment, 1.0)?.seek(doc) == doc;
-            Ok(Explanation::new("ListsQuery", f32::from(u8::from(found))))
-        }
-    }
-
     /// A query asked of one row at a time, answered with as little reading as it takes: the words
-    /// from the search's lists, a fast number field from its column. (tantivy's own boolean scorer
-    /// looks for its next match, and holds a cursor per clause; a step asks only of the rows
-    /// found, and one cursor per group serves all steps.)
+    /// from their lists, a fast number field from its column. (tantivy's own boolean scorer looks for
+    /// its next match, and holds a cursor per clause; a step asks only of the rows found, and one
+    /// cursor per word set serves all steps.)
     enum Test {
         All,
         /// It holds a term of the set.
         Words(usize),
         Column { column: usize, values: Values },
         Covered { sets: Vec<usize>, count: usize },
+        InOrder(PlacedWords),
+        /// One of [`Plan::named`], asked once per row and read.
+        Named(usize),
         /// Any other query: tantivy's scorer.
         Other(usize),
         Bool { must: Vec<Test>, should: Vec<Test>, must_not: Vec<Test> },
@@ -478,19 +404,46 @@ pub mod order {
         }
     }
 
+    /// `sets`: each different word's term set; `words`: the words as given, by their place there.
+    struct PlacedWords {
+        sets: Vec<usize>,
+        words: Vec<usize>,
+    }
+
+    /// A [`WordSet`], by its term set.
+    struct CountedSet {
+        set: usize,
+        wanted: u32,
+        when: Option<Test>,
+    }
+
+    /// The most a row can hold of the sets.
+    fn all_wanted(sets: &[CountedSet]) -> u64 {
+        sets.iter().map(|set| u64::from(set.wanted)).sum()
+    }
+
     struct Step {
         when: Option<Test>,
         by: By,
+        /// A rule asks it: it is read for every row found.
+        ruled: bool,
+    }
+
+    /// A [`LeaveOut`], by the places of its steps in [`Plan::steps`]. `against` and `unless` are
+    /// steps of one query.
+    struct Rule {
+        group: Vec<usize>,
+        by: Vec<usize>,
+        against: Option<usize>,
+        unless: Option<usize>,
     }
 
     enum By {
         FirstOf(Vec<Test>),
         Number { column: usize, descending: bool },
         Text { column: usize, descending: bool },
-        /// (term set, wanted)
-        Words(Vec<(usize, u32)>),
-        /// `sets`: each different word's term set; `words`: the words as given, by their place there.
-        Closeness { sets: Vec<usize>, words: Vec<usize> },
+        Words(Vec<CountedSet>),
+        Closeness(PlacedWords),
     }
 
     /// The bits that hold the numbers up to `max`.
@@ -503,16 +456,30 @@ pub mod order {
 
     /// An order made ready for one search.
     pub(super) struct Plan {
+        /// The order's, then those the rules and the flags alone ask; equal ones once.
         steps: Vec<Step>,
-        lists: Arc<OnceLock<Lists>>,
+        /// How many are the order's.
+        ordering: usize,
+        rules: Vec<Rule>,
+        /// Each of the request's flags, as a step of one query.
+        flags: Vec<usize>,
+        /// The request's named queries, by their place there (None: no step asks it).
+        named: Vec<Option<Test>>,
+        sets: Vec<TermSet>,
         numbers: Vec<(String, ColumnType)>,
         texts: Vec<(String, ColumnType)>,
-        others: Vec<(DocQuery, Arc<dyn Weight>)>,
+        others: Vec<SharedQuery>,
     }
 
     struct Planner<'a> {
         index: &'a DocIndex,
-        asked: Asked<'a>,
+        others: Others<'a>,
+        /// The term sets, equal ones once: each one's place, and the most that is asked of it.
+        sets: FxHashMap<(Field, Vec<Term>), (usize, IndexRecordOption)>,
+        steps: Vec<(Cow<'a, OrderStep>, Step)>,
+        queries: &'a [NamedQuery],
+        /// The tests of `queries`, made when they are first asked.
+        named: Vec<Option<Test>>,
         numbers: Vec<(String, ColumnType)>,
         texts: Vec<(String, ColumnType)>,
     }
@@ -535,7 +502,7 @@ pub mod order {
         })
     }
 
-    impl Planner<'_> {
+    impl<'a> Planner<'a> {
         /// The place of a fast number field's column (None: not such a field).
         fn number(&mut self, name: &str) -> Result<Option<(usize, FieldType)>> {
             let (_, spec) = self.index.schema.field(name)?;
@@ -543,12 +510,27 @@ pub mod order {
             Ok(column_type.map(|t| (place_of(&mut self.numbers, name, t), spec.field_type)))
         }
 
-        fn words(&mut self, name: &str, words: &[String], option: IndexRecordOption) -> Result<usize> {
+        /// The text field `name`, for reading its words with `option`.
+        fn text(&self, name: &str, option: IndexRecordOption) -> Result<Field> {
             let field = self.index.text(name)?;
             if option != IndexRecordOption::Basic && !self.index.schema.field(name)?.1.positions {
                 return bad(format!("field '{name}' has no positions"));
             }
-            Ok(self.asked.add(words.iter().map(|w| Term::from_field_text(field, w)).collect(), option))
+            Ok(field)
+        }
+
+        /// The place of a term set.
+        fn set(&mut self, field: Field, mut terms: Vec<Term>, option: IndexRecordOption) -> usize {
+            terms.sort_unstable();
+            terms.dedup();
+            let next = self.sets.len();
+            let (place, most) = self.sets.entry((field, terms)).or_insert((next, option));
+            *most = option.max(*most);
+            *place
+        }
+
+        fn word(&mut self, field: Field, word: &str, option: IndexRecordOption) -> usize {
+            self.set(field, vec![Term::from_field_text(field, word)], option)
         }
 
         /// A value as its column holds it, in the values' order.
@@ -578,7 +560,7 @@ pub mod order {
                 }
                 let (field, spec) = this.index.searchable(name)?;
                 let terms = values.iter().map(|v| this.index.term(field, spec, v)).collect::<Result<Vec<_>>>()?;
-                Ok(Test::Words(this.asked.add(terms, IndexRecordOption::Basic)))
+                Ok(Test::Words(this.set(field, terms, IndexRecordOption::Basic)))
             };
             Ok(match query {
                 DocQuery::All => Test::All,
@@ -592,23 +574,33 @@ pub mod order {
                         };
                         Test::Column { column, values: Values::Within(bound(min, 0)?, bound(max, u64::MAX)?) }
                     }
-                    None => Test::Other(self.asked.other(query)?),
+                    None => Test::Other(self.others.place(query)?),
                 },
                 DocQuery::Covered { field, values, count } => {
                     let Some((count, FieldType::U64)) = self.number(count)? else {
                         return bad(format!("field '{count}' is not a fast u64 field"));
                     };
-                    let mut values = values.clone();
+                    let field = self.text(field, IndexRecordOption::Basic)?;
+                    let mut values: Vec<&String> = values.iter().collect();
                     values.sort_unstable();
                     values.dedup();
-                    let sets = values.iter().map(|w| self.words(field, std::slice::from_ref(w), IndexRecordOption::Basic));
-                    Test::Covered { sets: sets.collect::<Result<_>>()?, count }
+                    let sets = values.into_iter().map(|w| self.word(field, w, IndexRecordOption::Basic));
+                    Test::Covered { sets: sets.collect(), count }
                 }
+                DocQuery::InOrder { field, words } => Test::InOrder(self.placed_words(field, words)?),
                 DocQuery::Bool { must, should, must_not } => {
                     Test::Bool { must: self.tests(must)?, should: self.tests(should)?, must_not: self.tests(must_not)? }
                 }
                 DocQuery::Const { query, .. } | DocQuery::Boost { query, .. } => self.test(query)?,
-                _ => Test::Other(self.asked.other(query)?),
+                DocQuery::Named { name } => {
+                    let queries = self.queries;
+                    let place = place_named(queries, name)?;
+                    if self.named[place].is_none() {
+                        self.named[place] = Some(self.test(&queries[place].query)?);
+                    }
+                    Test::Named(place)
+                }
+                _ => Test::Other(self.others.place(query)?),
             })
         }
 
@@ -632,62 +624,110 @@ pub mod order {
                 }
                 OrderBy::Words { field, sets } => {
                     let mut counted = Vec::with_capacity(sets.len());
-                    for WordSet { values, wanted } in sets {
+                    for WordSet { values, wanted, when } in sets {
                         let option = match wanted {
                             0 | 1 => IndexRecordOption::Basic,
                             _ => IndexRecordOption::WithFreqs,
                         };
-                        counted.push((self.words(field, values, option)?, *wanted));
+                        let when = when.as_ref().map(|q| self.test(q)).transpose()?;
+                        let field = self.text(field, option)?;
+                        let terms = values.iter().map(|w| Term::from_field_text(field, w)).collect();
+                        counted.push(CountedSet { set: self.set(field, terms, option), wanted: *wanted, when });
                     }
                     By::Words(counted)
                 }
-                OrderBy::Closeness { field, words } => {
-                    let mut different: Vec<&String> = Vec::new();
-                    let mut places = Vec::with_capacity(words.len());
-                    for word in words {
-                        places.push(different.iter().position(|w| *w == word).unwrap_or_else(|| {
-                            different.push(word);
-                            different.len() - 1
-                        }));
-                    }
-                    let option = IndexRecordOption::WithFreqsAndPositions;
-                    let sets = different.into_iter().map(|w| self.words(field, std::slice::from_ref(w), option));
-                    By::Closeness { sets: sets.collect::<Result<_>>()?, words: places }
-                }
+                OrderBy::Closeness { field, words } => By::Closeness(self.placed_words(field, words)?),
             };
-            Ok(Step { when, by })
+            Ok(Step { when, by, ruled: false })
+        }
+
+        fn placed_words(&mut self, field: &str, words: &[String]) -> Result<PlacedWords> {
+            let mut different: Vec<&String> = Vec::new();
+            let mut places = Vec::with_capacity(words.len());
+            for word in words {
+                places.push(different.iter().position(|w| *w == word).unwrap_or_else(|| {
+                    different.push(word);
+                    different.len() - 1
+                }));
+            }
+            let option = IndexRecordOption::WithFreqsAndPositions;
+            let field = self.text(field, option)?;
+            let sets = different.into_iter().map(|w| self.word(field, w, option));
+            Ok(PlacedWords { sets: sets.collect(), words: places })
+        }
+
+        /// The place of a step in `steps`, added when no equal one is there.
+        fn place(&mut self, asked: Cow<'a, OrderStep>) -> Result<usize> {
+            if let Some(place) = self.steps.iter().position(|(step, _)| *step == asked) {
+                return Ok(place);
+            }
+            let step = self.step(&asked)?;
+            self.steps.push((asked, step));
+            Ok(self.steps.len() - 1)
+        }
+
+        /// The place of a step a rule asks.
+        fn ruled(&mut self, asked: Cow<'a, OrderStep>) -> Result<usize> {
+            let place = self.place(asked)?;
+            self.steps[place].1.ruled = true;
+            Ok(place)
+        }
+
+        /// The step that tells the rows matching `query` from the others, by one bit.
+        fn step_of(query: &DocQuery) -> Cow<'a, OrderStep> {
+            Cow::Owned(OrderStep { by: OrderBy::FirstOf { queries: vec![query.clone()] }, when: None })
+        }
+
+        fn rule(&mut self, rule: &'a LeaveOut) -> Result<Rule> {
+            let mut query = |query: &Option<DocQuery>| -> Result<Option<usize>> {
+                query.as_ref().map(|q| self.ruled(Self::step_of(q))).transpose()
+            };
+            let (against, unless) = (query(&rule.against)?, query(&rule.unless)?);
+            let group = rule.group.iter().map(|step| self.ruled(Cow::Borrowed(step))).collect::<Result<_>>()?;
+            let by = rule.by.iter().map(|step| self.ruled(Cow::Borrowed(step))).collect::<Result<_>>()?;
+            Ok(Rule { group, by, against, unless })
         }
     }
 
     impl Plan {
-        /// `asked`: what the search's own query asks, already built.
-        pub(super) fn new(asked: Asked<'_>, steps: &[OrderStep]) -> Result<Plan> {
-            let mut planner = Planner { index: asked.index, asked, numbers: Vec::new(), texts: Vec::new() };
-            let steps = steps.iter().map(|step| planner.step(step)).collect::<Result<_>>()?;
-            let Planner { asked, numbers, texts, .. } = planner;
-            asked.group();
-            Ok(Plan { steps, lists: asked.lists, numbers, texts, others: asked.others })
-        }
-
-        /// The lists the search has open in the segment, to hold until the rows are ordered: the
-        /// steps read the same ones. Opens none.
-        pub(super) fn open_lists(&self, segment: &SegmentReader) -> Result<Vec<Arc<TermLists>>> {
-            let mut open = Vec::new();
-            for group in &lists_of(&self.lists).groups {
-                let held = group.shared.get_or_open(segment.segment_id(), || Ok::<_, Error>(None))?;
-                open.extend(held.into_iter().flatten());
+        /// Checks and places what the steps ask; nothing is read from the index for it. `others`: with
+        /// those of the search's own query. `queries`: the request's.
+        pub(super) fn new<'a>(
+            others: Others<'a>,
+            queries: &'a [NamedQuery],
+            order: &'a [OrderStep],
+            rules: &'a [LeaveOut],
+            flags: &[DocQuery],
+        ) -> Result<Plan> {
+            let (steps, numbers, texts) = (Vec::new(), Vec::new(), Vec::new());
+            let named = queries.iter().map(|_| None).collect();
+            let sets = FxHashMap::default();
+            let mut planner = Planner { index: others.index, others, sets, steps, queries, named, numbers, texts };
+            for step in order {
+                planner.place(Cow::Borrowed(step))?;
             }
-            Ok(open)
+            let ordering = planner.steps.len();
+            let rules = rules.iter().map(|rule| planner.rule(rule)).collect::<Result<_>>()?;
+            let flags = flags.iter().map(|q| planner.place(Planner::step_of(q))).collect::<Result<_>>()?;
+            let Planner { others, sets, steps, named, numbers, texts, .. } = planner;
+            let steps = steps.into_iter().map(|(_, step)| step).collect();
+            let mut sets: Vec<_> = sets.into_iter().collect();
+            sets.sort_unstable_by_key(|(_, (place, _))| *place);
+            let sets = sets.into_iter().map(|((field, terms), (_, option))| TermSet { field, terms, option }).collect();
+            let others = others.queries.into_iter().map(|(_, query)| query).collect();
+            Ok(Plan { steps, ordering, rules, flags, named, sets, numbers, texts, others })
         }
 
-        /// The rows `found` (per segment, ascending) in the asked order, each by its number in
-        /// index order.
+        /// Takes the rows the rules leave out from those `found` (per segment, ascending), and
+        /// gives the others in the asked order, each by its number in index order; and their flags,
+        /// in index order, as [`Matches::flags`].
         pub(super) fn ordered(
             &self,
-            segments: &[SegmentReader],
-            found: &[Vec<DocId>],
+            searcher: &Searcher,
+            found: &mut [Vec<DocId>],
             cancel: Option<&CancelToken>,
-        ) -> Result<Vec<usize>> {
+        ) -> Result<(Vec<usize>, Vec<u64>)> {
+            let segments = searcher.segment_readers();
             let numbers = |segment: &SegmentReader| -> Result<Vec<Option<Column<u64>>>> {
                 let open = |(name, column_type): &(String, ColumnType)| {
                     let column = segment.fast_fields().u64_lenient_for_type(Some(&[*column_type]), name)?;
@@ -696,7 +736,12 @@ pub mod order {
                 self.numbers.iter().map(open).collect()
             };
             let numbers = segments.iter().map(numbers).collect::<Result<Vec<_>>>()?;
-            let texts = self.texts.iter().map(|text| ranks(text, segments, found, cancel)).collect::<Result<Vec<_>>>()?;
+            // no rank is above its column's
+            let last_ranks = self.texts.iter().map(|text| match segments {
+                [segment] => Ok(text_column(text, segment)?.map_or(0, |column| column.num_terms() as u64)),
+                _ => Ok(found.iter().map(|docs| docs.len() as u64).sum()),
+            });
+            let last_ranks = last_ranks.collect::<Result<Vec<u64>>>()?;
             let number_bounds: Vec<(u64, u64)> = (0..self.numbers.len())
                 .map(|column| {
                     let columns = numbers.iter().filter_map(|segment| segment[column].as_ref());
@@ -706,40 +751,56 @@ pub mod order {
                 .collect();
             let bounds = |by: &By| match by {
                 By::Number { column, .. } => number_bounds[*column],
-                By::Text { column, .. } => (0, texts[*column].last),
+                By::Text { column, .. } => (0, last_ranks[*column]),
                 _ => (0, 0),
             };
-            let steps: Vec<(&Step, (u64, u64))> = self.steps.iter().map(|step| (step, bounds(&step.by))).collect();
-            let width = |(step, (min, max)): &(&Step, (u64, u64))| match &step.by {
-                By::FirstOf(tests) => bits(tests.len() as u64),
-                By::Number { .. } | By::Text { .. } => 1 + bits(max.saturating_sub(*min)),
-                By::Words(sets) => bits(sets.iter().map(|(_, wanted)| u64::from(*wanted)).sum()),
-                By::Closeness { sets, .. } => bits(sets.len() as u64) + 1 + SPAN_BITS,
-            };
-            let rows = Rows { plan: self, steps: &steps, numbers: &numbers, texts: &texts };
-            match steps.iter().map(width).sum::<u32>().div_ceil(64) {
+            let mut steps = Vec::with_capacity(self.steps.len());
+            let mut end = 0;
+            for step in &self.steps {
+                let (min, max) = bounds(&step.by);
+                let start = end;
+                end += match &step.by {
+                    By::FirstOf(tests) => bits(tests.len() as u64),
+                    By::Number { .. } | By::Text { .. } => 1 + bits(max.saturating_sub(min)),
+                    By::Words(sets) => bits(all_wanted(sets)),
+                    By::Closeness(words) => bits(words.sets.len() as u64) + 1 + SPAN_BITS,
+                };
+                steps.push(PlacedStep { step, min, max, bits: start..end });
+            }
+            let unopened = |_: &SegmentReader| self.sets.iter().map(|_| OnceCell::new()).collect();
+            let opened = segments.iter().map(unopened).collect();
+            let texts = vec![Ranks::new(); self.texts.len()];
+            let rows = Rows { plan: self, searcher, steps, numbers, texts, opened };
+            match end.div_ceil(64) {
                 0 | 1 => rows.ordered::<1>(segments, found, cancel),
                 2 => rows.ordered::<2>(segments, found, cancel),
                 3 | 4 => rows.ordered::<4>(segments, found, cancel),
                 5..=8 => rows.ordered::<8>(segments, found, cancel),
-                9..=32 => rows.ordered::<32>(segments, found, cancel),
-                _ => bad("an order's steps take more than 2048 bits a row"),
+                9..=16 => rows.ordered::<16>(segments, found, cancel),
+                17..=32 => rows.ordered::<32>(segments, found, cancel),
+                _ => bad("the steps of an order, its rules and the flags take more than 2048 bits a row"),
             }
         }
     }
 
-    /// A text or bytes column's values as numbers in the values' order.
-    struct Ranks {
-        /// Per segment, per row found.
-        of: Vec<Vec<Option<u64>>>,
-        /// No rank is above it.
-        last: u64,
+    /// A text or bytes column's values as numbers in the values' order, per segment, per row.
+    type Ranks = Vec<Vec<Option<u64>>>;
+
+    fn text_column(
+        (name, kind): &(String, ColumnType),
+        segment: &SegmentReader,
+    ) -> Result<Option<tantivy::columnar::BytesColumn>> {
+        let fast = segment.fast_fields();
+        Ok(match kind {
+            ColumnType::Str => fast.str(name)?.map(Into::into),
+            _ => fast.bytes(name)?,
+        })
     }
 
     /// In one segment a value's place in its dictionary; over several, its place among the
     /// different values of the rows found (only those are read).
     fn ranks(
-        (name, kind): &(String, ColumnType),
+        text: &(String, ColumnType),
         segments: &[SegmentReader],
         found: &[Vec<DocId>],
         cancel: Option<&CancelToken>,
@@ -748,11 +809,7 @@ pub mod order {
         let mut columns = Vec::with_capacity(segments.len());
         for (segment, docs) in segments.iter().zip(found) {
             CancelToken::check(cancel)?;
-            let fast = segment.fast_fields();
-            let column: Option<tantivy::columnar::BytesColumn> = match kind {
-                ColumnType::Str => fast.str(name)?.map(Into::into),
-                _ => fast.bytes(name)?,
-            };
+            let column = text_column(text, segment)?;
             let mut ords = vec![None; docs.len()];
             if let Some(column) = &column {
                 column.ords().first_vals(docs, &mut ords);
@@ -760,8 +817,8 @@ pub mod order {
             of.push(ords);
             columns.push(column);
         }
-        if let [column] = &columns[..] {
-            return Ok(Ranks { of, last: column.as_ref().map_or(0, |c| c.num_terms() as u64) });
+        if segments.len() == 1 {
+            return Ok(of);
         }
         let mut read: Vec<(Vec<u64>, Vec<Vec<u8>>)> = Vec::with_capacity(columns.len());
         for (ords, column) in of.iter().zip(&columns) {
@@ -788,68 +845,221 @@ pub mod order {
                 *ord = ranks[different.partition_point(|o| *o < *ord)];
             }
         }
-        Ok(Ranks { of, last: all.len() as u64 })
+        Ok(of)
     }
 
     /// Rows whose columns are read at a time (and between two looks at the cancel token).
     const BLOCK: usize = 4096;
 
+    /// A step, with the least and greatest value of its column and its bits in a row's key.
+    struct PlacedStep<'a> {
+        step: &'a Step,
+        min: u64,
+        max: u64,
+        bits: Range<u32>,
+    }
+
     struct Rows<'a> {
         plan: &'a Plan,
-        /// Each with the least and greatest value of its column.
-        steps: &'a [(&'a Step, (u64, u64))],
-        numbers: &'a [Vec<Option<Column<u64>>>],
-        texts: &'a [Ranks],
+        searcher: &'a Searcher,
+        steps: Vec<PlacedStep<'a>>,
+        /// Per segment, per column.
+        numbers: Vec<Vec<Option<Column<u64>>>>,
+        /// Per text column; empty until a step read asks it.
+        texts: Vec<Ranks>,
+        /// Per segment, each term set's lists, opened by the first row that asks them.
+        opened: Vec<Vec<OnceCell<Arc<TermLists>>>>,
+    }
+
+    /// Takes the rows not `kept` out.
+    fn retain<T>(rows: &mut Vec<T>, kept: &[bool]) {
+        let mut kept = kept.iter();
+        rows.retain(|_| kept.next() == Some(&true));
+    }
+
+    /// Whether `bit` of a row's key is set.
+    fn is_set<const N: usize>(key: &[u64; N], bit: u32) -> bool {
+        key[(bit / 64) as usize] >> (63 - bit % 64) & 1 == 1
     }
 
     impl Rows<'_> {
         /// By keys of `N` words.
         fn ordered<const N: usize>(
-            &self,
+            mut self,
+            segments: &[SegmentReader],
+            found: &mut [Vec<DocId>],
+            cancel: Option<&CancelToken>,
+        ) -> Result<(Vec<usize>, Vec<u64>)> {
+            // (key: the larger, the earlier; the row's number is set at the end)
+            let mut rows = vec![([0u64; N], 0usize); found.iter().map(Vec::len).sum()];
+            if !self.plan.rules.is_empty() {
+                self.read(true, segments, found, &mut rows, cancel)?;
+                let kept = self.kept(&rows, cancel)?;
+                retain(&mut rows, &kept);
+                let mut rest = &kept[..];
+                for (ord, docs) in found.iter_mut().enumerate() {
+                    let (kept, after) = rest.split_at(docs.len());
+                    rest = after;
+                    retain(docs, kept);
+                    self.texts.iter_mut().filter(|text| !text.is_empty()).for_each(|text| retain(&mut text[ord], kept));
+                }
+            }
+            self.read(false, segments, found, &mut rows, cancel)?;
+            let words = self.plan.flags.len().div_ceil(64);
+            let mut flags = vec![0u64; rows.len() * words];
+            for (row, (key, _)) in rows.iter().enumerate() {
+                for (flag, &step) in self.plan.flags.iter().enumerate() {
+                    let bit = is_set(key, self.steps[step].bits.start);
+                    flags[row * words + flag / 64] |= u64::from(bit) << (flag % 64);
+                }
+            }
+            let order: [u64; N] = self.mask(0..self.plan.ordering);
+            for (row, (key, number)) in rows.iter_mut().enumerate() {
+                *key = std::array::from_fn(|word| !key[word] & order[word]);
+                *number = row;
+            }
+            CancelToken::check(cancel)?;
+            rows.sort_unstable();
+            // (from a borrow: collected in place, the numbers would keep the keys' memory)
+            Ok((rows.iter().map(|&(_, row)| row).collect(), flags))
+        }
+
+        /// The named queries a step of the rules is made of alone, each with its bit in a row's key:
+        /// the answer.
+        fn answered(&self) -> Vec<(usize, u32)> {
+            let ruled = self.steps.iter().filter(|s| s.step.ruled && s.step.when.is_none());
+            let named = ruled.filter_map(|s| match &s.step.by {
+                By::FirstOf(tests) => match tests[..] {
+                    [Test::Named(place)] => Some((place, s.bits.start)),
+                    _ => None,
+                },
+                _ => None,
+            });
+            named.collect()
+        }
+
+        /// Puts the steps the rules ask (`ruled`), or, after them, the others, in the rows' keys.
+        fn read<const N: usize>(
+            &mut self,
+            ruled: bool,
             segments: &[SegmentReader],
             found: &[Vec<DocId>],
+            rows: &mut [([u64; N], usize)],
             cancel: Option<&CancelToken>,
-        ) -> Result<Vec<usize>> {
-            let mut rows: Vec<([u64; N], usize)> = Vec::with_capacity(found.iter().map(Vec::len).sum());
-            for (ord, (segment, docs)) in segments.iter().zip(found).enumerate() {
-                if docs.is_empty() {
-                    continue;
+        ) -> Result<()> {
+            let steps: Vec<&PlacedStep<'_>> = self.steps.iter().filter(|s| s.step.ruled == ruled).collect();
+            if steps.is_empty() {
+                return Ok(());
+            }
+            for step in &steps {
+                if let By::Text { column, .. } = step.step.by {
+                    if self.texts[column].is_empty() {
+                        self.texts[column] = ranks(&self.plan.texts[column], segments, found, cancel)?;
+                    }
                 }
-                let mut reader = RowReader::new(self, ord, segment)?;
+            }
+            let answered = if ruled { Vec::new() } else { self.answered() };
+            let mut rows = rows.iter_mut();
+            for (ord, (segment, docs)) in segments.iter().zip(found).enumerate() {
+                let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
+                    continue;
+                };
+                let mut reader = RowReader::new(self, ord, segment, first..last + 1);
                 for (block, docs) in docs.chunks(BLOCK).enumerate() {
                     CancelToken::check(cancel)?;
-                    reader.read_columns(docs);
-                    for (at, &doc) in docs.iter().enumerate() {
+                    reader.block = docs;
+                    reader.values.iter_mut().for_each(Vec::clear);
+                    for (at, (&doc, (key, _))) in docs.iter().zip(&mut rows).enumerate() {
                         reader.doc = doc;
                         reader.at = at;
-                        let text = |column: usize| self.texts[column].of[ord][block * BLOCK + at];
-                        rows.push((reader.key(self.steps, text), rows.len()));
+                        for &(named, bit) in &answered {
+                            reader.answers[named] = (doc, is_set(key, bit));
+                        }
+                        let text = |column: usize| self.texts[column][ord][block * BLOCK + at];
+                        for step in &steps {
+                            reader.put(step, text, &mut Key { words: &mut *key, end: step.bits.start });
+                        }
                     }
                     if let Some(error) = reader.error.take() {
                         return Err(error.into());
                     }
                 }
             }
-            CancelToken::check(cancel)?;
-            rows.sort_unstable();
-            Ok(rows.into_iter().map(|(_, row)| row).collect())
+            Ok(())
+        }
+
+        /// The bits of the steps at `places`.
+        fn mask<const N: usize>(&self, places: impl IntoIterator<Item = usize>) -> [u64; N] {
+            let mut mask = [0; N];
+            for bit in places.into_iter().flat_map(|place| self.steps[place].bits.clone()) {
+                mask[(bit / 64) as usize] |= 1 << (63 - bit % 64);
+            }
+            mask
+        }
+
+        /// Which rows the rules keep. Each rule passes over the rows twice: the first row of each
+        /// group is found, then every row is held against its group's.
+        fn kept<const N: usize>(&self, rows: &[([u64; N], usize)], cancel: Option<&CancelToken>) -> Result<Vec<bool>> {
+            let mut kept = vec![true; rows.len()];
+            for rule in &self.plan.rules {
+                let group: [u64; N] = self.mask(rule.group.iter().copied());
+                let by: Vec<[u64; N]> = rule.by.iter().map(|&step| self.mask([step])).collect();
+                let against: [u64; N] = self.mask(rule.against);
+                let unless: Option<[u64; N]> = rule.unless.map(|step| self.mask([step]));
+                let part = |row: usize, mask: &[u64; N]| -> [u64; N] {
+                    std::array::from_fn(|word| rows[row].0[word] & mask[word])
+                };
+                let is_before = |row: usize, other: usize| {
+                    let mut parts = by.iter().map(|step| (part(row, step), part(other, step)));
+                    parts.find(|(a, b)| a != b).is_some_and(|(a, b)| a > b)
+                };
+                let mut first_of: FxHashMap<[u64; N], usize> = FxHashMap::default();
+                for row in 0..rows.len() {
+                    if row % BLOCK == 0 {
+                        CancelToken::check(cancel)?;
+                    }
+                    if kept[row] && part(row, &against) == against {
+                        let first = first_of.entry(part(row, &group)).or_insert(row);
+                        if is_before(row, *first) {
+                            *first = row;
+                        }
+                    }
+                }
+                for row in 0..rows.len() {
+                    if row % BLOCK == 0 {
+                        CancelToken::check(cancel)?;
+                    }
+                    if kept[row] && !unless.is_some_and(|unless| part(row, &unless) == unless) {
+                        kept[row] = !first_of.get(&part(row, &group)).is_some_and(|&first| is_before(first, row));
+                    }
+                }
+            }
+            Ok(kept)
         }
     }
 
     /// Reads what the steps ask of a segment's rows, in ascending order.
     struct RowReader<'a> {
+        searcher: &'a Searcher,
         segment: &'a SegmentReader,
-        lists: &'a Lists,
-        others: &'a [(DocQuery, Arc<dyn Weight>)],
-        opened: Vec<Arc<TermLists>>,
-        /// Per group, made by the first row that asks it.
+        /// From the first row to the last.
+        docs: Range<DocId>,
+        sets: &'a [TermSet],
+        others: &'a [SharedQuery],
+        named: &'a [Option<Test>],
+        /// Per named query, the last row it was asked of and the answer.
+        answers: Vec<(DocId, bool)>,
+        opened: &'a [OnceCell<Arc<TermLists>>],
+        /// Per term set, made by the first row that asks it.
         cursors: Vec<Option<DocUnion>>,
         /// Per other query, the same.
         scorers: Vec<Option<Box<dyn Scorer>>>,
-        /// A scorer that could not be made: the search ends with it after the block.
+        /// A scorer or lists that could not be opened: the search ends with it after the block.
         error: Option<tantivy::TantivyError>,
         numbers: &'a [Option<Column<u64>>],
-        /// Per column, the first value of each row of the block.
+        /// The rows read together.
+        block: &'a [DocId],
+        /// Per column, the first value of each row of the block; empty until one is asked.
         values: Vec<Vec<Option<u64>>>,
         /// Each word's positions in the row.
         positions: Vec<Vec<u32>>,
@@ -860,55 +1070,69 @@ pub mod order {
     }
 
     impl<'a> RowReader<'a> {
-        fn new(rows: &Rows<'a>, ord: usize, segment: &'a SegmentReader) -> Result<RowReader<'a>> {
-            let lists = lists_of(&rows.plan.lists);
+        fn new(rows: &'a Rows<'_>, ord: usize, segment: &'a SegmentReader, docs: Range<DocId>) -> RowReader<'a> {
+            let sets = &rows.plan.sets[..];
             let others = &rows.plan.others[..];
-            Ok(RowReader {
+            RowReader {
+                searcher: rows.searcher,
                 segment,
-                lists,
+                docs,
+                sets,
                 others,
-                opened: lists.groups.iter().map(|group| group.open(segment)).collect::<tantivy::Result<_>>()?,
-                cursors: std::iter::repeat_with(|| None).take(lists.groups.len()).collect(),
+                named: &rows.plan.named,
+                answers: vec![(TERMINATED, false); rows.plan.named.len()],
+                opened: &rows.opened[ord],
+                cursors: std::iter::repeat_with(|| None).take(sets.len()).collect(),
                 scorers: std::iter::repeat_with(|| None).take(others.len()).collect(),
                 error: None,
                 numbers: &rows.numbers[ord],
+                block: &[],
                 values: vec![Vec::new(); rows.numbers[ord].len()],
                 positions: Vec::new(),
                 places: Vec::new(),
                 doc: 0,
                 at: 0,
-            })
-        }
-
-        fn read_columns(&mut self, docs: &[DocId]) {
-            for (column, values) in self.numbers.iter().zip(&mut self.values) {
-                values.clear();
-                values.resize(docs.len(), None);
-                if let Some(column) = column {
-                    column.first_vals(docs, values);
-                }
             }
         }
 
-        /// The group's cursor, when it holds the row.
-        fn holding(&mut self, group: usize) -> Option<&mut DocUnion> {
-            let cursor = self.cursors[group].get_or_insert_with(|| DocUnion::new(self.opened[group].clone()));
+        /// The row's first value in a number column.
+        fn number(&mut self, column: usize) -> Option<u64> {
+            let values = &mut self.values[column];
+            if values.is_empty() {
+                values.resize(self.block.len(), None);
+                if let Some(column) = &self.numbers[column] {
+                    column.first_vals(self.block, values);
+                }
+            }
+            values[self.at]
+        }
+
+        /// The term set's cursor, when a term of it is in the row.
+        fn holding(&mut self, set: usize) -> Option<&mut DocUnion> {
+            if self.cursors[set].is_none() {
+                let opened = &self.opened[set];
+                if opened.get().is_none() {
+                    match self.sets[set].open(self.segment, self.docs.clone()) {
+                        Ok(lists) => drop(opened.set(Arc::new(lists))),
+                        Err(error) => {
+                            self.error = Some(error);
+                            return None;
+                        }
+                    }
+                }
+                self.cursors[set] = opened.get().map(|lists| DocUnion::new(lists.clone()));
+            }
+            let cursor = self.cursors[set].as_mut()?;
             cursor.holds(self.doc).then_some(cursor)
         }
 
         /// How often the set's terms are in the row, as far as `wanted`.
         fn count(&mut self, set: usize, wanted: u32) -> u32 {
-            let mut count = 0;
-            let lists = self.lists;
-            for &group in &lists.groups_of[set] {
-                if count >= wanted {
-                    break;
-                }
-                if let Some(cursor) = self.holding(group) {
-                    count += if wanted == 1 { 1 } else { cursor.term_freq() };
-                }
+            match self.holding(set) {
+                Some(_) if wanted == 1 => 1,
+                Some(cursor) => cursor.term_freq().min(wanted),
+                None => 0,
             }
-            count.min(wanted)
         }
 
         fn matches(&mut self, test: &Test) -> bool {
@@ -919,10 +1143,10 @@ pub mod order {
                     Some(numbers) if numbers.get_cardinality() == Cardinality::Multivalued => {
                         numbers.values_for_doc(self.doc).any(|v| values.holds(v))
                     }
-                    _ => self.values[*column][self.at].is_some_and(|v| values.holds(v)),
+                    _ => self.number(*column).is_some_and(|v| values.holds(v)),
                 },
                 Test::Covered { sets, count } => {
-                    let own = self.values[*count][self.at].unwrap_or(0);
+                    let own = self.number(*count).unwrap_or(0);
                     if own == 0 || own > sets.len() as u64 {
                         return false;
                     }
@@ -932,9 +1156,24 @@ pub mod order {
                         held == own
                     })
                 }
+                Test::Named(place) => {
+                    let (asked, answer) = self.answers[*place];
+                    if asked == self.doc {
+                        return answer;
+                    }
+                    let named = self.named;
+                    let answer = self.matches(named[*place].as_ref().expect("planned where it is asked"));
+                    self.answers[*place] = (self.doc, answer);
+                    answer
+                }
+                Test::InOrder(words) => {
+                    self.read_positions(words);
+                    self.in_order(words)
+                }
                 Test::Other(other) => {
                     let scorer = self.scorers[*other].get_or_insert_with(|| {
-                        self.others[*other].1.scorer(self.segment, 1.0).unwrap_or_else(|error| {
+                        let weight = self.others[*other].weight(EnableScoring::disabled_from_searcher(self.searcher));
+                        weight.and_then(|weight| weight.scorer(self.segment, 1.0)).unwrap_or_else(|error| {
                             self.error = Some(error);
                             Box::new(EmptyScorer)
                         })
@@ -957,88 +1196,92 @@ pub mod order {
             }
         }
 
-        /// How many of the words are in the row, whether in the order given, and the smallest distance
-        /// from the first to the last of them (words may stand at one position). None: no word is.
-        fn closeness(&mut self, sets: &[usize], words: &[usize]) -> Option<(u64, bool, u32)> {
+        /// Reads each word's positions in the row.
+        fn read_positions(&mut self, words: &PlacedWords) {
             let mut positions = std::mem::take(&mut self.positions);
-            positions.resize_with(sets.len().max(positions.len()), Vec::new);
-            let lists = self.lists;
-            for (positions, &set) in positions.iter_mut().zip(sets) {
+            positions.resize_with(words.sets.len().max(positions.len()), Vec::new);
+            for (positions, &set) in positions.iter_mut().zip(&words.sets) {
                 positions.clear();
-                for &group in &lists.groups_of[set] {
-                    if let Some(cursor) = self.holding(group) {
-                        cursor.append_positions_with_offset(0, positions);
-                    }
+                if let Some(cursor) = self.holding(set) {
+                    cursor.append_positions_with_offset(0, positions);
                 }
             }
+            self.positions = positions;
+        }
+
+        /// Whether the words in the row, their positions read, stand in the order given.
+        fn in_order(&self, words: &PlacedWords) -> bool {
             let mut from = 0;
-            let in_order = words.iter().map(|&word| &positions[word]).filter(|p| !p.is_empty()).all(|positions| {
+            let mut held = words.words.iter().map(|&word| &self.positions[word]).filter(|p| !p.is_empty());
+            held.all(|positions| {
                 let next = positions.get(positions.partition_point(|&p| p < from));
                 from = next.map_or(from, |p| p + 1);
                 next.is_some()
-            });
-            let of_words = &mut positions[..sets.len()];
+            })
+        }
+
+        /// How many of the words are in the row, whether in the order given, and the smallest distance
+        /// from the first to the last of them (words may stand at one position). None: no word is.
+        fn closeness(&mut self, words: &PlacedWords) -> Option<(u64, bool, u32)> {
+            self.read_positions(words);
+            let in_order = self.in_order(words);
+            let of_words = &mut self.positions[..words.sets.len()];
             of_words.sort_by_key(Vec::is_empty);
             let found = of_words.partition_point(|p| !p.is_empty());
             self.places.clear();
             self.places.resize(found, 0);
-            let span = (found > 0).then(|| smallest_range(&of_words[..found], &mut self.places));
-            self.positions = positions;
-            span.map(|span| (found as u64, in_order, span))
+            (found > 0).then(|| (found as u64, in_order, smallest_range(&of_words[..found], &mut self.places)))
         }
 
-        /// The row's key: the smaller, the earlier.
-        fn key<const N: usize>(
+        /// Puts the row's number in a step in its key: the larger, the earlier.
+        fn put<const N: usize>(
             &mut self,
-            steps: &[(&Step, (u64, u64))],
+            PlacedStep { step, min, max, .. }: &PlacedStep<'_>,
             text: impl Fn(usize) -> Option<u64>,
-        ) -> [u64; N] {
-            let mut key = Key { words: [0; N], end: 0 };
-            for (step, (min, max)) in steps {
-                let applies = step.when.as_ref().is_none_or(|when| self.matches(when));
-                match &step.by {
-                    By::FirstOf(tests) => {
-                        let first = if applies { tests.iter().position(|t| self.matches(t)) } else { None };
-                        key.put(bits(tests.len() as u64), first.map_or(0, |at| (tests.len() - at) as u64));
-                    }
-                    By::Number { column, descending } | By::Text { column, descending } => {
-                        let value = match (&step.by, applies) {
-                            (_, false) => None,
-                            (By::Text { .. }, _) => text(*column),
-                            _ => self.values[*column][self.at],
-                        };
-                        key.put(1, u64::from(value.is_some()));
-                        let from_last = |v: u64| if *descending { v - min } else { max - v };
-                        key.put(bits(max.saturating_sub(*min)), value.map_or(0, from_last));
-                    }
-                    By::Words(sets) => {
-                        let most: u64 = sets.iter().map(|(_, wanted)| u64::from(*wanted)).sum();
-                        let held: u64 = match applies {
-                            true => sets.iter().map(|&(set, wanted)| u64::from(self.count(set, wanted))).sum(),
-                            false => 0,
-                        };
-                        key.put(bits(most), held);
-                    }
-                    By::Closeness { sets, words } => {
-                        let close = if applies { self.closeness(sets, words) } else { None };
-                        let (found, in_order, span) = close.unwrap_or((0, false, u32::MAX));
-                        key.put(bits(sets.len() as u64), found);
+            key: &mut Key<'_, N>,
+        ) {
+            if !step.when.as_ref().is_none_or(|when| self.matches(when)) {
+                return; // (0: as a row with nothing to show)
+            }
+            match &step.by {
+                By::FirstOf(tests) => {
+                    let first = tests.iter().position(|t| self.matches(t));
+                    key.put(bits(tests.len() as u64), first.map_or(0, |at| (tests.len() - at) as u64));
+                }
+                By::Number { column, descending } | By::Text { column, descending } => {
+                    let value = match &step.by {
+                        By::Text { .. } => text(*column),
+                        _ => self.number(*column),
+                    };
+                    key.put(1, u64::from(value.is_some()));
+                    let from_last = |v: u64| if *descending { v - min } else { max - v };
+                    key.put(bits(max.saturating_sub(*min)), value.map_or(0, from_last));
+                }
+                By::Words(sets) => {
+                    let held = sets.iter().map(|CountedSet { set, wanted, when }| {
+                        let applies = when.as_ref().is_none_or(|when| self.matches(when));
+                        u64::from(if applies { self.count(*set, *wanted) } else { *wanted })
+                    });
+                    key.put(bits(all_wanted(sets)), held.sum());
+                }
+                By::Closeness(words) => {
+                    if let Some((found, in_order, span)) = self.closeness(words) {
+                        key.put(bits(words.sets.len() as u64), found);
                         key.put(1, u64::from(in_order));
                         key.put(SPAN_BITS, u64::from(u32::MAX - span));
                     }
                 }
             }
-            key.words.map(|word| !word)
         }
     }
 
     /// A row's numbers, one after the other from the highest bit down.
-    struct Key<const N: usize> {
-        words: [u64; N],
+    struct Key<'a, const N: usize> {
+        words: &'a mut [u64; N],
         end: u32,
     }
 
-    impl<const N: usize> Key<N> {
+    impl<const N: usize> Key<'_, N> {
         /// `value` in the next `width` bits (at most 64).
         fn put(&mut self, width: u32, value: u64) {
             self.end += width;
@@ -1158,12 +1401,18 @@ pub enum DocQuery {
         #[serde(default)]
         must_not: Vec<DocQuery>,
     },
-    /// In a step of an order alone: `field` holds none but `values`. `count` = the fast u64 field
+    /// In a step of an order or a rule, or a flag beside them, alone: `field` holds none but `values`. `count` = the fast u64 field
     /// of how many different words the document has there (none, or 0: it does not match).
     Covered {
         field: String,
         values: Vec<String>,
         count: String,
+    },
+    /// There alone, too: those of `words` the document has in `field` stand there in the order
+    /// given (a word given twice must stand there twice). A document with none of them matches.
+    InOrder {
+        field: String,
+        words: Vec<String>,
     },
     /// Every match of `query` scores `score`.
     Const {
@@ -1174,6 +1423,59 @@ pub enum DocQuery {
         query: Box<DocQuery>,
         boost: f32,
     },
+    /// The query of that name in [`MatchRequest::queries`].
+    Named {
+        name: String,
+    },
+}
+
+impl DocQuery {
+    /// Whether `is` says so of the query or of one inside it.
+    fn any(&self, is: &mut dyn FnMut(&DocQuery) -> bool) -> bool {
+        is(self)
+            || match self {
+                DocQuery::Bool { must, should, must_not } => {
+                    must.iter().chain(should).chain(must_not).any(|query| query.any(is))
+                }
+                DocQuery::Const { query, .. } | DocQuery::Boost { query, .. } => query.any(is),
+                _ => false,
+            }
+    }
+}
+
+/// A query that others of the request name instead of holding it ([`DocQuery::Named`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NamedQuery {
+    pub name: String,
+    pub query: DocQuery,
+}
+
+/// The place in `queries` of the one named `name`.
+fn place_named(queries: &[NamedQuery], name: &str) -> Result<usize> {
+    match queries.iter().position(|query| query.name == name) {
+        Some(place) => Ok(place),
+        None => bad(format!("no query is named '{name}' here (a search request's 'queries' give the names, each before its use)")),
+    }
+}
+
+/// Refuses a name given twice, and one used in `queries` that no earlier entry has: so no query
+/// holds itself.
+fn check_names(queries: &[NamedQuery]) -> Result<()> {
+    for (place, NamedQuery { name, query }) in queries.iter().enumerate() {
+        let earlier = &queries[..place];
+        if earlier.iter().any(|query| query.name == *name) {
+            return bad(format!("two queries are named '{name}'"));
+        }
+        let mut names: Result<()> = Ok(());
+        query.any(&mut |query| {
+            if let DocQuery::Named { name } = query {
+                names = place_named(earlier, name).map(drop);
+            }
+            names.is_err()
+        });
+        names?;
+    }
+    Ok(())
 }
 
 /// A term whose positions a search reads for every match.
@@ -1186,6 +1488,11 @@ pub struct TermRef {
 /// What a search returns beside the matches themselves.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MatchRequest {
+    /// Queries that stand once here and are named wherever a query stands: in the search's own, in
+    /// `flags`, `order` and `leave_out`, and in a later entry of this list. The steps ask one once per
+    /// row; the search's own query is built with a copy at every use, so names within names multiply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<NamedQuery>,
     /// Fast fields to read for every match.
     #[serde(default)]
     pub fast: Vec<String>,
@@ -1200,7 +1507,8 @@ pub struct MatchRequest {
     pub presence: Vec<TermRef>,
     /// Sub-queries whose MATCH is read for every match, as one bit set per
     /// match laid out like `presence` (query `i` = bit `i % 64` of word `i / 64`):
-    /// what several searches would tell apart, from one search on one view.
+    /// what several searches would tell apart, from one search on one view. With `order` or
+    /// `leave_out` a flag may be any query a step may ask, and one they ask too is read once.
     #[serde(default)]
     pub flags: Vec<DocQuery>,
     #[serde(default)]
@@ -1209,6 +1517,9 @@ pub struct MatchRequest {
     /// first; None = index order. Not with `scores`: an ordered search computes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Vec<order::OrderStep>>,
+    /// Rules that leave matches out before anything is read for them. Not with `scores`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leave_out: Vec<order::LeaveOut>,
 }
 
 /// Values per match, flat: `counts[i]` values of match `i`, then match `i + 1`'s,
@@ -1346,14 +1657,20 @@ impl Query for RankedFuzzyQuery {
     }
 }
 
+/// So many values of a `terms` query at most are a union of term queries, more a `TermSetQuery`.
+/// The term set decodes its shorter lists whole and its long ones in windows of 65536 docs or more
+/// (tantivy's `TermLists`, `DocUnion::scanning`); the union reads on in windows of 4096
+/// (`BufferedUnionScorer`), so an intersection passes over most of long lists. But each of its
+/// windows asks every list again: in 65536 docs so many lists are asked at most 256 times, about two
+/// blocks' worth of docs.
+const FEW_TERMS: usize = 16;
+
 /// Whether `query` holds a fuzzy node with a cap or a rank.
 fn has_ranked_fuzzy(query: &DocQuery) -> bool {
-    match query {
+    query.any(&mut |query| match query {
         DocQuery::Fuzzy { max_expansions, expansion_rank, .. } => max_expansions.is_some() || expansion_rank.is_some(),
-        DocQuery::Bool { must, should, must_not } => must.iter().chain(should).chain(must_not).any(has_ranked_fuzzy),
-        DocQuery::Const { query, .. } | DocQuery::Boost { query, .. } => has_ranked_fuzzy(query),
         _ => false,
-    }
+    })
 }
 
 /// Edit distance in characters; with `transposition` a swap of two adjacent
@@ -1624,18 +1941,23 @@ impl DocIndex {
         Ok(field)
     }
 
-    /// The tantivy query a tree stands for.
+    /// The tantivy query a tree stands for. A `named` query is refused: no request gives it.
     pub fn build_query(&self, query: &DocQuery) -> Result<Box<dyn Query>> {
-        self.build(query, None)
+        self.build(query, &[], None)
     }
 
-    /// [`DocIndex::build_query`]; with `asked`, of an ordered search: its terms are read from the
-    /// lists, and its other queries by the weights, that it shares with its steps.
-    fn build(&self, query: &DocQuery, mut asked: Option<&mut order::Asked<'_>>) -> Result<Box<dyn Query>> {
-        if let Some(asked) = asked.as_deref_mut() {
+    /// [`DocIndex::build_query`], with the request's named `queries`; with `others`, of an ordered
+    /// search: its queries that are no terms run on the weights it shares with its steps.
+    fn build(
+        &self,
+        query: &DocQuery,
+        queries: &[NamedQuery],
+        mut others: Option<&mut order::Others<'_>>,
+    ) -> Result<Box<dyn Query>> {
+        if let Some(others) = others.as_deref_mut() {
             use DocQuery::{Fuzzy, Prefix, Range, Regex, Wildcard};
             if matches!(query, Prefix { .. } | Wildcard { .. } | Regex { .. } | Fuzzy { .. } | Range { .. }) {
-                return asked.other_query(query);
+                return others.query(query);
             }
         }
         Ok(match query {
@@ -1643,17 +1965,17 @@ impl DocIndex {
             DocQuery::Term { field, value } => {
                 let (f, spec) = self.searchable(field)?;
                 let term = self.term(f, spec, value)?;
-                match asked {
-                    Some(asked) => asked.query(vec![term]),
-                    None => Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
-                }
+                Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
             }
             DocQuery::Terms { field, values } => {
                 let (f, spec) = self.searchable(field)?;
                 let terms = values.iter().map(|v| self.term(f, spec, v)).collect::<Result<Vec<_>>>()?;
-                match asked {
-                    Some(asked) => asked.query(terms),
-                    None => Box::new(TermSetQuery::new(terms)),
+                if terms.len() > FEW_TERMS {
+                    Box::new(TermSetQuery::new(terms))
+                } else {
+                    let term = |term| -> Box<dyn Query> { Box::new(TermQuery::new(term, IndexRecordOption::Basic)) };
+                    let any = BooleanQuery::union(terms.into_iter().map(term).collect());
+                    Box::new(ConstScoreQuery::new(Box::new(any), 1.0)) // (a term set's score)
                 }
             }
             DocQuery::Prefix { field, value } => {
@@ -1710,7 +2032,7 @@ impl DocIndex {
                 let mut clauses = Vec::with_capacity(must.len() + should.len() + must_not.len());
                 for (occur, list) in [(Occur::Must, must), (Occur::Should, should), (Occur::MustNot, must_not)] {
                     for q in list {
-                        clauses.push((occur, self.build(q, asked.as_deref_mut())?));
+                        clauses.push((occur, self.build(q, queries, others.as_deref_mut())?));
                     }
                 }
                 if must.is_empty() && should.is_empty() && !must_not.is_empty() {
@@ -1719,9 +2041,12 @@ impl DocIndex {
                 }
                 Box::new(BooleanQuery::new(clauses))
             }
-            DocQuery::Covered { .. } => return bad("a 'covered' query stands in a step of an order alone"),
-            DocQuery::Const { query, score } => Box::new(ConstScoreQuery::new(self.build(query, asked)?, *score)),
-            DocQuery::Boost { query, boost } => Box::new(BoostQuery::new(self.build(query, asked)?, *boost)),
+            DocQuery::Covered { .. } | DocQuery::InOrder { .. } => {
+                return bad("a 'covered' or 'in_order' query stands in a step of an order or a rule, or in a flag beside them, alone")
+            }
+            DocQuery::Const { query, score } => Box::new(ConstScoreQuery::new(self.build(query, queries, others)?, *score)),
+            DocQuery::Boost { query, boost } => Box::new(BoostQuery::new(self.build(query, queries, others)?, *boost)),
+            DocQuery::Named { name } => self.build(&queries[place_named(queries, name)?].query, queries, others)?,
         })
     }
 
@@ -1730,20 +2055,34 @@ impl DocIndex {
         self.search_cancellable(query, request, None)
     }
 
+    /// Tests only: the plan of `request` carried out on every document, with `cancel`.
+    #[doc(hidden)]
+    pub fn plan_for_tests(&self, request: &MatchRequest, cancel: &CancelToken) -> Result<Vec<usize>> {
+        let (searcher, others) = (self.reader.searcher(), order::Others::new(self));
+        let order = request.order.as_deref().unwrap_or_default();
+        let plan = order::Plan::new(others, &request.queries, order, &request.leave_out, &request.flags)?;
+        let mut found: Vec<Vec<_>> = searcher.segment_readers().iter().map(|s| (0..s.max_doc()).collect()).collect();
+        Ok(plan.ordered(&searcher, &mut found, Some(cancel))?.0)
+    }
+
     /// As [`DocIndex::search`]; stops with [`Error::Cancelled`] soon after
     /// `cancel` is cancelled (checked per segment and every 4096 docs).
     pub fn search_cancellable(&self, query: &DocQuery, request: &MatchRequest, cancel: Option<&CancelToken>) -> Result<Matches> {
         CancelToken::check(cancel)?;
-        if request.scores && request.order.is_some() {
-            return bad("an ordered search computes no scores");
+        let has_plan = request.order.is_some() || !request.leave_out.is_empty();
+        if request.scores && has_plan {
+            return bad("a search with an order or leave_out rules computes no scores");
         }
+        let queries = &request.queries[..];
+        check_names(queries)?;
         let searcher = self.reader.searcher();
-        let (query, plan) = match &request.order {
-            None => (self.build_query(query)?, None),
-            Some(steps) => {
-                let mut asked = order::Asked::new(self, &searcher);
-                let query = self.build(query, Some(&mut asked))?;
-                (query, Some(order::Plan::new(asked, steps)?))
+        let (query, plan) = match has_plan {
+            false => (self.build(query, queries, None)?, None),
+            true => {
+                let mut others = order::Others::new(self);
+                let query = self.build(query, queries, Some(&mut others))?;
+                let order = request.order.as_deref().unwrap_or_default();
+                (query, Some(order::Plan::new(others, queries, order, &request.leave_out, &request.flags)?))
             }
         };
         let scoring = if request.scores {
@@ -1775,12 +2114,13 @@ impl DocIndex {
             })
             .collect::<Result<Vec<_>>>()?;
         let presence_words = presence.len().div_ceil(64);
-        let flag_weights = request
-            .flags
+        let flag_words = request.flags.len().div_ceil(64);
+        // (a plan reads the flags with its steps)
+        let flags: &[DocQuery] = if plan.is_some() { &[] } else { &request.flags[..] };
+        let flag_weights = flags
             .iter()
-            .map(|q| Ok(self.build_query(q)?.weight(EnableScoring::disabled_from_searcher(&searcher))?))
+            .map(|q| Ok(self.build(q, queries, None)?.weight(EnableScoring::disabled_from_searcher(&searcher))?))
             .collect::<Result<Vec<_>>>()?;
-        let flag_words = flag_weights.len().div_ceil(64);
         let mut out = Matches {
             columns: fast
                 .iter()
@@ -1796,15 +2136,13 @@ impl DocIndex {
             flag_words,
             ..Default::default()
         };
-        // for the order: each segment's matches, and the lists the search opened
-        let (mut found, mut held) = (Vec::new(), Vec::new());
-        for (ord, segment) in searcher.segment_readers().iter().enumerate() {
+        // each segment's matches
+        let mut found = Vec::new();
+        let segments = searcher.segment_readers();
+        for segment in segments {
             CancelToken::check(cancel)?;
             let mut docs = Vec::new();
             let mut scorer = weight.scorer(segment, 1.0)?;
-            if let Some(plan) = &plan {
-                held.extend(plan.open_lists(segment)?);
-            }
             let alive = segment.alive_bitset();
             let mut doc = scorer.doc();
             let mut seen = 0u32;
@@ -1821,7 +2159,22 @@ impl DocIndex {
                 }
                 doc = scorer.advance();
             }
+            found.push(docs);
+        }
+        let order = match plan {
+            Some(plan) if found.iter().any(|docs| !docs.is_empty()) => {
+                let (order, flags) = plan.ordered(&searcher, &mut found, cancel)?;
+                out.flags = flags;
+                Some(order)
+            }
+            _ => None,
+        };
+        // what is asked for the matches, read in index order
+        for (ord, (segment, docs)) in segments.iter().zip(found).enumerate() {
             CancelToken::check(cancel)?;
+            if docs.is_empty() {
+                continue;
+            }
             out.addresses.extend(docs.iter().map(|&d| (ord as u64) << 32 | d as u64));
             let columns = segment.fast_fields();
             for (f, column) in fast.iter().zip(out.columns.iter_mut()) {
@@ -1898,7 +2251,7 @@ impl DocIndex {
                     }
                 }
             }
-            if flag_words > 0 {
+            if !flag_weights.is_empty() {
                 // One doc-ordered pass of each sub-query's scorer over the segment's matches.
                 let first = out.flags.len();
                 out.flags.resize(first + docs.len() * flag_words, 0);
@@ -1942,12 +2295,9 @@ impl DocIndex {
                     per_match.push_row(found.iter().copied());
                 }
             }
-            if plan.is_some() {
-                found.push(docs);
-            }
         }
-        if let Some(plan) = plan {
-            out.reorder(&plan.ordered(searcher.segment_readers(), &found, cancel)?);
+        if let (Some(order), Some(_)) = (order, &request.order) {
+            out.reorder(&order);
         }
         Ok(out)
     }

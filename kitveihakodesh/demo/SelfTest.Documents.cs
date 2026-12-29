@@ -61,6 +61,13 @@ namespace SeforimSearch.Demo
                         {""by"":""first_of"",""queries"":[{""type"":""term"",""field"":""words"",""value"":""x""}]},
                         {""by"":""column"",""field"":""id"",""descending"":true}]}"))
                         Check(m.Numbers(0).Values.SequenceEqual(new ulong[] { 2, 18446744073709551615, 1 }), "the order asked for");
+                    using (var m = index.Search(@"{""type"":""all""}", @"{""fast"":[""id""],""leave_out"":[
+                        {""by"":[{""by"":""column"",""field"":""id"",""descending"":true}],
+                         ""unless"":{""type"":""term"",""field"":""words"",""value"":""x""}}]}"))
+                        Check(m.Numbers(0).Values.SequenceEqual(new ulong[] { 2, 18446744073709551615 }), "the matches a rule keeps");
+                    using (var m = index.Search(@"{""type"":""named"",""name"":""x""}", @"{""fast"":[""id""],
+                        ""queries"":[{""name"":""x"",""query"":{""type"":""term"",""field"":""words"",""value"":""x""}}]}"))
+                        Check(m.Numbers(0).Values.SequenceEqual(new ulong[] { 2 }), "a named query");
                     using (var m = index.Search(@"{""type"":""term"",""field"":""id"",""value"":18446744073709551615}", @"{""fast"":[""id""]}"))
                         {
                         Check(m.Count == 1 && m.Numbers(0).Values[0] == ulong.MaxValue && m.Scores().Length == 0, "a u64 above i64 round trips");

@@ -288,6 +288,48 @@ fn wrong_requests_are_refused() {
     assert!(w.add(&json!([1])).is_err());
 }
 
+/// A `terms` query of few values and of many matches the same way, each match with one score.
+#[test]
+fn terms_of_few_and_of_many_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = r#"{"fields":[{"name":"n","type":"u64","indexed":true,"fast":true},
+        {"name":"w","type":"text","indexed":true}],"roles":{"key":"n","sort":"n"}}"#;
+    let index = DocIndex::create(dir.path(), SchemaSpec::from_json(spec).unwrap()).unwrap();
+    let mut w = index.writer(20_000_000, 1).unwrap();
+    // word 0 and "all" in every document, the other words in ever fewer
+    let holds = |n: u64, word: u64| n % (word * word + 1) == word;
+    for n in 0..9000u64 {
+        let words = (0..40).filter(|&word| holds(n, word)).map(|word| format!("t{word}"));
+        w.add(&json!({"n":n,"w":words.chain(["all".to_string()]).collect::<Vec<_>>()})).unwrap();
+    }
+    w.commit(None).unwrap();
+    drop(w);
+    index.reload().unwrap();
+    let term = |word: &str| json!({"type":"term","field":"w","value":word});
+    for words in [vec![], vec![3], vec![5, 5, 7], (1..17).collect(), (1..18).collect(), (0..40).collect::<Vec<u64>>()] {
+        let values: Vec<_> = words.iter().map(|word| format!("t{word}")).collect();
+        let terms = json!({"type":"terms","field":"w","values":values});
+        let any = |n: &u64| words.iter().any(|&word| holds(*n, word));
+        let few = |n: &u64| any(n) && holds(*n, 6);
+        let narrowed = json!({"type":"const","score":1.0,"query":{"type":"bool","must":[terms, term("t6")]}});
+        let boosted = json!({"type":"boost","query":terms,"boost":2.0});
+        let without = json!({"type":"const","score":1.0,"query":{"type":"bool","must":[term("all")],"must_not":[terms]}});
+        let every = |is: &dyn Fn(&u64) -> bool| (0..9000u64).filter(is).collect::<Vec<_>>();
+        for (query, want, score) in [
+            (&terms, every(&any), 1.0),
+            (&narrowed, every(&few), 1.0),
+            (&boosted, every(&any), 2.0),
+            (&without, every(&|n| !any(n)), 1.0),
+        ] {
+            let request = serde_json::from_value(json!({"fast":["n"],"scores":true})).unwrap();
+            let m = index.search(&serde_json::from_value(query.clone()).unwrap(), &request).unwrap();
+            let got: Vec<u64> = numbers(&m, 0).into_iter().map(|n| n[0]).collect();
+            assert_eq!(got, want, "{query}");
+            assert!(m.scores.iter().all(|&s| s == score), "{query}");
+        }
+    }
+}
+
 /// Flag bits equal running each sub-query as its own search, past 64 queries,
 /// on several segments, with deleted documents skipped.
 #[test]
@@ -625,6 +667,11 @@ mod ordered {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (self.0 >> 33) % n
         }
+
+        /// `least` to `most` numbers below `of`.
+        fn some(&mut self, least: u64, most: u64, of: usize) -> Vec<usize> {
+            (0..least + self.below(most - least + 1)).map(|_| self.below(of as u64) as usize).collect()
+        }
     }
 
     struct Doc {
@@ -755,6 +802,18 @@ mod ordered {
         closest(d.closeness(words))
     }
 
+    fn in_order(d: &Doc) -> bool {
+        d.closeness(if d.level == 1 { &["a", "b"] } else { &["c", "b", "c"] }).1
+    }
+
+    fn compound() -> serde_json::Value {
+        json!({"type":"bool","should":[{"type":"bool","must":[term("seq", "a"), term("seq", "b")]}, term("tags", "f")]})
+    }
+
+    fn is_compound(d: &Doc) -> bool {
+        (d.holds("a") && d.holds("b")) || d.holds("f")
+    }
+
     /// A step as the host sends it, and the same rule on a document.
     fn steps() -> Vec<(serde_json::Value, Rule)> {
         let sets = [vec!["a", "b"], vec!["c"], vec!["b", "d"]];
@@ -836,6 +895,38 @@ mod ordered {
                     _ => vec![0],
                 }),
             ),
+            // the words in order, each of two readings by its own
+            (
+                json!({"by":"first_of","queries":[{"type":"bool","should":[
+                    {"type":"bool","must":[term("level", 1), {"type":"in_order","field":"seq","words":["a","b"]}]},
+                    {"type":"bool","must":[{"type":"in_order","field":"seq","words":["c","b","c"]}],
+                        "must_not":[term("level", 1)]}]}]}),
+                rule(|d| vec![flag(in_order(d))]),
+            ),
+            // two readings of different length in one step: the words a row lacks in its own
+            (
+                json!({"by":"words","field":"seq","sets":[{"values":["a"],"wanted":2,"when":term("level", 1)},
+                    {"values":["b"],"when":term("level", 1)},
+                    {"values":["c","d"],"when":{"type":"bool","must_not":[term("level", 1)]}}]}),
+                rule(|d| {
+                    let often = d.words.iter().filter(|w| **w == "a").count().min(2) as i64;
+                    vec![match d.level {
+                        1 => 3 - often - i64::from(d.holds("b")),
+                        _ => 1 - i64::from(d.holds("c") || d.holds("d")),
+                    }]
+                }),
+            ),
+            // one compound query in several steps
+            (json!({"by":"first_of","queries":[compound()]}), rule(|d| vec![flag(is_compound(d))])),
+            (
+                json!({"by":"words","field":"seq","sets":[{"values":["c"],"when":compound()},
+                    {"values":["d"],"when":{"type":"bool","must_not":[compound()]}}],"when":{"type":"all"}}),
+                rule(|d| vec![-i64::from(!is_compound(d) || d.holds("c")) - i64::from(is_compound(d) || d.holds("d"))]),
+            ),
+            (
+                json!({"by":"column","field":"level","when":compound()}),
+                rule(|d| if is_compound(d) { vec![0, d.level as i64] } else { vec![1, 0] }),
+            ),
             // rows inside `when` with nothing to show are as those outside
             (
                 json!({"by":"words","field":"seq","sets":[{"values":["a"]},{"values":["b"]}],"when":term("level", 2)}),
@@ -894,6 +985,288 @@ mod ordered {
         }
     }
 
+    type Step = (serde_json::Value, Rule);
+    type Condition = (serde_json::Value, fn(&Doc) -> bool);
+
+    /// A rule that leaves rows out, by places in [`steps`] and [`conditions`].
+    #[derive(Clone, Default)]
+    struct Out {
+        group: Vec<usize>,
+        by: Vec<usize>,
+        against: Option<usize>,
+        unless: Option<usize>,
+    }
+
+    fn conditions() -> [Condition; 8] {
+        [
+            (term("level", 0), |d| d.level == 0),
+            (term("seq", "a"), |d| d.holds("a")),
+            (json!({"type":"prefix","field":"name","value":"n1"}), |d| d.name.as_deref() == Some("n1")),
+            (json!({"type":"bool","must":[term("seq", "a"), term("level", 0)]}), |d| d.holds("a") && d.level == 0),
+            (json!({"type":"bool","should":[term("seq", "a"), term("seq", "f")]}), |d| d.holds("a") || d.holds("f")),
+            (json!({"type":"in_order","field":"seq","words":["b","a","c"]}), |d| d.closeness(&["b", "a", "c"]).1),
+            (compound(), is_compound),
+            (json!({"type":"bool","must":[compound(), term("level", 0)]}), |d| is_compound(d) && d.level == 0),
+        ]
+    }
+
+    /// `least` to three rules.
+    fn random_rules(random: &mut Random, least: u64, steps: &[Step], conditions: &[Condition]) -> Vec<Out> {
+        let count = random.some(least, 3, 1).len();
+        let rule = |_| Out {
+            group: random.some(0, 2, steps.len()),
+            by: random.some(1, 3, steps.len()),
+            against: random.some(0, 1, conditions.len()).pop(),
+            unless: random.some(0, 1, conditions.len()).pop(),
+        };
+        (0..count).map(rule).collect()
+    }
+
+    fn sent(rules: &[Out], steps: &[Step], conditions: &[Condition]) -> serde_json::Value {
+        let of = |places: &[usize]| places.iter().map(|&s| steps[s].0.clone()).collect::<Vec<_>>();
+        let rules = rules.iter().map(|rule| {
+            let mut sent = json!({"group": of(&rule.group), "by": of(&rule.by)});
+            for (name, query) in [("against", rule.against), ("unless", rule.unless)] {
+                if let Some(query) = query {
+                    sent[name] = conditions[query].0.clone();
+                }
+            }
+            sent
+        });
+        json!(rules.collect::<Vec<_>>())
+    }
+
+    /// The rows of `plain` the rules keep, each held against all others.
+    fn kept(mut plain: Vec<u64>, docs: &[Doc], rules: &[Out], steps: &[Step], conditions: &[Condition]) -> Vec<u64> {
+        for rule in rules {
+            let key = |id: u64, places: &[usize]| -> Vec<Vec<i64>> {
+                places.iter().map(|&s| (steps[s].1)(&docs[id as usize])).collect()
+            };
+            let is = |id: u64, query: usize| (conditions[query].1)(&docs[id as usize]);
+            let rows: Vec<_> = plain.iter().map(|&id| (key(id, &rule.group), key(id, &rule.by))).collect();
+            let others: Vec<_> = plain.iter().zip(&rows).filter(|(&id, _)| rule.against.is_none_or(|q| is(id, q))).collect();
+            let stays = |(&id, row): &(&u64, &(Vec<Vec<i64>>, Vec<Vec<i64>>))| {
+                rule.unless.is_some_and(|q| is(id, q)) || !others.iter().any(|(_, o)| o.0 == row.0 && o.1 < row.1)
+            };
+            plain = plain.iter().zip(&rows).filter(stays).map(|(&id, _)| id).collect();
+        }
+        plain
+    }
+
+    #[test]
+    fn rules_leave_out_what_the_documents_say() {
+        let (steps, conditions) = (steps(), conditions());
+        let place = |sent: serde_json::Value| steps.iter().position(|(step, _)| *step == sent).unwrap();
+        let level = place(json!({"by":"column","field":"level"}));
+        let name = place(json!({"by":"column","field":"name"}));
+        let typed = place(json!({"by":"first_of","queries":[term("seq", "a")]}));
+        let words = place(json!({"by":"words","field":"seq","sets":[{"values":["a"]},{"values":["b"]}],"when":term("level", 2)}));
+        let in_order = steps.iter().position(|(step, _)| step.to_string().contains("in_order")).unwrap();
+        // the shapes a catalog asks: words in order, then the fewest words missing, by reading and book
+        let catalog = vec![
+            Out { group: vec![typed, level, name], by: vec![in_order], ..Out::default() },
+            Out { group: vec![level, name], by: vec![in_order], against: Some(1), unless: Some(1) },
+            Out { group: vec![typed, name], by: vec![words, level], against: Some(0), unless: Some(2) },
+            Out { group: vec![name], by: vec![words, level], against: Some(3), unless: Some(4) },
+        ];
+        // the same compound query in every place of a rule
+        let with_compound = |found: &str| {
+            let compound = compound().to_string();
+            let has = |step: &serde_json::Value| step["by"] == found && step.to_string().contains(&compound);
+            steps.iter().position(|(step, _)| has(step)).unwrap()
+        };
+        let same = Out {
+            group: vec![with_compound("first_of"), name],
+            by: vec![with_compound("words"), with_compound("column")],
+            against: Some(6),
+            unless: Some(7),
+        };
+        for (seed, count, commits) in [(11, 60, 1), (12, 400, 4), (13, 5000, 1)] {
+            let (_dir, index, docs) = documents(seed, count, commits);
+            let mut random = Random(seed);
+            let mut chains: Vec<Vec<Out>> = catalog.iter().map(|rule| vec![rule.clone()]).collect();
+            chains.push(catalog.clone());
+            chains.push(vec![same.clone()]);
+            chains.push(vec![Out { by: vec![level], ..Out::default() }]);
+            chains.push(vec![Out { group: vec![level], ..Out::default() }]);
+            let (more, asked) = if count > 1000 { (3, 1) } else { (40, queries().len()) };
+            for _ in 0..more {
+                chains.push(random_rules(&mut random, 1, &steps, &conditions));
+            }
+            for query in queries().iter().take(asked) {
+                let plain = found(&index, query, None);
+                for rules in &chains {
+                    let leave_out = sent(rules, &steps, &conditions);
+                    let mut want = kept(plain.clone(), &docs, rules, &steps, &conditions);
+                    let ids = |request: serde_json::Value| -> Vec<u64> {
+                        let query = serde_json::from_value(query.clone()).unwrap();
+                        let matches = index.search(&query, &serde_json::from_value(request).unwrap()).unwrap();
+                        numbers(&matches, 0).into_iter().map(|v| v[0]).collect()
+                    };
+                    let got = ids(json!({"fast": ["id"], "leave_out": leave_out}));
+                    assert_eq!(got, want, "seed {seed}, {query}, {leave_out}");
+                    // with an order, of steps the rules ask too and others
+                    let order = [random.some(0, 2, steps.len()), rules[0].by.clone(), vec![name]].concat();
+                    let of = |id: &u64| -> Vec<Vec<i64>> { order.iter().map(|&s| (steps[s].1)(&docs[*id as usize])).collect() };
+                    want.sort_by_key(of);
+                    let order = json!(order.iter().map(|&s| &steps[s].0).collect::<Vec<_>>());
+                    let got = ids(json!({"fast": ["id"], "leave_out": leave_out, "order": order}));
+                    assert_eq!(got, want, "seed {seed}, {query}, {leave_out}, {order}");
+                }
+            }
+        }
+    }
+
+    /// Some of the queries in `value` replaced by names; they join `queries`, equal ones once.
+    fn name_some(value: &mut serde_json::Value, queries: &mut Vec<serde_json::Value>, random: &mut Random) {
+        match value {
+            serde_json::Value::Array(values) => values.iter_mut().for_each(|v| name_some(v, queries, random)),
+            serde_json::Value::Object(fields) => {
+                fields.values_mut().for_each(|v| name_some(v, queries, random));
+                if fields.contains_key("type") && random.below(2) == 0 {
+                    let query = value.take();
+                    let place = queries.iter().position(|q| q["query"] == query).unwrap_or(queries.len());
+                    let name = format!("q{place}");
+                    if place == queries.len() {
+                        queries.push(json!({"name": name, "query": query}));
+                    }
+                    *value = json!({"type": "named", "name": name});
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// With names in the search's query, flags, steps, sets, rules and in each other, a request gives
+    /// what it gives written out in full.
+    #[test]
+    fn named_queries_are_as_written_out() {
+        let (steps, conditions) = (steps(), conditions());
+        let (_dir, index, _) = documents(21, 300, 3);
+        let search = |sent: &serde_json::Value| {
+            let query = serde_json::from_value(sent["query"].clone()).unwrap();
+            let matches = index.search(&query, &serde_json::from_value(sent["request"].clone()).unwrap()).unwrap();
+            (matches.addresses, matches.flags, matches.scores)
+        };
+        let mut random = Random(21);
+        let mut nested = 0;
+        for round in 0..400 {
+            let mut query = queries().swap_remove(random.below(6) as usize);
+            if random.below(3) == 0 {
+                let boosted = json!({"type":"boost","query":query,"boost":2.0});
+                query = json!({"type":"bool","must":[query],"should":[boosted, compound()]});
+            }
+            let flags = json!([compound(), queries()[random.below(6) as usize], {"type":"const","query":compound(),"score":1.0}]);
+            let mut request = json!({"flags": flags, "scores": true});
+            if round % 4 > 0 {
+                let order: Vec<_> = random.some(0, 3, steps.len()).into_iter().map(|s| &steps[s].0).collect();
+                let rules = random_rules(&mut random, 0, &steps, &conditions);
+                request = json!({"flags": flags, "order": order, "leave_out": sent(&rules, &steps, &conditions)});
+            }
+            let written = json!({"query": query, "request": request});
+            let (mut short, mut named) = (written.clone(), Vec::new());
+            name_some(&mut short, &mut named, &mut random);
+            nested += usize::from(named.iter().any(|q| q["query"].to_string().contains("named")));
+            short["request"]["queries"] = json!(named);
+            assert_eq!(search(&short), search(&written), "{short}");
+        }
+        assert!(nested > 200, "{nested}");
+    }
+
+    /// Flags read with an order and rules are those read without, whoever else asks their queries.
+    #[test]
+    fn flags_with_a_plan_are_those_without() {
+        let (steps, conditions) = (steps(), conditions());
+        let (_dir, index, docs) = documents(23, 300, 3);
+        let flagged = |request: &serde_json::Value| -> std::collections::BTreeMap<u64, Vec<u64>> {
+            let query = serde_json::from_value(json!({"type":"all"})).unwrap();
+            let m = index.search(&query, &serde_json::from_value(request.clone()).unwrap()).unwrap();
+            assert_eq!(m.flags.len(), m.addresses.len() * m.flag_words);
+            let ids = numbers(&m, 0).into_iter().map(|id| id[0]);
+            ids.zip(m.flags.chunks(m.flag_words)).map(|(id, flags)| (id, flags.to_vec())).collect()
+        };
+        // (without a plan there is no `in_order`, and no term of a field that is not indexed)
+        let is_plain = |query: &serde_json::Value| !["in_order", "level"].iter().any(|no| query.to_string().contains(no));
+        let asked = conditions.iter().map(|(query, _)| query.clone()).filter(is_plain);
+        let asked: Vec<_> = asked.chain(queries()).collect();
+        let named = |i: usize| json!({"type":"named","name":format!("q{i}")});
+        let list: Vec<_> = asked.iter().enumerate().map(|(i, q)| json!({"name":format!("q{i}"),"query":q})).collect();
+        let flags: Vec<_> = (0..70).map(|i| if i % 3 == 0 { asked[i % asked.len()].clone() } else { named(i % asked.len()) }).collect();
+        let plain = flagged(&json!({"fast":["id"], "queries":list, "flags":flags}));
+        let mut random = Random(23);
+        for round in 0..200 {
+            let query = named(round % asked.len());
+            let mut order: Vec<_> = random.some(0, 2, steps.len()).into_iter().map(|s| steps[s].0.clone()).collect();
+            order.push(json!({"by":"column","field":"level","when":query}));
+            let mut rules = sent(&random_rules(&mut random, 0, &steps, &conditions), &steps, &conditions);
+            if round % 2 == 0 {
+                let group = json!([{"by":"first_of","queries":[query]}, {"by":"column","field":"name"}]);
+                rules.as_array_mut().unwrap().push(json!({"group":group,"by":[{"by":"column","field":"level"}]}));
+            }
+            let mut request = json!({"fast":["id"], "queries":list, "flags":flags, "leave_out":rules});
+            if round % 5 > 0 {
+                request["order"] = json!(order);
+            }
+            let kept = flagged(&request);
+            assert!(!kept.is_empty());
+            for (id, flags) in &kept {
+                assert_eq!(flags, &plain[id], "{id}, {request}");
+            }
+        }
+        let in_order = &conditions[5];
+        let request = json!({"fast":["id"], "flags":[in_order.0], "order":[]});
+        for (id, flags) in flagged(&request) {
+            assert_eq!(flags, [u64::from((in_order.1)(&docs[id as usize]))]);
+        }
+        let all = serde_json::from_value(json!({"type":"all"})).unwrap();
+        assert!(index.search(&all, &serde_json::from_value(json!({"flags":[in_order.0]})).unwrap()).is_err());
+    }
+
+    #[test]
+    fn wrong_names_are_refused() {
+        let (_dir, index, _) = documents(22, 30, 1);
+        let named = |name: &str| json!({"type":"named","name":name});
+        let entry = |name: &str, query: serde_json::Value| json!({"name":name,"query":query});
+        let search = |query: serde_json::Value, queries: serde_json::Value, mut request: serde_json::Value| {
+            request["queries"] = queries;
+            let query = serde_json::from_value(query).unwrap();
+            index.search(&query, &serde_json::from_value(request).unwrap()).map(|matches| matches.addresses.len())
+        };
+        let all = || json!({"type":"all"});
+        let one = json!([entry("a", term("seq", "a"))]);
+        assert!(search(named("a"), one.clone(), json!({})).unwrap() > 0);
+        let refused = |query, queries, request| {
+            let error = search(query, queries, request).unwrap_err().to_string();
+            assert!(error.contains("named"), "{error}");
+        };
+        refused(named("b"), one.clone(), json!({}));
+        refused(json!({"type":"bool","must_not":[named("b")]}), one.clone(), json!({"order": []}));
+        let set = json!({"values":["a"],"when":named("b")});
+        for request in [
+            json!({"flags": [named("a"), named("b")]}),
+            json!({"order": [{"by":"first_of","queries":[named("a"), named("b")]}]}),
+            json!({"order": [{"by":"column","field":"level","when":named("b")}]}),
+            json!({"order": [{"by":"words","field":"seq","sets":[set]}]}),
+            json!({"leave_out": [{"by":[], "against":named("b")}]}),
+            json!({"leave_out": [{"by":[], "unless":named("b")}]}),
+        ] {
+            refused(all(), one.clone(), request);
+        }
+        // a name given twice, and in the list itself one no earlier entry has, asked or not
+        let inside = |name: &str| json!({"type":"bool","should":[{"type":"boost","query":named(name),"boost":2.0}]});
+        refused(all(), json!([entry("a", all()), entry("a", all())]), json!({}));
+        refused(all(), json!([entry("a", inside("nowhere"))]), json!({}));
+        refused(all(), json!([entry("a", inside("a"))]), json!({}));
+        refused(all(), json!([entry("a", inside("b")), entry("b", all())]), json!({}));
+        assert!(search(inside("b"), json!([entry("a", all()), entry("b", inside("a"))]), json!({})).unwrap() > 0);
+        // nothing gives a name outside a search
+        let name: DocQuery = serde_json::from_value(inside("a")).unwrap();
+        let error = index.build_query(&name).map(drop).unwrap_err().to_string();
+        assert!(error.contains("no query is named 'a'"), "{error}");
+        let error = index.writer(20_000_000, 1).unwrap().delete(&name).unwrap_err().to_string();
+        assert!(error.contains("no query is named 'a'"), "{error}");
+    }
+
     /// Words standing at one position, and more than sixteen different words.
     #[test]
     fn closeness_of_words_sharing_positions() {
@@ -941,6 +1314,26 @@ mod ordered {
             let order = json!([{"by":"closeness","field":"seq","words":words}]);
             assert_eq!(found(&index, &all, Some(&order)), want, "{words:?}");
         }
+    }
+
+    /// Typed: "a a b"; the other reading: "x". Compared by the words lacking, not by those held.
+    #[test]
+    fn readings_of_different_length_by_the_words_lacking() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DocIndex::create(dir.path(), SchemaSpec::from_json(SPEC).unwrap()).unwrap();
+        let mut writer = index.writer(20_000_000, 1).unwrap();
+        let texts = [("t", "a"), ("t", "a b"), ("o", "x"), ("o", "y"), ("t", "y"), ("t", "a a b")];
+        for (id, (reading, text)) in texts.iter().enumerate() {
+            writer.add(&json!({"id": id, "ord": id, "tags": reading, "seq": text})).unwrap();
+        }
+        writer.commit(None).unwrap();
+        index.reload().unwrap();
+        let typed = term("tags", "t");
+        let other = json!({"type":"bool","must_not":[typed]});
+        let order = json!([{"by":"words","field":"seq","sets":[{"values":["a"],"wanted":2,"when":typed},
+            {"values":["b"],"when":typed}, {"values":["x"],"when":other}]}]);
+        // lacking: 2 and 5 none, 1 and 3 one, 0 two, 4 three
+        assert_eq!(found(&index, &json!({"type":"all"}), Some(&order)), [2, 5, 1, 3, 0, 4]);
     }
 
     #[test]
@@ -998,6 +1391,19 @@ mod ordered {
         want.sort_by_key(|row| std::cmp::Reverse(row.0));
         assert!(want.len() > 50);
         assert_eq!(rows(&ordered), want);
+        // and of the matches kept alone
+        request["leave_out"] = json!([{"group":[{"by":"column","field":"level"}],"by":[{"by":"column","field":"name"}]}]);
+        for is_ordered in [true, false] {
+            if !is_ordered {
+                request["order"] = json!(null);
+                want = rows(&plain);
+            }
+            let few = rows(&index.search(&query, &serde_json::from_value(request.clone()).unwrap()).unwrap());
+            assert!(!few.is_empty() && few.len() < want.len());
+            let ids: BTreeSet<u64> = few.iter().map(|row| row.0).collect();
+            want.retain(|row| ids.contains(&row.0));
+            assert_eq!(few, want);
+        }
     }
 
     #[test]
@@ -1019,14 +1425,39 @@ mod ordered {
             json!([{"by":"first_of","queries":[{"type":"covered","field":"tags","values":["a"],"count":"delta"}]}]),
         ] {
             assert!(search(all(), json!({"order": order}), None).is_err(), "{order}");
+            // (also when nothing is found)
+            assert!(search(term("seq", "none"), json!({"order": order}), None).is_err(), "{order}");
         }
         assert!(search(all(), json!({"scores": true, "order": []}), None).is_err());
+        // a row's key has room for 2048 bits; a closeness step takes over 32
+        let close = |word: u64| json!({"by":"closeness","field":"seq","words":[format!("w{word}")]});
+        let steps = |count: u64| json!({"order": (0..count).map(close).collect::<Vec<_>>()});
+        assert!(search(all(), steps(40), None).is_ok());
+        assert!(search(all(), steps(70), None).is_err());
         assert!(search(covered, json!({}), None).is_err());
+        assert!(search(json!({"type":"in_order","field":"seq","words":["a"]}), json!({}), None).is_err());
+        let rule = json!([{"by":[{"by":"column","field":"level"}]}]);
+        assert!(search(all(), json!({"scores": true, "leave_out": rule}), None).is_err());
+        assert!(serde_json::from_value::<MatchRequest>(json!({"leave_out": [{"group": []}]})).is_err());
+        let unplaced = json!({"type":"in_order","field":"tags","words":["a","b"]});
+        assert!(search(all(), json!({"leave_out": [{"by": [], "unless": unplaced}]}), None).is_err());
         assert!(search(term("level", 1), json!({}), None).is_err()); // (a search reads terms, not columns)
         let token = CancelToken::new();
         token.cancel();
         let order = json!({"order":[{"by":"column","field":"level"}]});
         assert!(matches!(search(all(), order, Some(&token)), Err(Error::Cancelled)));
+        assert!(matches!(search(all(), json!({"leave_out": rule}), Some(&token)), Err(Error::Cancelled)));
+        // the search is done, its rows are read and sorted
+        for request in [
+            json!({"order": []}),
+            json!({"order": [{"by":"column","field":"name"}]}),
+            json!({"order": [{"by":"first_of","queries":[term("seq", "a")]}]}),
+            json!({"leave_out": rule}),
+        ] {
+            let request: MatchRequest = serde_json::from_value(request).unwrap();
+            assert!(!index.plan_for_tests(&request, &CancelToken::new()).unwrap().is_empty());
+            assert!(matches!(index.plan_for_tests(&request, &token), Err(Error::Cancelled)));
+        }
     }
 
     #[test]
