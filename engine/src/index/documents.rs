@@ -202,11 +202,14 @@ mod batch {
 /// it (of a segment read in parts, before the parts start), from the segment's first found row to its
 /// last, once for all steps. A prefix, a pattern, a
 /// fuzzy word or a range has one weight for the search and the steps, however often it is asked. A
-/// named query ([`NamedQuery`]) is planned once, and tested once per row.
+/// named query ([`NamedQuery`]) is planned once, and tested once per row or window.
 ///
 /// Rows can be left out first ([`LeaveOut`]). All steps, of the rules and of the order, have their
 /// place in the one key: those the rules ask are read for every row found, the others for the rows
 /// kept, and none twice. A request's flags are steps of one query each, outside the order.
+///
+/// Where rows stand close together the steps are answered for a window of them at once, as bits
+/// ([`Window`]); scattered rows are asked one by one.
 ///
 /// Many rows are read and sorted in parts on the search pool ([`part_rows`]); no result depends on
 /// the parts.
@@ -223,7 +226,8 @@ pub mod order {
     use tantivy::postings::Postings;
     use tantivy::query::{DocUnion, EmptyScorer, EnableScoring, Explanation, Query, Scorer, TermLists, Weight};
     use tantivy::schema::{Field, IndexRecordOption};
-    use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term, TERMINATED};
+    use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, Term, TinySet};
+    use tantivy::{BLOCK_NUM_TINYBITSETS, BLOCK_WINDOW, TERMINATED};
 
     use super::{bad, batch_terms, place_named, DocIndex, DocQuery, NamedQuery};
     use crate::index::schema::{FieldSpec, FieldType};
@@ -377,7 +381,8 @@ pub mod order {
         }
     }
 
-    /// A query asked of one row at a time, answered with as little reading as it takes: the words
+    /// A query asked of one row at a time, or of a window of rows at once ([`Test::is_bits`]), answered
+    /// with as little reading as it takes: the words
     /// from their lists, a fast number field from its column. (tantivy's own boolean scorer looks for
     /// its next match, and holds a cursor per clause; a step asks only of the rows found, and one
     /// cursor per word set serves all steps.)
@@ -442,6 +447,36 @@ pub mod order {
         by: Vec<usize>,
         against: Option<usize>,
         unless: Option<usize>,
+    }
+
+    impl Test {
+        /// Whether bits answer it for a window of rows: it needs no word's positions, and no scorer.
+        fn is_bits(&self, plan: &Plan) -> bool {
+            match self {
+                Test::All | Test::Words(_) | Test::Column { .. } | Test::Covered { .. } => true,
+                Test::InOrder(_) | Test::Other(_) => false,
+                Test::Named(place) => plan.named[*place].as_ref().is_some_and(|test| test.is_bits(plan)),
+                Test::Bool { must, should, must_not } => {
+                    must.iter().chain(should).chain(must_not).all(|test| test.is_bits(plan))
+                }
+            }
+        }
+    }
+
+    impl Step {
+        /// Whether a window of rows is read for it at once ([`RowReader::put_window`]).
+        fn is_bits(&self, plan: &Plan) -> bool {
+            self.when.as_ref().is_none_or(|when| when.is_bits(plan))
+                && match &self.by {
+                    By::FirstOf(tests) => tests.iter().all(|test| test.is_bits(plan)),
+                    By::Number { .. } => true,
+                    By::Text { .. } => false,
+                    By::Words(sets) => {
+                        sets.iter().all(|s| s.wanted == 1 && s.when.as_ref().is_none_or(|when| when.is_bits(plan)))
+                    }
+                    By::Closeness(words) => words.words.len() == 1,
+                }
+        }
     }
 
     enum By {
@@ -738,7 +773,7 @@ pub mod order {
             searcher: &Searcher,
             found: &mut [Vec<DocId>],
             cancel: Option<&CancelToken>,
-        ) -> Result<(Vec<usize>, Vec<u64>)> {
+        ) -> Result<(Vec<u32>, Vec<u64>)> {
             let segments = searcher.segment_readers();
             let numbers = |segment: &SegmentReader| -> Result<Vec<Option<Column<u64>>>> {
                 let open = |(name, column_type): &(String, ColumnType)| {
@@ -874,6 +909,16 @@ pub mod order {
         PART_ROWS.store(rows, Ordering::Relaxed);
     }
 
+    /// A window of so many rows found is read as bits. (Timed on one core over 464 searches, most of
+    /// few rows: 16 and 64 did as well as each other, and neither slowed the small ones.)
+    static WINDOW_ROWS: AtomicUsize = AtomicUsize::new(16);
+
+    /// Tests only (process-wide): from how many rows a window is read as bits. No result depends on it.
+    #[doc(hidden)]
+    pub fn set_window_rows_for_tests(rows: usize) {
+        WINDOW_ROWS.store(rows, Ordering::Relaxed);
+    }
+
     /// The rows of each part `rows` rows are worth working on in: at most two parts a thread of the
     /// search pool; all of them for few rows (the pool is not asked) or a pool of one thread.
     fn part_rows(rows: usize) -> usize {
@@ -969,6 +1014,79 @@ pub mod order {
         }
     }
 
+    /// How many of `docs` are read next, and whether as a window: the rows of the first one's window
+    /// when they are enough ([`WINDOW_ROWS`]), else those up to the next such window.
+    fn next_block(docs: &[DocId]) -> (usize, bool) {
+        let enough = WINDOW_ROWS.load(Ordering::Relaxed);
+        let window = |docs: &[DocId]| {
+            let end = docs[0] - docs[0] % BLOCK_WINDOW + BLOCK_WINDOW;
+            docs[..docs.len().min(BLOCK_WINDOW as usize)].partition_point(|&doc| doc < end)
+        };
+        let mut rows = window(docs);
+        if rows >= enough {
+            return (rows, true);
+        }
+        while rows < BLOCK.min(docs.len()) {
+            match window(&docs[rows..]) {
+                more if more >= enough => break,
+                more => rows += more,
+            }
+        }
+        (rows, false)
+    }
+
+    /// The rows in the order of their keys, those with one key as they stand; `last` are the bits of
+    /// the last step. None: they are better sorted one by one (short runs, or most reach into others).
+    ///
+    /// Rows added together mostly stand in order already. Such a run, alike in every step before the
+    /// last, moves as one; runs that reach into each other are sorted together.
+    fn ordered_by_runs<const N: usize>(rows: &[[u64; N]], last: &[u64; N]) -> Option<Vec<u32>> {
+        let key = |row: u32| (&rows[row as usize], row);
+        let goes_on = |row: usize| {
+            let (before, after) = (&rows[row - 1], &rows[row]);
+            before <= after && (0..N).all(|word| (before[word] ^ after[word]) & !last[word] == 0)
+        };
+        let mut runs: Vec<Range<u32>> = Vec::new();
+        let mut start = 0;
+        for end in 1..=rows.len() {
+            if end == rows.len() || !goes_on(end) {
+                if runs.len() > rows.len() / 4 {
+                    return None;
+                }
+                runs.push(start as u32..end as u32);
+                start = end;
+            }
+        }
+        runs.sort_unstable_by(|a, b| key(a.start).cmp(&key(b.start)));
+        let mut order: Vec<u32> = Vec::with_capacity(rows.len());
+        // Where the runs that reach into each other start in `order`, whether there are two, and
+        // the last of their rows.
+        let (mut from, mut mixed, mut end) = (0, false, 0);
+        for run in runs {
+            let (first, last) = (run.start, run.end - 1);
+            if order.is_empty() || key(first) > key(end) {
+                if mixed {
+                    if order.len() - from > rows.len() / 2 {
+                        return None;
+                    }
+                    order[from..].sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
+                }
+                (from, mixed, end) = (order.len(), false, last);
+            } else {
+                mixed = true;
+                end = if key(last) > key(end) { last } else { end };
+            }
+            order.extend(first..=last);
+        }
+        if mixed {
+            if order.len() - from > rows.len() / 2 {
+                return None;
+            }
+            order[from..].sort_unstable_by(|&a, &b| key(a).cmp(&key(b)));
+        }
+        Some(order)
+    }
+
     /// Takes the rows not `kept` out.
     fn retain<T>(rows: &mut Vec<T>, kept: &[bool]) {
         let mut kept = kept.iter();
@@ -987,9 +1105,9 @@ pub mod order {
             segments: &[SegmentReader],
             found: &mut [Vec<DocId>],
             cancel: Option<&CancelToken>,
-        ) -> Result<(Vec<usize>, Vec<u64>)> {
-            // (key: the larger, the earlier; the row's number is set at the end)
-            let mut rows = vec![([0u64; N], 0usize); found.iter().map(Vec::len).sum()];
+        ) -> Result<(Vec<u32>, Vec<u64>)> {
+            // (each row's key: the larger, the earlier)
+            let mut rows = vec![[0u64; N]; found.iter().map(Vec::len).sum()];
             if !self.plan.rules.is_empty() {
                 self.read(true, segments, found, &mut rows, cancel)?;
                 let kept = self.kept(&rows, cancel)?;
@@ -1008,25 +1126,29 @@ pub mod order {
             self.read(false, segments, found, &mut rows, cancel)?;
             let words = self.plan.flags.len().div_ceil(64);
             let mut flags = vec![0u64; rows.len() * words];
-            for (row, (key, _)) in rows.iter().enumerate() {
+            for (row, key) in rows.iter().enumerate() {
                 for (flag, &step) in self.plan.flags.iter().enumerate() {
                     let bit = is_set(key, self.steps[step].bits.start);
                     flags[row * words + flag / 64] |= u64::from(bit) << (flag % 64);
                 }
             }
             let order: [u64; N] = self.mask(0..self.plan.ordering);
-            for (row, (key, number)) in rows.iter_mut().enumerate() {
+            for key in &mut rows {
                 *key = std::array::from_fn(|word| !key[word] & order[word]);
-                *number = row;
             }
             CancelToken::check(cancel)?;
-            if part_rows(rows.len()) < rows.len() {
-                search_pool().install(|| rows.par_sort_unstable());
-            } else {
-                rows.sort_unstable();
+            let last = self.mask(self.plan.ordering.checked_sub(1));
+            if let Some(ordered) = ordered_by_runs(&rows, &last) {
+                return Ok((ordered, flags));
             }
-            // (from a borrow: collected in place, the numbers would keep the keys' memory)
-            Ok((rows.iter().map(|&(_, row)| row).collect(), flags))
+            let mut ordered: Vec<u32> = (0..rows.len() as u32).collect();
+            let by_key = |&a: &u32, &b: &u32| (&rows[a as usize], a).cmp(&(&rows[b as usize], b));
+            if part_rows(rows.len()) < rows.len() {
+                search_pool().install(|| ordered.par_sort_unstable_by(by_key));
+            } else {
+                ordered.sort_unstable_by(by_key);
+            }
+            Ok((ordered, flags))
         }
 
         /// The named queries a step of the rules is made of alone, each with its bit in a row's key:
@@ -1049,7 +1171,7 @@ pub mod order {
             ruled: bool,
             segments: &[SegmentReader],
             found: &[Vec<DocId>],
-            rows: &mut [([u64; N], usize)],
+            rows: &mut [[u64; N]],
             cancel: Option<&CancelToken>,
         ) -> Result<()> {
             let steps: Vec<&PlacedStep<'_>> = self.steps.iter().filter(|s| s.step.ruled == ruled).collect();
@@ -1065,6 +1187,8 @@ pub mod order {
             }
             let answered = if ruled { Vec::new() } else { self.answered() };
             let this = &*self;
+            let (at_once, one_by_one): (Vec<_>, Vec<_>) = steps.iter().copied().partition(|s| s.step.is_bits(this.plan));
+            let apart = Asked::of(this.plan, one_by_one.iter().map(|step| step.step), &answered).sets;
             let (all, size) = (rows.len(), part_rows(rows.len()));
             // (segment, the first row's place in it, docs, keys)
             let mut parts = Vec::new();
@@ -1075,27 +1199,42 @@ pub mod order {
                 let own = docs.chunks(size).zip(own.chunks_mut(size)).enumerate();
                 parts.extend(own.map(|(part, (docs, rows))| (ord, part * size, docs, rows)));
             }
-            let read = |(ord, start, docs, rows): (usize, usize, &[DocId], &mut [([u64; N], usize)])| -> Result<()> {
-                let mut reader = RowReader::new(this, ord, &segments[ord], docs[0]..docs[docs.len() - 1] + 1);
-                let mut rows = rows.iter_mut();
-                for (block, docs) in docs.chunks(BLOCK).enumerate() {
+            let read = |(ord, start, docs, rows): (usize, usize, &[DocId], &mut [[u64; N]])| -> Result<()> {
+                let own = docs[0]..docs[docs.len() - 1] + 1;
+                let mut reader = RowReader::new(this, ord, &segments[ord], own, &apart);
+                let mut from = 0;
+                while from < docs.len() {
                     CancelToken::check(cancel)?;
-                    reader.block = docs;
-                    reader.values.iter_mut().for_each(Vec::clear);
-                    for (at, (&doc, (key, _))) in docs.iter().zip(&mut rows).enumerate() {
+                    let (rows_read, in_window) = next_block(&docs[from..]);
+                    let block = from..from + rows_read;
+                    let (docs, rows) = (&docs[block.clone()], &mut rows[block]);
+                    if in_window {
+                        reader.start_window(docs);
+                        for &(named, bit) in &answered {
+                            let held = reader.window.filter(&reader.window.found, |row| is_set(&rows[row], bit));
+                            reader.window.named[named] = Some(held);
+                        }
+                        at_once.iter().for_each(|step| reader.put_window(step, rows));
+                    } else {
+                        reader.start_block(docs);
+                    }
+                    let steps = if in_window { &one_by_one } else { &steps };
+                    let rows = if steps.is_empty() { &mut [] } else { rows };
+                    for (at, (&doc, key)) in docs.iter().zip(rows).enumerate() {
                         reader.doc = doc;
                         reader.at = at;
                         for &(named, bit) in &answered {
                             reader.answers[named] = (doc, is_set(key, bit));
                         }
-                        let text = |column: usize| this.texts[column][ord][start + block * BLOCK + at];
-                        for step in &steps {
+                        let text = |column: usize| this.texts[column][ord][start + from + at];
+                        for step in steps {
                             reader.put(step, text, &mut Key { words: &mut *key, end: step.bits.start });
                         }
                     }
                     if let Some(error) = reader.error.take() {
                         return Err(error.into());
                     }
+                    from += rows_read;
                 }
                 Ok(())
             };
@@ -1160,7 +1299,7 @@ pub mod order {
 
         /// Which rows the rules keep. Each rule finds the groups of the rows that can go, then the
         /// first row of each, and holds the rows that can go against it.
-        fn kept<const N: usize>(&self, rows: &[([u64; N], usize)], cancel: Option<&CancelToken>) -> Result<Vec<bool>> {
+        fn kept<const N: usize>(&self, rows: &[[u64; N]], cancel: Option<&CancelToken>) -> Result<Vec<bool>> {
             const NONE: u32 = u32::MAX;
             let mut kept = vec![true; rows.len()];
             for rule in &self.plan.rules {
@@ -1169,22 +1308,22 @@ pub mod order {
                 let by: Vec<_> = rule.by.iter().flat_map(|&step| self.words::<N>([step])).collect();
                 let against = self.words::<N>(rule.against);
                 let unless = rule.unless.map(|step| self.words::<N>([step]));
-                let holds = |row: usize, bits: &[(usize, u64)]| bits.iter().all(|&(at, bits)| rows[row].0[at] & bits == bits);
+                let holds = |row: usize, bits: &[(usize, u64)]| bits.iter().all(|&(at, bits)| rows[row][at] & bits == bits);
                 let can_go = |row: usize| kept[row] && !unless.as_ref().is_some_and(|unless| holds(row, unless));
                 let Some(from) = (0..rows.len()).find(|&row| can_go(row)) else {
                     continue;
                 };
                 let is_before = |row: usize, other: usize| {
-                    let mut both = by.iter().map(|&(at, bits)| (rows[row].0[at] & bits, rows[other].0[at] & bits));
+                    let mut both = by.iter().map(|&(at, bits)| (rows[row][at] & bits, rows[other][at] & bits));
                     both.find(|(a, b)| a != b).is_some_and(|(a, b)| a > b)
                 };
                 // The rows of a group mostly stand together: only the first of a run is looked up.
                 let is_same_group = |row: usize, other: usize| {
-                    group.iter().all(|&(at, bits)| (rows[row].0[at] ^ rows[other].0[at]) & bits == 0)
+                    group.iter().all(|&(at, bits)| (rows[row][at] ^ rows[other][at]) & bits == 0)
                 };
                 let key_of = |row: usize| {
                     let mut key = [0; N];
-                    group.iter().for_each(|&(at, bits)| key[at] = rows[row].0[at] & bits);
+                    group.iter().for_each(|&(at, bits)| key[at] = rows[row][at] & bits);
                     key
                 };
                 // the groups of the rows that can go, by their place in `firsts`
@@ -1238,6 +1377,72 @@ pub mod order {
         }
     }
 
+    /// Some of the docs of a window, a bit each.
+    type Bits = [u64; BLOCK_NUM_TINYBITSETS];
+
+    const NO_BITS: Bits = [0; BLOCK_NUM_TINYBITSETS];
+
+    fn both(a: &Bits, b: &Bits) -> Bits {
+        std::array::from_fn(|word| a[word] & b[word])
+    }
+
+    fn without(a: &Bits, b: &Bits) -> Bits {
+        std::array::from_fn(|word| a[word] & !b[word])
+    }
+
+    /// The rows found among [`BLOCK_WINDOW`] docs, and what was asked of them: a word set or a named
+    /// query is asked once, whatever the steps that need it.
+    struct Window {
+        /// The docs start here; none: rows are asked one by one.
+        start: Option<DocId>,
+        found: Bits,
+        /// The rows found before each word of bits.
+        before: [usize; BLOCK_NUM_TINYBITSETS],
+        /// The word sets rows of a window are asked one by one too: windows have a cursor of their
+        /// own for these (every other set has one cursor for all, past each window it filled).
+        apart: Vec<bool>,
+        unions: Vec<Option<DocUnion>>,
+        /// Per word set, its answer.
+        sets: Vec<Option<Bits>>,
+        named: Vec<Option<Bits>>,
+        /// Per row, how many word sets of a step it holds.
+        counts: Vec<u64>,
+    }
+
+    impl Window {
+        /// Calls `row` with the place among the rows found of each of `bits`, some of them.
+        fn each(&self, bits: &Bits, mut row: impl FnMut(usize)) {
+            for (word, &found) in self.found.iter().enumerate() {
+                let (mut rest, before) = (bits[word], self.before[word]);
+                if rest == found {
+                    (before..before + found.count_ones() as usize).for_each(&mut row);
+                    continue;
+                }
+                while rest != 0 {
+                    let bit = rest & rest.wrapping_neg();
+                    row(before + (found & (bit - 1)).count_ones() as usize);
+                    rest ^= bit;
+                }
+            }
+        }
+
+        /// Those of `bits` whose row (its place among the rows found) `holds`.
+        fn filter(&self, bits: &Bits, mut holds: impl FnMut(usize) -> bool) -> Bits {
+            let mut held = NO_BITS;
+            for (word, &found) in self.found.iter().enumerate() {
+                let mut rest = bits[word];
+                while rest != 0 {
+                    let bit = rest & rest.wrapping_neg();
+                    if holds(self.before[word] + (found & (bit - 1)).count_ones() as usize) {
+                        held[word] |= bit;
+                    }
+                    rest ^= bit;
+                }
+            }
+            held
+        }
+    }
+
     /// Reads what the steps ask of a segment's rows, in ascending order.
     struct RowReader<'a> {
         searcher: &'a Searcher,
@@ -1267,10 +1472,18 @@ pub mod order {
         doc: DocId,
         /// Its place in the block.
         at: usize,
+        window: Window,
     }
 
     impl<'a> RowReader<'a> {
-        fn new(rows: &'a Rows<'_>, ord: usize, segment: &'a SegmentReader, docs: Range<DocId>) -> RowReader<'a> {
+        /// `apart`: the word sets asked one by one in a window.
+        fn new(
+            rows: &'a Rows<'_>,
+            ord: usize,
+            segment: &'a SegmentReader,
+            docs: Range<DocId>,
+            apart: &[bool],
+        ) -> RowReader<'a> {
             let sets = &rows.plan.sets[..];
             let others = &rows.plan.others[..];
             RowReader {
@@ -1292,11 +1505,203 @@ pub mod order {
                 places: Vec::new(),
                 doc: 0,
                 at: 0,
+                window: Window {
+                    start: None,
+                    found: NO_BITS,
+                    before: [0; BLOCK_NUM_TINYBITSETS],
+                    apart: apart.to_vec(),
+                    unions: std::iter::repeat_with(|| None).take(sets.len()).collect(),
+                    sets: vec![None; sets.len()],
+                    named: vec![None; rows.plan.named.len()],
+                    counts: Vec::new(),
+                },
+            }
+        }
+
+        /// The rows read next, one by one.
+        fn start_block(&mut self, docs: &'a [DocId]) {
+            self.block = docs;
+            self.values.iter_mut().for_each(Vec::clear);
+            self.window.start = None;
+        }
+
+        /// The rows read next: all those found of the window of the first.
+        fn start_window(&mut self, docs: &'a [DocId]) {
+            self.start_block(docs);
+            let window = &mut self.window;
+            let start = docs[0] - docs[0] % BLOCK_WINDOW;
+            window.start = Some(start);
+            window.found = NO_BITS;
+            for doc in docs {
+                let at = doc - start;
+                window.found[(at / 64) as usize] |= 1 << (at % 64);
+            }
+            let mut before = 0;
+            for (word, found) in window.found.iter().enumerate() {
+                window.before[word] = before;
+                before += found.count_ones() as usize;
+            }
+            window.sets.fill(None);
+            window.named.fill(None);
+        }
+
+        /// The term set's lists, opened by the first who asks (None: they could not be).
+        fn lists(&mut self, set: usize) -> Option<Arc<TermLists>> {
+            let opened = &self.opened[set];
+            if opened.get().is_none() {
+                match self.sets[set].open(self.segment, self.docs.clone()) {
+                    Ok(lists) => drop(opened.set(Arc::new(lists))),
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            opened.get().cloned()
+        }
+
+        /// The window's rows a term of the set is in.
+        fn set_bits(&mut self, set: usize) -> Bits {
+            if let Some(bits) = self.window.sets[set] {
+                return bits;
+            }
+            let apart = self.window.apart[set];
+            let made = if apart { &self.window.unions[set] } else { &self.cursors[set] };
+            if made.is_none() {
+                let made = self.lists(set).map(DocUnion::new);
+                *(if apart { &mut self.window.unions[set] } else { &mut self.cursors[set] }) = made;
+            }
+            let window = &mut self.window;
+            let union = if apart { &mut window.unions[set] } else { &mut self.cursors[set] };
+            let mut docs = [TinySet::empty(); BLOCK_NUM_TINYBITSETS];
+            if let (Some(union), Some(start)) = (union, window.start) {
+                union.fill_bitset_block(start, &mut docs);
+            }
+            let bits = both(&docs.map(|docs| u64::from_le_bytes(docs.into_bytes())), &window.found);
+            window.sets[set] = Some(bits);
+            bits
+        }
+
+        /// Those of `within`, some of the window's rows, that match ([`Test::is_bits`]).
+        fn bits(&mut self, test: &Test, within: &Bits) -> Bits {
+            if *within == NO_BITS {
+                return NO_BITS;
+            }
+            match test {
+                Test::All => *within,
+                Test::Words(set) => both(&self.set_bits(*set), within),
+                Test::Column { column, values } => match &self.numbers[*column] {
+                    Some(numbers) if numbers.get_cardinality() == Cardinality::Multivalued => {
+                        let holds = |row: usize| numbers.values_for_doc(self.block[row]).any(|v| values.holds(v));
+                        self.window.filter(within, holds)
+                    }
+                    _ => {
+                        self.read_numbers(*column);
+                        let read = &self.values[*column];
+                        self.window.filter(within, |row| read[row].is_some_and(|v| values.holds(v)))
+                    }
+                },
+                Test::Covered { sets, count } => {
+                    let mut held = std::mem::take(&mut self.window.counts);
+                    held.clear();
+                    held.resize(self.block.len(), 0);
+                    for &set in sets {
+                        let holding = both(&self.set_bits(set), within);
+                        self.window.each(&holding, |row| held[row] += 1);
+                    }
+                    self.read_numbers(*count);
+                    let own = &self.values[*count];
+                    let covered = self.window.filter(within, |row| own[row].is_some_and(|n| n != 0 && held[row] >= n));
+                    self.window.counts = held;
+                    covered
+                }
+                Test::Named(place) => {
+                    if self.window.named[*place].is_none() {
+                        let (named, found) = (self.named, self.window.found);
+                        let test = named[*place].as_ref().expect("planned where it is asked");
+                        self.window.named[*place] = Some(self.bits(test, &found));
+                    }
+                    both(&self.window.named[*place].expect("set above"), within)
+                }
+                Test::Bool { must, should, must_not } => {
+                    let mut bits = if !must.is_empty() {
+                        must.iter().fold(*within, |bits, test| self.bits(test, &bits))
+                    } else if !should.is_empty() {
+                        let none = should.iter().fold(*within, |rest, test| without(&rest, &self.bits(test, &rest)));
+                        without(within, &none)
+                    } else if !must_not.is_empty() {
+                        *within
+                    } else {
+                        NO_BITS
+                    };
+                    for test in must_not {
+                        bits = without(&bits, &self.bits(test, &bits));
+                    }
+                    bits
+                }
+                Test::InOrder(_) | Test::Other(_) => unreachable!("asked one by one"),
+            }
+        }
+
+        /// [`put`](Self::put) for all the window's rows, whose keys these are ([`Step::is_bits`]).
+        fn put_window<const N: usize>(
+            &mut self,
+            PlacedStep { step, min, max, bits: place }: &PlacedStep<'_>,
+            keys: &mut [[u64; N]],
+        ) {
+            let found = self.window.found;
+            let within = step.when.as_ref().map_or(found, |when| self.bits(when, &found));
+            let mut put = |row: usize, values: &[(u32, u64)]| {
+                let mut key = Key { words: &mut keys[row], end: place.start };
+                values.iter().for_each(|&(width, value)| key.put(width, value));
+            };
+            match &step.by {
+                By::FirstOf(tests) => {
+                    let width = bits(tests.len() as u64);
+                    let mut rest = within;
+                    for (at, test) in tests.iter().enumerate() {
+                        let first = self.bits(test, &rest);
+                        rest = without(&rest, &first);
+                        self.window.each(&first, |row| put(row, &[(width, (tests.len() - at) as u64)]));
+                    }
+                }
+                By::Number { column, descending } => {
+                    self.read_numbers(*column);
+                    let (values, width) = (&self.values[*column], bits(max.saturating_sub(*min)));
+                    self.window.each(&within, |row| {
+                        if let Some(v) = values[row] {
+                            put(row, &[(1, 1), (width, if *descending { v - min } else { max - v })]);
+                        }
+                    });
+                }
+                By::Words(sets) => {
+                    let mut held = std::mem::take(&mut self.window.counts);
+                    held.clear();
+                    held.resize(self.block.len(), 0);
+                    // (a named query of a `when` can count in `Window::counts` too: it has its own meanwhile)
+                    for CountedSet { set, when, .. } in sets {
+                        let applies = when.as_ref().map_or(within, |when| self.bits(when, &within));
+                        let holding = if applies == NO_BITS { NO_BITS } else { both(&self.set_bits(*set), &applies) };
+                        let lacking = without(&applies, &holding);
+                        self.window.each(&without(&within, &lacking), |row| held[row] += 1);
+                    }
+                    let width = bits(all_wanted(sets));
+                    self.window.each(&within, |row| put(row, &[(width, held[row])]));
+                    self.window.counts = held;
+                }
+                By::Closeness(words) => {
+                    let held = both(&self.set_bits(words.sets[0]), &within);
+                    self.window.each(&held, |row| put(row, &[(bits(1), 1), (1, 1), (SPAN_BITS, u64::from(u32::MAX))]));
+                }
+                By::Text { .. } => unreachable!("asked one by one"),
             }
         }
 
         /// The row's first value in a number column.
         fn number(&mut self, column: usize) -> Option<u64> {
+            self.read_numbers(column);
+            self.values[column][self.at]
+        }
+
+        /// Reads a number column for the block.
+        fn read_numbers(&mut self, column: usize) {
             let values = &mut self.values[column];
             if values.is_empty() {
                 values.resize(self.block.len(), None);
@@ -1304,23 +1709,12 @@ pub mod order {
                     column.first_vals(self.block, values);
                 }
             }
-            values[self.at]
         }
 
         /// The term set's cursor, when a term of it is in the row.
         fn holding(&mut self, set: usize) -> Option<&mut DocUnion> {
             if self.cursors[set].is_none() {
-                let opened = &self.opened[set];
-                if opened.get().is_none() {
-                    match self.sets[set].open(self.segment, self.docs.clone()) {
-                        Ok(lists) => drop(opened.set(Arc::new(lists))),
-                        Err(error) => {
-                            self.error = Some(error);
-                            return None;
-                        }
-                    }
-                }
-                self.cursors[set] = opened.get().map(|lists| DocUnion::new(lists.clone()));
+                self.cursors[set] = self.lists(set).map(DocUnion::new);
             }
             let cursor = self.cursors[set].as_mut()?;
             cursor.holds(self.doc).then_some(cursor)
@@ -1360,6 +1754,10 @@ pub mod order {
                     let (asked, answer) = self.answers[*place];
                     if asked == self.doc {
                         return answer;
+                    }
+                    if let (Some(start), Some(bits)) = (self.window.start, &self.window.named[*place]) {
+                        let at = self.doc - start;
+                        return bits[(at / 64) as usize] >> (at % 64) & 1 == 1;
                     }
                     let named = self.named;
                     let answer = self.matches(named[*place].as_ref().expect("planned where it is asked"));
@@ -1748,7 +2146,7 @@ impl<T: Clone> Ragged<T> {
     }
 
     /// The matches in `order` (their numbers).
-    fn reordered(&self, order: &[usize]) -> Self {
+    fn reordered(&self, order: &[u32]) -> Self {
         let mut end = 0;
         let starts: Vec<usize> = self
             .counts
@@ -1762,7 +2160,7 @@ impl<T: Clone> Ragged<T> {
             counts: Vec::with_capacity(self.counts.len()),
             values: Vec::with_capacity(self.values.len()),
         };
-        for &row in order {
+        for row in order.iter().map(|&row| row as usize) {
             let count = self.counts[row];
             out.counts.push(count);
             out.values.extend_from_slice(&self.values[starts[row]..starts[row] + count as usize]);
@@ -1942,20 +2340,20 @@ pub struct Matches {
 
 impl Matches {
     /// Puts the matches in `order` (their numbers), with everything read for them.
-    fn reorder(&mut self, order: &[usize]) {
-        self.addresses = order.iter().map(|&row| self.addresses[row]).collect();
+    fn reorder(&mut self, order: &[u32]) {
+        self.addresses = order.iter().map(|&row| self.addresses[row as usize]).collect();
         for column in &mut self.columns {
             match column {
                 ColumnValues::Numbers(values) => *values = values.reordered(order),
-                ColumnValues::Strings(values) => *values = order.iter().map(|&r| std::mem::take(&mut values[r])).collect(),
-                ColumnValues::Bytes(values) => *values = order.iter().map(|&r| std::mem::take(&mut values[r])).collect(),
+                ColumnValues::Strings(values) => *values = order.iter().map(|&r| std::mem::take(&mut values[r as usize])).collect(),
+                ColumnValues::Bytes(values) => *values = order.iter().map(|&r| std::mem::take(&mut values[r as usize])).collect(),
             }
         }
         for positions in &mut self.positions {
             *positions = positions.reordered(order);
         }
         for (bits, words) in [(&mut self.presence, self.presence_words), (&mut self.flags, self.flag_words)] {
-            *bits = order.iter().flat_map(|&row| &bits[row * words..(row + 1) * words]).copied().collect();
+            *bits = order.iter().map(|&row| row as usize).flat_map(|row| &bits[row * words..(row + 1) * words]).copied().collect();
         }
     }
 }
@@ -2260,7 +2658,7 @@ impl DocIndex {
 
     /// Tests only: the plan of `request` carried out on every document, with `cancel`.
     #[doc(hidden)]
-    pub fn plan_for_tests(&self, request: &MatchRequest, cancel: &CancelToken) -> Result<Vec<usize>> {
+    pub fn plan_for_tests(&self, request: &MatchRequest, cancel: &CancelToken) -> Result<Vec<u32>> {
         let (searcher, others) = (self.reader.searcher(), order::Others::new(self));
         let order = request.order.as_deref().unwrap_or_default();
         let plan = order::Plan::new(others, &request.queries, order, &request.leave_out, &request.flags)?;

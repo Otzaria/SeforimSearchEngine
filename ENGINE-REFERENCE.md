@@ -144,14 +144,21 @@ order given (a word given twice must stand there twice). A document with none of
 
 How it works: the search runs as it does without an order. The steps then ask the found rows alone, each segment's in
 index order. Each different set of words the steps ask has its postings (`TermLists`) opened once per segment, when a row
-first asks it and only from the segment's first match to its last (`TermLists::open_within`), and one cursor for all steps
-(`DocUnion::holds` / `term_freq` / positions); a step stops at the first answer. A row's numbers are packed into one
-fixed-width key, and the rows are sorted by it once. Not tantivy's `TopDocs` / `TopNComputer`: they pick
+first asks it and only from the segment's first match to its last (`TermLists::open_within`). Where 16 rows or more stand
+in a window of 1,024 docs, the steps are answered for the whole window at once: each word set and each named query gives one bit
+per doc, once per window for all steps (`DocUnion::fill_bitset_block`, 128 bytes each, reused from window to window), and the
+queries are and / or / not of those words. Scattered rows, and the steps that need positions, a repeated word, a text column or a
+scorer (a fuzzy word, a prefix), are asked row by row. A word set has one cursor for all steps, and a second one only when
+rows of a window are asked it one by one too
+(`DocUnion::holds` / `term_freq` / positions); row by row a step stops at the first answer. A row's numbers are packed into one
+fixed-width key, and the rows are ordered by it once: a run of rows already in order, alike in every step but the last, moves as
+one (documents added together in order), and runs that reach into each other are sorted together; when the runs are short (under four rows
+on average) or most reach into others all rows are sorted one by one. Not tantivy's `TopDocs` / `TopNComputer`: they pick
 the best n of many and reserve room for 2n, here every row is kept. Equal prefix, wildcard, regex, fuzzy and range
 queries, of the steps and of the search, have one weight (a pattern's dictionary walk runs once per segment)
 and the steps one scorer (one more when both a `leave_out` rule and the order's own steps ask it), made when a row first asks it (each part of a split read has its own).
 Such a scorer opens its lists over the whole segment, not only where the matches are, and each scorer anew. A named query
-is tested once per row (once more in the kept rows when both a rule and the order's own steps ask it, unless a rule has it
+is tested once per row or window (once more in the kept rows when both a rule and the order's own steps ask it, unless a rule has it
 as a `first_of` step of its own: then its answer is taken from the key); a query written
 out in several places is tested in each. The steps are checked and planned before the search, from the request and the schema,
 so a wrong one is refused also when nothing is found (only the room of a row's key, 2048 bits, depends on what is found). Then no

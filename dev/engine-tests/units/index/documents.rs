@@ -1323,10 +1323,14 @@ mod ordered {
         assert!(error.contains("no query is named 'a'"), "{error}");
     }
 
+    /// Held by a test that changes the sizes of parts and windows, which all tests share.
+    static SIZES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Rows read, held against the rules and sorted in many parts, in one part, and worked out from
     /// the documents. (A search pool of one thread does not split: there all are one part.)
     #[test]
     fn many_parts_are_as_one() {
+        let _alone = SIZES.lock();
         let (steps, conditions) = (steps(), conditions());
         let (_dir, index, docs) = documents(31, 1200, 3);
         let query = json!({"type":"all"});
@@ -1353,6 +1357,12 @@ mod ordered {
             for part_rows in [1, 7, 150, 500] {
                 assert_eq!(read(part_rows), one, "{part_rows}, {request:?}");
             }
+            // every window as bits, and none
+            for (window_rows, part_rows) in [(1, usize::MAX), (1, 150), (usize::MAX, usize::MAX)] {
+                order::set_window_rows_for_tests(window_rows);
+                assert_eq!(read(part_rows), one, "{window_rows}, {part_rows}, {request:?}");
+            }
+            order::set_window_rows_for_tests(16);
         }
         order::set_part_rows_for_tests(10);
         let token = CancelToken::new();
@@ -1362,6 +1372,103 @@ mod ordered {
         token.cancel();
         assert!(matches!(index.plan_for_tests(&request, &token), Err(Error::Cancelled)));
         order::set_part_rows_for_tests(8 * 1024);
+    }
+
+    /// Full windows beside scattered rows in one segment, read as bits, one by one and mixed, in one
+    /// part and in parts that begin inside a window.
+    #[test]
+    fn windows_are_as_rows() {
+        let _alone = SIZES.lock();
+        let (steps, conditions) = (steps(), conditions());
+        let (_dir, index, _) = documents(47, 9000, 1);
+        // (by its place: whole windows, every 90th row, whole windows again)
+        let taken = |place: usize| (1500..4200).contains(&place) || place >= 7000 || place % 90 == 0;
+        let stored = found(&index, &json!({"type":"all"}), None).into_iter().enumerate();
+        let ids: Vec<u64> = stored.filter(|&(place, _)| taken(place)).map(|(_, id)| id).collect();
+        let query = json!({"type":"terms","field":"id","values":ids});
+        assert_eq!(found(&index, &query, None), ids);
+        let named = json!([{"name":"q","query":compound()}, {"name":"w","query":term("seq", "a")}]);
+        let q = json!({"type":"named","name":"q"});
+        let mut random = Random(47);
+        for round in 0..12 {
+            let order = random.some(1, 3, steps.len());
+            let rules = random_rules(&mut random, 0, &steps, &conditions);
+            let order: Vec<_> = order.iter().map(|&s| steps[s].0.clone()).collect();
+            let mut leave_out = sent(&rules, &steps, &conditions);
+            if round % 2 == 0 {
+                // a rule that has the named query as its step, asked again by the order and a flag
+                let rule = json!({"group":[{"by":"first_of","queries":[q]}, {"by":"column","field":"ord"}],"by":[order[0]]});
+                leave_out.as_array_mut().unwrap().push(rule);
+            }
+            let mut asked = vec![json!({"by":"first_of","queries":[{"type":"bool","must":[q],"must_not":[{"type":"named","name":"w"}]}]})];
+            asked.extend(order);
+            let request = json!({"fast":["id"], "queries":named, "order":asked, "leave_out":leave_out, "flags":[q]});
+            let request: MatchRequest = serde_json::from_value(request).unwrap();
+            let read = |window_rows: usize, part_rows: usize| {
+                order::set_window_rows_for_tests(window_rows);
+                order::set_part_rows_for_tests(part_rows);
+                let matches = index.search(&serde_json::from_value(query.clone()).unwrap(), &request).unwrap();
+                let ids: Vec<u64> = numbers(&matches, 0).into_iter().map(|id| id[0]).collect();
+                (ids, matches.flags)
+            };
+            let one_by_one = read(usize::MAX, usize::MAX);
+            for (window_rows, part_rows) in [(1, usize::MAX), (16, usize::MAX), (16, 700), (1, 333)] {
+                assert_eq!(read(window_rows, part_rows), one_by_one, "{window_rows}, {part_rows}, {request:?}");
+            }
+        }
+        order::set_window_rows_for_tests(16);
+        order::set_part_rows_for_tests(8 * 1024);
+    }
+
+    /// Rows that stand in runs of every kind come out as a plain sort has them.
+    #[test]
+    fn runs_are_ordered_as_rows() {
+        let spec = r#"{"fields":[{"name":"id","type":"u64","indexed":true,"fast":true},
+            {"name":"a","type":"u64","fast":true},{"name":"b","type":"u64","fast":true}],
+            "roles":{"key":"id","sort":"id"}}"#;
+        let mut random = Random(5);
+        let kinds: Vec<(&str, Vec<(u64, u64)>)> = vec![
+            ("none", vec![]),
+            ("one run", (0..600).map(|i| (1, i)).collect()),
+            ("runs apart", (0..600).map(|i| (i / 50 % 3, (11 - i / 50) * 1000 + i % 50)).collect()),
+            ("runs that overlap", (0..600).map(|i| (0, (i / 50) * 30 + i % 50)).collect()),
+            ("some overlap", (0..600).map(|i| (0, if i < 100 { i % 50 * 2 } else { 9000 - i / 50 * 100 + i % 50 })).collect()),
+            ("a run inside another", (0..600).map(|i| (0, if i < 200 { i * 10 } else { 5000 * (i / 50) + i % 50 })).collect()),
+            ("equal keys", (0..600).map(|i| (i / 100 % 2, i / 25 % 4)).collect()),
+            ("runs of four", (0..600).map(|i| (0, (i / 4 * 7919 % 600) * 10 + i % 4)).collect()),
+            ("runs of three", (0..600).map(|i| (0, (i / 3 * 7919 % 600) * 10 + i % 3)).collect()),
+            ("falling", (0..600).map(|i| (0, 600 - i)).collect()),
+            ("random", (0..600).map(|_| (random.below(3), random.below(40))).collect()),
+        ];
+        for (kind, rows) in kinds {
+            let dir = tempfile::tempdir().unwrap();
+            let index = DocIndex::create(dir.path(), SchemaSpec::from_json(spec).unwrap()).unwrap();
+            let mut writer = index.writer(20_000_000, 1).unwrap();
+            for (id, (a, b)) in rows.iter().enumerate() {
+                writer.add(&json!({"id": id, "a": a, "b": b})).unwrap();
+            }
+            writer.commit(None).unwrap();
+            index.reload().unwrap();
+            let column = |field: &str| json!({"by":"column","field":field});
+            // (many steps: a key of several words)
+            let wide: Vec<_> = (0..70).map(|i| json!({"by":"column","field":(["a", "b"][i % 2]),"when":{"type":"range","field":"a","min":i}})).collect();
+            for steps in [vec![column("a"), column("b")], vec![column("b")], [vec![column("a")], wide, vec![column("b")]].concat()] {
+                let one = steps.len() == 1;
+                let mut want: Vec<u64> = (0..rows.len() as u64).collect();
+                if steps.len() < 3 {
+                    want.sort_by_key(|&id| (if one { 0 } else { rows[id as usize].0 }, rows[id as usize].1));
+                } else {
+                    want.sort_by_key(|&id| {
+                        let (a, b) = rows[id as usize];
+                        // rows a step's `when` leaves out are last in it
+                        let wide = (0..70u64).map(|i| if a < i { u64::MAX } else { [a, b][i as usize % 2] });
+                        [vec![a], wide.collect(), vec![b]].concat()
+                    });
+                }
+                let got = found(&index, &json!({"type":"all"}), Some(&json!(steps)));
+                assert_eq!(got, want, "{kind}, {} steps", steps.len());
+            }
+        }
     }
 
     /// Words standing at one position, and more than sixteen different words.
