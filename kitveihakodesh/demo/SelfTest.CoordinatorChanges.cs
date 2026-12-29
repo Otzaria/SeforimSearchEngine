@@ -164,7 +164,8 @@ namespace SeforimSearch.Demo
             Check(!c.IsBusy && c.DescribeResidentState().Contains("engine=none"), "asking opens nothing");
             c.EnsureIndexing();
             WaitIdle(c);
-            Execute(copy, "INSERT INTO line (id, bookId, lineIndex, content, heRef) VALUES (9001, 2, " + LinesPerBook + ", 'sigma', '');" +
+            // (above every line id: the fingerprint sees the highest one)
+            Execute(copy, "INSERT INTO line (id, bookId, lineIndex, content, heRef) VALUES (900001, 2, " + LinesPerBook + ", 'sigma', '');" +
                           "UPDATE book SET contentHash = 2001 WHERE id = 2;");
             Check(c.RebuildIfDbChanged(), "the update started");
             var until = DateTime.UtcNow.AddMinutes(3);
