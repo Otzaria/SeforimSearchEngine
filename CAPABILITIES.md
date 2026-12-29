@@ -23,7 +23,7 @@ Design and details: [ENGINE-REFERENCE.md](ENGINE-REFERENCE.md).
 - Re-sort the index into a new book order without re-indexing (`sort.rs`).
 - FM-index sidecar for suffix / infix / fuzzy term lookups, auto-repaired (`fm_index.rs`).
 - Shared indexes and peers: one search over several indexes (library + user documents), host columns and stored texts (`lines.rs`, `se_shared_index_*`, `se_index_attach_peers`).
-- Generic documents index: host schema; term, terms, prefix, wildcard, regex, fuzzy, range, bool, const, boost queries; every match with fast fields, positions, presence / flag bits; delete by query; term listing (`documents.rs`).
+- Generic documents index: host schema; term, terms, prefix, wildcard, regex, fuzzy, range, bool, const, boost queries; every match with fast fields, positions, presence / flag bits; the matches in an order the host sends (first of several queries, a column, words held, closeness), read from the lists the search itself opened; delete by query; term listing (`documents.rs`).
 - Release rebuildable caches without closing; cold-start page warming (`se_index_release_memory`).
 - Several processes on one index folder (Otzaria + Kitvei HaKodesh): one updater at a time by an OS lock freed when its process dies (`se_update_lock_take`, owner shown by `se_update_owner`, busy error `busy: `), searches during another's update, `se_index_reload_if_changed` to follow it, read-only open, create over an open index replaced in place (`index/locks.rs`).
 

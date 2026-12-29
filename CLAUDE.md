@@ -55,8 +55,8 @@ in one or two lines. Remove entries that turn out to be wrong.
   sort key) and the capabilities run on the fields it names. Book search, the files index and
   the catalog index are each a schema plus rules in the host over ONE generic API, never a
   second side type in Rust. The line index's schema moves out of Rust the same way (features
-  stay; FtsLib parity is the safety check). Applies to C# and Dart alike. All ranking beyond
-  the engine's own capabilities stays in the host.
+  stay; FtsLib parity is the safety check). Applies to C# and Dart alike. Ranking rules
+  stay in the host: the host sends the order, the engine carries it out (documents search `order`).
   Decisions (user, 2026-12-04, after the full audit: "Rust simply extends the capabilities of
   tantivy, it is not specific to our app at all; anything that is truly a search-engine
   capability is done in Rust"):

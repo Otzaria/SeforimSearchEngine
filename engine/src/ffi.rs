@@ -252,7 +252,8 @@ pub unsafe extern "C" fn se_docs_writer_close(writer: *mut DocWriter) {
 }
 
 /// Runs a query tree and returns EVERY match (no cap), in index order
-/// (segment, then document: the sort key's order inside a segment).
+/// (segment, then document: the sort key's order inside a segment) or in the
+/// request's `order`.
 ///
 /// `query_json` nodes, by `"type"`: `all`; `term {field, value}`; `terms
 /// {field, values}`; `prefix {field, value}`; `wildcard {field, pattern}` (`*`,
@@ -265,7 +266,10 @@ pub unsafe extern "C" fn se_docs_writer_close(writer: *mut DocWriter) {
 ///
 /// `request_json` (may be empty): `{"fast": [field], "positions": [{"field",
 /// "value"}], "scores": bool}`: the columns, the terms whose positions are
-/// read per match, and whether scores are computed.
+/// read per match, and whether scores are computed. `"order": [step]`: the
+/// order the matches come in, most important step first (ENGINE-REFERENCE.md,
+/// "The order of a documents search"); inside a step a query may also be
+/// `covered {field, values, count}` (all the document's own words are among the values).
 ///
 /// `cancel` (may be null, from `se_cancel_token_new`): cancelling it stops the
 /// search, which then returns null with a cancelled error.
@@ -2605,7 +2609,7 @@ pub extern "C" fn se_build_info() -> *const c_char {
 /// value they were built for (`NativeAbi.Expected` / `seforimAbiVersion`) and
 /// refuse to load a library with another value. `dev/release/check_sync.py`
 /// fails CI when the three disagree.
-pub const SE_ABI_VERSION: u32 = 99; // what each version changed: ENGINE-REFERENCE.md, "C ABI version history"
+pub const SE_ABI_VERSION: u32 = 100; // what each version changed: ENGINE-REFERENCE.md, "C ABI version history"
 
 /// The C ABI version of this library (see [`SE_ABI_VERSION`]).
 #[no_mangle]

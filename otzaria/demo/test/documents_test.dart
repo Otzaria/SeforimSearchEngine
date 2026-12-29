@@ -96,6 +96,18 @@ void main() {
     });
     m.free();
 
+    m = index.search({'type': 'all'}, fast: ['id'], order: [
+      {
+        'by': 'first_of',
+        'queries': [
+          {'type': 'term', 'field': 'words', 'value': 'x'}
+        ]
+      },
+      {'by': 'column', 'field': 'id', 'descending': true},
+    ]);
+    expect(m.numbers(0).values, [2, 3, 1]);
+    m.free();
+
     expect(index.terms('words', ''), [('x', 1), ('y', 2)]);
     expect(index.terms('words', '', limit: 1), [('x', 1)]);
 

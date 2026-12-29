@@ -57,6 +57,10 @@ namespace SeforimSearch.Demo
                         try { m.Numbers(1); } catch (SeforimEngineException) { threw = true; }
                         Check(threw, "a text column is not numeric");
                     }
+                    using (var m = index.Search(@"{""type"":""all""}", @"{""fast"":[""id""],""order"":[
+                        {""by"":""first_of"",""queries"":[{""type"":""term"",""field"":""words"",""value"":""x""}]},
+                        {""by"":""column"",""field"":""id"",""descending"":true}]}"))
+                        Check(m.Numbers(0).Values.SequenceEqual(new ulong[] { 2, 18446744073709551615, 1 }), "the order asked for");
                     using (var m = index.Search(@"{""type"":""term"",""field"":""id"",""value"":18446744073709551615}", @"{""fast"":[""id""]}"))
                         {
                         Check(m.Count == 1 && m.Numbers(0).Values[0] == ulong.MaxValue && m.Scores().Length == 0, "a u64 above i64 round trips");

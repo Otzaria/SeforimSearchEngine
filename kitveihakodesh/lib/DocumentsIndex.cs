@@ -148,7 +148,7 @@ namespace KitveiHakodesh.Search
         }
 
         /// <summary>Runs a query tree and returns EVERY match (no cap), in index order (segment, then
-        /// document: the sort key's order inside a segment). Query nodes, by <c>"type"</c>: all;
+        /// document: the sort key's order inside a segment) or in the request's <c>order</c>. Query nodes, by <c>"type"</c>: all;
         /// term {field, value}; terms {field, values}; prefix {field, value}; wildcard {field, pattern};
         /// regex {field, pattern}; fuzzy {field, value, distance, transposition, prefix, max_expansions,
         /// expansion_rank} (the last two optional: one cap over the whole index, kept by "edits" or by
@@ -157,7 +157,13 @@ namespace KitveiHakodesh.Search
         /// <paramref name="requestJson"/> (null / empty = nothing extra): <c>{"fast": [field],
         /// "positions": [{"field", "value"}], "presence": [{"field", "value"}], "flags": [query],
         /// "scores": bool}</c> (presence and flags: see <see cref="DocumentMatches.Presence"/> and
-        /// <see cref="DocumentMatches.Flags"/>). Cancelling <paramref name="ct"/> stops the search
+        /// <see cref="DocumentMatches.Flags"/>); <c>"order": [step]</c> (not with scores) = the order the
+        /// matches come in, most important step first. A step, by <c>"by"</c>: first_of {queries};
+        /// column {field, descending}; words {field, sets: [{values, wanted}]}; closeness {field, words};
+        /// each with an optional <c>"when"</c> query (the rows the step tells apart). In a step a term /
+        /// terms / range query also reads a fast number field that is not indexed, and covered {field,
+        /// values, count} matches a document whose own words are all among the values. Details:
+        /// ENGINE-REFERENCE.md, "The order of a documents search". Cancelling <paramref name="ct"/> stops the search
         /// (checked per segment and every 4096 docs) with <see cref="OperationCanceledException"/>.</summary>
         public DocumentMatches Search(string queryJson, string? requestJson = null, CancellationToken ct = default)
         {
@@ -300,7 +306,7 @@ namespace KitveiHakodesh.Search
     }
 
     /// <summary>
-    /// A documents search's matches, in index order. Columns are numbered by their index in the
+    /// A documents search's matches, in index order or the request's <c>order</c>. Columns are numbered by their index in the
     /// request's <c>fast</c>, terms by their index in the request's <c>positions</c>.
     /// </summary>
     public sealed unsafe class DocumentMatches : IDisposable

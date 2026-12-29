@@ -78,6 +78,8 @@ this section only describes how the engine implements it.
   search per sub-query. Text and
   bytes columns are decoded in one ordered dictionary pass per segment.
   `*` and `?` also match a newline. A fast text field takes plain strings only.
+- `order` (ABI 100): the matches, and everything read for them, in the order the host asks for
+  instead of index order; see "The order of a documents search" below.
 - `document` reads a match's stored fields from the view its search ran on; `terms` lists a field's terms by
   prefix with document counts; `delete` by query, `delete_all`, commit with a
   payload, `merge_all`.
@@ -98,6 +100,42 @@ tokens) is sent once per batch and numbers are varints; it decodes into the same
 the wire documents and indexes them through the same path (test
 `batch_and_wire_documents_index_alike`). C#: `DocumentBatch` + `DocumentsWriter.Add(DocumentBatch)`
 (KitveiHakodesh's catalog index: 3.4 GB of wire documents per full build before). Not in Dart.
+
+### The order of a documents search
+
+The host sends the order, the engine carries it out: request key `order`, a list of steps, the most
+important first (ABI 100, `engine/src/index/documents.rs`, module `order`). Rows equal in every step
+stay in index order. Every match comes back; not together with `scores`.
+
+- `{"by":"first_of","queries":[query, ...]}`: by the first of the queries a row matches, rows matching
+  none last (one query: its matches first).
+- `{"by":"column","field":f,"descending":bool}`: by a fast field's first value (number, text or bytes);
+  rows without one last, either way.
+- `{"by":"words","field":f,"sets":[{"values":[word, ...],"wanted":n}, ...]}`: rows holding more of the
+  sets first; a set counts its words' occurrences up to `wanted` (default 1; more needs positions in the field).
+- `{"by":"closeness","field":f,"words":[word, ...]}`: more of the different words found first, then the
+  found ones in the order given, then the smallest distance from the first to the last of them (words standing at one position:
+  distance 0). The field needs positions.
+- Any step takes `"when": query`: it tells apart only the rows matching it. Every other row is in the
+  step equal to a row with nothing to show there (none of the queries, no value, none of the words): last. So a rule that depends on which reading of a query found a row is one step per reading.
+
+A query inside a step is a query tree as above, asked of the found rows alone. There `term`, `terms`
+and `range` on a fast number field read its column (it need not be indexed), and one node more exists:
+`{"type":"covered","field":f,"values":[word, ...],"count":c}`, a document whose own different words
+in `f` are all among the values (`c` = the fast u64 field of how many it has).
+
+How it works: the terms of the search and of all steps are split into groups no query tells apart, and each
+group's postings (`TermLists`) are opened once per segment, through `SharedTermLists`. The search reads them
+in ordinary tantivy boolean queries; the steps ask the same lists by row (`DocUnion::holds` / `term_freq` /
+positions), one cursor per group for all steps, and stop at the first answer. A row's numbers are packed into one
+fixed-width key, and the rows are sorted by it once. Not tantivy's `TopDocs` / `TopNComputer`: they pick
+the best n of many and reserve room for 2n, here every row is kept. Equal prefix, wildcard, regex, fuzzy and range
+queries, of the steps and of the search, have one weight (a pattern's dictionary walk runs once per segment)
+and the steps one scorer, made when a row first asks it. Lists only the steps ask are opened only in a segment
+with a match. Work: the search as without an order, then per row the steps asked (closeness: the words'
+positions in the row times the words), then sorting the rows; a text or bytes column over several
+segments also reads the rows' values. Tests: `units/index/documents.rs` (module `ordered`, against the rules worked out from the
+documents), `documents_order_work.rs` (lists opened).
 
 ### The line index on the host's schema
 
@@ -4410,6 +4448,7 @@ covers one-letter cores at the cap's cut); README "Differences from FtsLib" name
 `SE_ABI_VERSION` (`engine/src/ffi.rs`): what each version changed, newest first (moved here from the
 constant's comment). Add the new version's line here with every bump.
 
+- 100: documents search request key `order` (steps `first_of`, `column`, `words`, `closeness`, each with an optional `when`; query node `covered` inside a step): the matches come in that order; Dart `DocumentsIndex.search(order:)`, C# in the request JSON
 - 99: the regex words of a search in one book, found from the book: se_book_regex_open / _wanted / _add_texts / _request / _free (Dart `BookRegex`; no C# wrapper: the C# package has no regex word); request fields `regex_terms` (beside a word's `regex`; `terms` in a low-level `regex` group), `regex_terms_stamp` and `one_book` (the scope is one book for the regex rules: a book with its notes book); `max_hits` does not cut a line regex in one book; combined search option `semantic.ranking_books` (`{primary, era, category}`: the books whose lines get the ranking's metadata bonuses; Dart / C# `RankingBooks`); `need_texts` can name the semantic side's lines too, asked for after the full-text ones, when the identical-text key is read from the texts; `scan_threads` of se_sss_open is no longer read (one scan runs on one thread), and the `scanThreads` parameters are gone: Dart `SemanticEngine.open`, `AsyncSemanticEngine.open`, `SeforimLibrary.openSemantic`, C# `SemanticEngine.Open`
 - 98: combined search result field `semantic_skipped` (with `semantic_available` false: the semantic side was not asked, so nothing is wrong with it; C# `SemanticSkipped`, Dart `semanticSkipped`); the semantic lines carry the library index's section and `columns.line_hash`, as the full-text ones; SeforimSemanticSearch b4a4aea
 - 97: a saved matcher: se_search_save_matcher (a finished search's matcher as bytes, with a format version of their own) and se_highlighter_open / _highlight / _take_new_terms / _close (the texts located with no index; C# `SearchSession.SaveMatcher` + `Highlighter`, Dart `SearchSession.saveMatcher` + `Highlighter`); error kind 8 (saved matcher unreadable); se_search_window_words (each hit's window and its words from one read of its positions; C# `GetWindowWords`, Dart `windowWords`); a packed snippet's header has an eighth value, window_term_count, and those term ids after the marks (C# `Snippet.WindowTerms`, Dart `Snippet.windowTerms`); among equally tight windows (in words) the one with the typed words in query order, then of typed words only, then the earliest; se_writer_merge_and_close and se_index_build_fm_sidecar take a cancel token as their last argument (null = none); se_sss_window_passages (the passage of a semantic hit's window: the notes placed and the line cut by the set's own recipe, points kept; C# `WindowPassages`, Dart `windowPassages`)

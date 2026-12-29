@@ -596,3 +596,444 @@ fn batch_varints_and_zigzag_values_decode() {
     assert_eq!(ids(&index, json!({"type":"range","field":"delta","min":-2,"max":-2})), [300]);
     assert_eq!(ids(&index, json!({"type":"range","field":"delta","min":0})), [5]);
 }
+
+/// The order of a search, against the same rules worked out from the documents themselves.
+mod ordered {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const SPEC: &str = r#"{"fields":[
+        {"name":"id","type":"u64","indexed":true,"fast":true},
+        {"name":"ord","type":"u64","fast":true},
+        {"name":"level","type":"u64","fast":true},
+        {"name":"delta","type":"i64","fast":true},
+        {"name":"ratio","type":"f64","fast":true},
+        {"name":"marks","type":"u64","fast":true},
+        {"name":"name","type":"text","indexed":true,"fast":true},
+        {"name":"key","type":"bytes","fast":true},
+        {"name":"own","type":"u64","fast":true},
+        {"name":"tags","type":"text","indexed":true},
+        {"name":"seq","type":"text","indexed":true,"positions":true,"tokenizer":"whitespace"}],
+        "roles":{"key":"id","sort":"ord"}}"#;
+
+    const WORDS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    struct Doc {
+        level: u64,
+        delta: Option<i64>,
+        ratio: f64,
+        marks: Vec<u64>,
+        name: Option<String>,
+        key: Vec<u8>,
+        words: Vec<&'static str>,
+    }
+
+    impl Doc {
+        fn holds(&self, word: &str) -> bool {
+            self.words.contains(&word)
+        }
+
+        fn different(&self) -> BTreeSet<&str> {
+            self.words.iter().copied().collect()
+        }
+
+        /// (words found, in order, span), every stretch of the text tried.
+        fn closeness(&self, words: &[&str]) -> (usize, bool, usize) {
+            let mut different: Vec<&str> = Vec::new();
+            for w in words.iter().filter(|w| self.holds(w)) {
+                if !different.contains(w) {
+                    different.push(w);
+                }
+            }
+            let mut from = 0;
+            let in_order = words.iter().filter(|w| self.holds(w)).all(|w| {
+                match self.words[from..].iter().position(|x| x == w) {
+                    Some(at) => {
+                        from += at + 1;
+                        true
+                    }
+                    None => false,
+                }
+            });
+            let mut span = usize::MAX;
+            for first in 0..self.words.len() {
+                for last in first..self.words.len() {
+                    if different.iter().all(|w| self.words[first..=last].contains(w)) {
+                        span = span.min(last - first);
+                    }
+                }
+            }
+            (different.len(), in_order, span)
+        }
+    }
+
+    /// Documents in `commits` segments, one in nine deleted.
+    fn documents(seed: u64, count: u64, commits: u64) -> (tempfile::TempDir, DocIndex, Vec<Doc>) {
+        let mut random = Random(seed);
+        let dir = tempfile::tempdir().unwrap();
+        let index = DocIndex::create(dir.path(), SchemaSpec::from_json(SPEC).unwrap()).unwrap();
+        let mut docs = Vec::new();
+        let mut writer = index.writer(20_000_000, 1).unwrap();
+        for id in 0..count {
+            let doc = Doc {
+                level: random.below(4),
+                delta: (random.below(5) > 0).then(|| random.below(7) as i64 - 3),
+                ratio: random.below(5) as f64 - 2.5,
+                marks: (0..random.below(3)).map(|_| random.below(5)).collect(),
+                name: (random.below(6) > 0).then(|| format!("n{}", random.below(9))),
+                key: vec![random.below(3) as u8 * 100, random.below(3) as u8],
+                words: (0..random.below(7)).map(|_| WORDS[random.below(6) as usize]).collect(),
+            };
+            let mut fields = json!({"id": id, "ord": random.below(1000), "level": doc.level, "ratio": doc.ratio,
+                "marks": doc.marks, "key": seforim_engine::base64::encode(&doc.key), "own": doc.different().len(),
+                "tags": doc.words, "seq": doc.words.join(" ")});
+            if let Some(delta) = doc.delta {
+                fields["delta"] = json!(delta);
+            }
+            if let Some(name) = &doc.name {
+                fields["name"] = json!(name);
+            }
+            writer.add(&fields).unwrap();
+            docs.push(doc);
+            if (id + 1) % count.div_ceil(commits) == 0 {
+                writer.commit(None).unwrap();
+            }
+        }
+        writer.commit(None).unwrap();
+        for id in (0..count).step_by(9) {
+            writer.delete(&serde_json::from_value(json!({"type":"term","field":"id","value":id})).unwrap()).unwrap();
+        }
+        writer.commit(None).unwrap();
+        drop(writer);
+        index.reload().unwrap();
+        (dir, index, docs)
+    }
+
+    fn found(index: &DocIndex, query: &serde_json::Value, order: Option<&serde_json::Value>) -> Vec<u64> {
+        let mut request = json!({"fast": ["id"]});
+        if let Some(order) = order {
+            request["order"] = order.clone();
+        }
+        let query = serde_json::from_value(query.clone()).unwrap();
+        let matches = index.search(&query, &serde_json::from_value(request).unwrap()).unwrap();
+        numbers(&matches, 0).into_iter().map(|v| v[0]).collect()
+    }
+
+    fn term(field: &str, value: impl Into<serde_json::Value>) -> serde_json::Value {
+        json!({"type": "term", "field": field, "value": value.into()})
+    }
+
+    /// Smaller = first.
+    type Rule = Box<dyn Fn(&Doc) -> Vec<i64>>;
+
+    fn rule(rule: impl Fn(&Doc) -> Vec<i64> + 'static) -> Rule {
+        Box::new(rule)
+    }
+
+    fn flag(held: bool) -> i64 {
+        i64::from(!held)
+    }
+
+    /// (found, in order, span), smaller = first; none found: as a row the step does not tell apart.
+    fn closest((found, in_order, span): (usize, bool, usize)) -> Vec<i64> {
+        match found {
+            0 => vec![0],
+            _ => vec![-(found as i64), flag(in_order), span as i64],
+        }
+    }
+
+    fn close(d: &Doc, words: &[&str]) -> Vec<i64> {
+        closest(d.closeness(words))
+    }
+
+    /// A step as the host sends it, and the same rule on a document.
+    fn steps() -> Vec<(serde_json::Value, Rule)> {
+        let sets = [vec!["a", "b"], vec!["c"], vec!["b", "d"]];
+        let words = |d: &Doc| -> i64 {
+            let often = |set: &[&str], wanted: usize| d.words.iter().filter(|w| set.contains(w)).count().min(wanted) as i64;
+            -(often(&["a", "b"], 1) + often(&["c"], 2) + often(&["b", "d"], 3))
+        };
+        let covered = |d: &Doc| !d.words.is_empty() && d.different().iter().all(|w| ["a", "c", "e"].contains(w));
+        let name = |d: &Doc| d.name.as_ref().map(|n| n[1..].parse::<i64>().unwrap());
+        vec![
+            (json!({"by":"first_of","queries":[term("seq", "a")]}), rule(move |d| vec![flag(d.holds("a"))])),
+            (
+                json!({"by":"first_of","queries":[
+                    {"type":"bool","must":[term("level", 0), term("tags", "b")]},
+                    term("level", 0),
+                    {"type":"bool","must":[{"type":"range","field":"level","min":2}],"must_not":[term("seq", "c")]},
+                    {"type":"range","field":"delta","min":-1,"max":1},
+                    {"type":"prefix","field":"name","value":"n1"}]}),
+                rule(|d| {
+                    vec![if d.level == 0 && d.holds("b") {
+                        0
+                    } else if d.level == 0 {
+                        1
+                    } else if d.level >= 2 && !d.holds("c") {
+                        2
+                    } else if d.delta.is_some_and(|v| (-1..=1).contains(&v)) {
+                        3
+                    } else if d.name.as_deref() == Some("n1") {
+                        4
+                    } else {
+                        5
+                    }]
+                }),
+            ),
+            (
+                json!({"by":"first_of","queries":[{"type":"terms","field":"marks","values":[4, 1]},
+                    {"type":"bool","must_not":[term("seq", "d")]}, {"type":"all"}]}),
+                rule(|d| {
+                    let marked = d.marks.iter().any(|m| [4, 1].contains(m));
+                    vec![if marked { 0 } else { 1 + i64::from(d.holds("d")) }]
+                }),
+            ),
+            (
+                json!({"by":"first_of","queries":[{"type":"covered","field":"tags","values":["a","c","e","c"],"count":"own"}]}),
+                rule(move |d| vec![flag(covered(d))]),
+            ),
+            (json!({"by":"column","field":"level"}), rule(|d| vec![d.level as i64])),
+            (json!({"by":"column","field":"level","descending":true}), rule(|d| vec![-(d.level as i64)])),
+            (json!({"by":"column","field":"delta"}), rule(move |d| vec![flag(d.delta.is_some()), d.delta.unwrap_or(0)])),
+            (
+                json!({"by":"column","field":"delta","descending":true}),
+                rule(move |d| vec![flag(d.delta.is_some()), -d.delta.unwrap_or(0)]),
+            ),
+            (json!({"by":"column","field":"ratio"}), rule(|d| vec![(d.ratio * 2.0) as i64])),
+            (json!({"by":"column","field":"name"}), rule(move |d| vec![flag(d.name.is_some()), name(d).unwrap_or(0)])),
+            (
+                json!({"by":"column","field":"name","descending":true}),
+                rule(move |d| vec![flag(d.name.is_some()), -name(d).unwrap_or(0)]),
+            ),
+            (json!({"by":"column","field":"key"}), rule(|d| d.key.iter().map(|&b| i64::from(b)).collect())),
+            (
+                json!({"by":"words","field":"seq","sets":[{"values":sets[0]}, {"values":sets[1],"wanted":2},
+                    {"values":sets[2],"wanted":3}]}),
+                rule(move |d| vec![words(d)]),
+            ),
+            (json!({"by":"closeness","field":"seq","words":["b","a","c"]}), rule(move |d| close(d, &["b", "a", "c"]))),
+            (json!({"by":"closeness","field":"seq","words":["d","e","d"]}), rule(move |d| close(d, &["d", "e", "d"]))),
+            (
+                json!({"by":"column","field":"delta","when":term("seq", "a")}),
+                rule(move |d| match (d.holds("a"), d.delta) {
+                    (true, Some(delta)) => vec![0, delta],
+                    _ => vec![1, 0],
+                }),
+            ),
+            (
+                json!({"by":"closeness","field":"seq","words":["b","c"],"when":term("level", 1)}),
+                rule(move |d| match d.level {
+                    1 => close(d, &["b", "c"]),
+                    _ => vec![0],
+                }),
+            ),
+            // rows inside `when` with nothing to show are as those outside
+            (
+                json!({"by":"words","field":"seq","sets":[{"values":["a"]},{"values":["b"]}],"when":term("level", 2)}),
+                rule(|d| vec![if d.level == 2 { -i64::from(d.holds("a")) - i64::from(d.holds("b")) } else { 0 }]),
+            ),
+            (
+                json!({"by":"first_of","queries":[term("seq", "a"), {"type":"prefix","field":"name","value":"n1"}],
+                    "when":{"type":"prefix","field":"name","value":"n"}}),
+                rule(|d| {
+                    vec![match d.name.as_deref() {
+                        Some(_) if d.holds("a") => 0,
+                        Some("n1") => 1,
+                        _ => 2,
+                    }]
+                }),
+            ),
+            (json!({"by":"column","field":"ratio","descending":true}), rule(|d| vec![-(d.ratio * 2.0) as i64])),
+            (json!({"by":"column","field":"key","descending":true}), rule(|d| d.key.iter().map(|&b| -i64::from(b)).collect())),
+        ]
+    }
+
+    fn queries() -> Vec<serde_json::Value> {
+        vec![
+            json!({"type":"all"}),
+            term("seq", "a"),
+            json!({"type":"bool","must":[{"type":"terms","field":"seq","values":["a","b"]},
+                {"type":"bool","should":[term("tags", "c"), term("tags", "d"), term("seq", "none")]}],
+                "must_not":[term("seq", "f")]}),
+            json!({"type":"bool","should":[term("seq", "b"), {"type":"prefix","field":"name","value":"n2"}]}),
+            term("seq", "none"),
+            json!({"type":"terms","field":"seq","values":[]}),
+        ]
+    }
+
+    #[test]
+    fn every_step_orders_as_the_documents_say() {
+        for (seed, count, commits) in [(1, 60, 1), (2, 200, 4), (3, 9000, 2)] {
+            let (_dir, index, docs) = documents(seed, count, commits);
+            let steps = steps();
+            let mut random = Random(seed);
+            // each step alone, then chains of steps
+            let mut orders: Vec<Vec<usize>> = (0..steps.len()).map(|s| vec![s]).collect();
+            orders.push(Vec::new());
+            orders.push((0..steps.len()).collect());
+            orders.extend((0..12).map(|_| (0..4).map(|_| random.below(steps.len() as u64) as usize).collect()));
+            for query in queries() {
+                let plain = found(&index, &query, None);
+                for order in &orders {
+                    let sent = json!(order.iter().map(|&s| &steps[s].0).collect::<Vec<_>>());
+                    let key = |id: &u64| -> Vec<Vec<i64>> { order.iter().map(|&s| (steps[s].1)(&docs[*id as usize])).collect() };
+                    let mut want = plain.clone();
+                    want.sort_by_key(key); // (stable: equal rows stay in index order)
+                    assert_eq!(found(&index, &query, Some(&sent)), want, "seed {seed}, {query}, {sent}");
+                }
+            }
+        }
+    }
+
+    /// Words standing at one position, and more than sixteen different words.
+    #[test]
+    fn closeness_of_words_sharing_positions() {
+        let mut random = Random(7);
+        let dir = tempfile::tempdir().unwrap();
+        let index = DocIndex::create(dir.path(), SchemaSpec::from_json(SPEC).unwrap()).unwrap();
+        let mut writer = index.writer(20_000_000, 1).unwrap();
+        let mut docs: Vec<Vec<(u64, u64)>> = Vec::new(); // (position, word)
+        for id in 0..400u64 {
+            let words = if id % 4 == 0 { 24 } else { 5 };
+            let mut tokens: Vec<_> = (0..random.below(40)).map(|_| (random.below(15), random.below(words))).collect();
+            tokens.sort_unstable();
+            tokens.dedup();
+            let sent: Vec<_> = tokens.iter().map(|(at, w)| json!({"text": format!("w{w}"), "position": at})).collect();
+            writer.add(&json!({"id": id, "ord": id, "seq": {"text": "", "tokens": sent}})).unwrap();
+            docs.push(tokens);
+        }
+        writer.commit(None).unwrap();
+        index.reload().unwrap();
+        let all = json!({"type":"all"});
+        let plain = found(&index, &all, None);
+        for asked in [vec![0, 1], vec![2, 0, 1, 0], (0..24).collect::<Vec<u64>>()] {
+            let words: Vec<String> = asked.iter().map(|w| format!("w{w}")).collect();
+            let rule = |id: &u64| {
+                let doc = &docs[*id as usize];
+                let held: Vec<u64> = asked.iter().copied().filter(|w| doc.iter().any(|t| t.1 == *w)).collect();
+                let different: BTreeSet<u64> = held.iter().copied().collect();
+                let mut from = 0;
+                let in_order = held.iter().all(|w| match doc.iter().find(|t| t.1 == *w && t.0 >= from) {
+                    Some(token) => {
+                        from = token.0 + 1;
+                        true
+                    }
+                    None => false,
+                });
+                let all_within = |first: u64, last: u64| {
+                    different.iter().all(|w| doc.iter().any(|t| t.1 == *w && (first..=last).contains(&t.0)))
+                };
+                let spans = (0..15).flat_map(|first| (first..15).map(move |last| (first, last)));
+                let span = spans.filter(|&(first, last)| all_within(first, last)).map(|(first, last)| last - first).min();
+                closest((different.len(), in_order, span.unwrap() as usize))
+            };
+            let mut want = plain.clone();
+            want.sort_by_key(rule);
+            let order = json!([{"by":"closeness","field":"seq","words":words}]);
+            assert_eq!(found(&index, &all, Some(&order)), want, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn columns_from_the_least_to_the_greatest_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DocIndex::create(dir.path(), SchemaSpec::from_json(SPEC).unwrap()).unwrap();
+        let mut writer = index.writer(20_000_000, 1).unwrap();
+        for (id, level, delta) in [(0, 5, -1), (1, u64::MAX, i64::MAX), (2, 0, i64::MIN), (3, u64::MAX - 1, 0)] {
+            writer.add(&json!({"id": id, "ord": id, "level": level, "delta": delta})).unwrap();
+        }
+        writer.add(&json!({"id": 4, "ord": 4})).unwrap();
+        writer.commit(None).unwrap();
+        index.reload().unwrap();
+        for (field, up) in [("level", [2, 0, 3, 1]), ("delta", [2, 0, 3, 1])] {
+            for descending in [false, true] {
+                let mut want = up.to_vec();
+                if descending {
+                    want.reverse();
+                }
+                want.push(4); // no value: last, either way
+                // (a step before it: the number crosses from one word of the key into the next)
+                let order = json!([{"by":"first_of","queries":[{"type":"all"}]},
+                    {"by":"column","field":field,"descending":descending}]);
+                assert_eq!(found(&index, &json!({"type":"all"}), Some(&order)), want, "{field} {descending}");
+            }
+        }
+    }
+
+    /// What is read for the matches comes in their order.
+    #[test]
+    fn everything_read_follows_the_order() {
+        let (_dir, index, _) = documents(5, 300, 3);
+        let query: DocQuery = serde_json::from_value(term("seq", "a")).unwrap();
+        let mut request = json!({"fast":["id","marks","name","key"],"positions":[{"field":"seq","value":"a"}],
+            "presence":[{"field":"seq","value":"b"}],"flags":[{"type":"range","field":"level","min":1,"max":1}, {"type":"all"}]});
+        let plain = index.search(&query, &serde_json::from_value(request.clone()).unwrap()).unwrap();
+        request["order"] = json!([{"by":"column","field":"id","descending":true}]);
+        let ordered = index.search(&query, &serde_json::from_value(request.clone()).unwrap()).unwrap();
+        let rows = |m: &Matches| {
+            let strings = |column: usize| match &m.columns[column] {
+                ColumnValues::Strings(v) => v.iter().map(|v| v.iter().map(|s| s.clone().into_bytes()).collect()).collect(),
+                ColumnValues::Bytes(v) => v.clone(),
+                other => panic!("{other:?}"),
+            };
+            let (ids, marks, positions) = (numbers(m, 0), numbers(m, 1), m.positions[0].rows());
+            let (names, keys): (Vec<Vec<Vec<u8>>>, Vec<Vec<Vec<u8>>>) = (strings(2), strings(3));
+            (0..m.addresses.len())
+                .map(|i| {
+                    let bits = (m.presence[i], m.flags[i]);
+                    (ids[i][0], m.addresses[i], marks[i].clone(), positions[i].clone(), names[i].clone(), keys[i].clone(), bits)
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut want = rows(&plain);
+        want.sort_by_key(|row| std::cmp::Reverse(row.0));
+        assert!(want.len() > 50);
+        assert_eq!(rows(&ordered), want);
+    }
+
+    #[test]
+    fn a_wrong_order_is_refused_and_a_cancelled_one_stops() {
+        let (_dir, index, _) = documents(6, 30, 1);
+        let search = |query: serde_json::Value, request: serde_json::Value, cancel: Option<&CancelToken>| {
+            let query = serde_json::from_value(query).unwrap();
+            index.search_cancellable(&query, &serde_json::from_value(request).unwrap(), cancel)
+        };
+        let all = || json!({"type":"all"});
+        let covered = json!({"type":"covered","field":"tags","values":["a"],"count":"own"});
+        for order in [
+            json!([{"by":"column","field":"seq"}]),
+            json!([{"by":"column","field":"nowhere"}]),
+            json!([{"by":"closeness","field":"tags","words":["a","b"]}]),
+            json!([{"by":"words","field":"tags","sets":[{"values":["a"],"wanted":2}]}]),
+            json!([{"by":"words","field":"level","sets":[{"values":["a"]}]}]),
+            json!([{"by":"first_of","queries":[term("level", "a")]}]),
+            json!([{"by":"first_of","queries":[{"type":"covered","field":"tags","values":["a"],"count":"delta"}]}]),
+        ] {
+            assert!(search(all(), json!({"order": order}), None).is_err(), "{order}");
+        }
+        assert!(search(all(), json!({"scores": true, "order": []}), None).is_err());
+        assert!(search(covered, json!({}), None).is_err());
+        assert!(search(term("level", 1), json!({}), None).is_err()); // (a search reads terms, not columns)
+        let token = CancelToken::new();
+        token.cancel();
+        let order = json!({"order":[{"by":"column","field":"level"}]});
+        assert!(matches!(search(all(), order, Some(&token)), Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn an_empty_index_gives_no_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = DocIndex::create(dir.path(), SchemaSpec::from_json(SPEC).unwrap()).unwrap();
+        let order = json!(steps().iter().map(|(step, _)| step).collect::<Vec<_>>());
+        assert_eq!(found(&index, &json!({"type":"all"}), Some(&order)), Vec::<u64>::new());
+    }
+}

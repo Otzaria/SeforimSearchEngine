@@ -482,6 +482,20 @@ pub fn docs_round_trip(msgpack: bool) {
         assert_eq!(doc, json!({"path":["c:\\b\\two.txt","alias"]}));
         se_docs_matches_free(m);
 
+        // an order: the row holding x first, then the ids downward (ABI 100)
+        let request = enc(msgpack, &json!({"fast":["id"],"order":[
+            {"by":"first_of","queries":[{"type":"term","field":"words","value":"x"}],"when":{"type":"all"}},
+            {"by":"words","field":"words","sets":[{"values":["x"],"wanted":2}]},
+            {"by":"closeness","field":"words","words":["y","x"],"when":{"type":"term","field":"words","value":"x"}},
+            {"by":"column","field":"id","descending":true}]}));
+        let all = enc(msgpack, &json!({"type":"all"}));
+        let m = se_docs_search(index, all.as_ptr(), all.len(), request.as_ptr(), request.len(), ptr::null());
+        assert!(!m.is_null(), "{:?}", CStr::from_ptr(se_last_error()));
+        let (mut counts, mut ids) = ([0u32; 3], [0u64; 3]);
+        assert_eq!(se_docs_matches_numbers(m, 0, counts.as_mut_ptr(), ids.as_mut_ptr()), 0);
+        assert_eq!(ids, [2, 3, 1]);
+        se_docs_matches_free(m);
+
         let terms = take(msgpack, se_docs_terms(index, b"words".as_ptr(), 5, b"".as_ptr(), 0, 0));
         assert_eq!(terms, json!([["x", 1], ["y", 2]]));
 

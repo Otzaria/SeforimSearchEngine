@@ -124,7 +124,15 @@ final class DocumentsIndex implements Finalizable {
   /// index here); [presence] = the terms whose presence is read per match as
   /// a bit set (see [DocumentMatches.presence]); [flags] = sub-queries whose
   /// match is read per match as a bit set (see [DocumentMatches.flags]);
-  /// [scores] = compute scores. Cancelling [cancel] stops the search (checked
+  /// [scores] = compute scores; [order] (not with [scores]) = the order the
+  /// matches come in instead, most important step first. A step, by `"by"`:
+  /// `first_of {queries}`; `column {field, descending}`; `words {field, sets:
+  /// [{values, wanted}]}`; `closeness {field, words}`; each with an optional
+  /// `when` query (the rows the step tells apart). In a step a `term` / `terms`
+  /// / `range` query also reads a fast number field that is not indexed, and
+  /// `covered {field, values, count}` matches a document whose own words are
+  /// all among the values (ENGINE-REFERENCE.md, "The order of a documents
+  /// search"). Cancelling [cancel] stops the search (checked
   /// per segment and every 4096 docs) with a [SearchCancelledException].
   /// Free the result with
   /// [DocumentMatches.free].
@@ -135,6 +143,7 @@ final class DocumentsIndex implements Finalizable {
     List<({String field, Object value})> presence = const [],
     List<Map<String, Object?>> flags = const [],
     bool scores = false,
+    List<Map<String, Object?>>? order,
     SearchCancelToken? cancel,
   }) {
     final request = jsonEncode({
@@ -147,6 +156,7 @@ final class DocumentsIndex implements Finalizable {
       ],
       'flags': flags,
       'scores': scores,
+      if (order != null) 'order': order,
     });
     return using((a) {
       final (q, ql) = utf8Native(jsonEncode(query), a);

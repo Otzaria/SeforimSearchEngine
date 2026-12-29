@@ -1281,7 +1281,12 @@ fn tightest_span_disjoint(slots: &[Vec<u32>]) -> Option<Option<u32>> {
             }
         }
     }
-    let mut at = [0usize; MAX_SLOTS];
+    Some(Some(smallest_range(slots, &mut [0; MAX_SLOTS][..k])))
+}
+
+/// The smallest `last - first` over one position of each slot (each sorted, none empty; two slots
+/// may take the same position). `at`: a pointer per slot, all 0.
+pub(crate) fn smallest_range(slots: &[Vec<u32>], at: &mut [usize]) -> u32 {
     let mut best = u32::MAX;
     loop {
         let (mut low, mut low_slot, mut high) = (u32::MAX, 0, 0);
@@ -1296,7 +1301,7 @@ fn tightest_span_disjoint(slots: &[Vec<u32>]) -> Option<Option<u32>> {
         best = best.min(high - low);
         at[low_slot] += 1;
         if at[low_slot] == slots[low_slot].len() {
-            return Some(Some(best));
+            return best;
         }
     }
 }
