@@ -604,6 +604,55 @@ struct PoolLines {
     pool: usize,
     hits: std::sync::Arc<[LexicalHit]>,
     lines: std::sync::Arc<LexicalLines>,
+    /// The names `hits` carry.
+    names: std::sync::Arc<FusionNames>,
+}
+
+/// The names the fusion knows the full-text lines by. It takes book ids and line indexes within
+/// 32 bits (the vector set's); a larger one (a user document, a footnotes book) gets a free
+/// number from [`Self::FIRST`] up for the time of the fusion. Such a line is in no vector set,
+/// so it is found by the full-text side alone and ranked by the same rule. The numbers follow
+/// the ids' order (the ranking's own books first), so equal scores fall as they would by the ids,
+/// in every window.
+#[derive(Debug, Clone, Default)]
+struct FusionNames {
+    books: ShortNumbers,
+    lines: ShortNumbers,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ShortNumbers {
+    given: HashMap<u64, u64>,
+    /// `given`'s keys, by number.
+    real: Vec<u64>,
+}
+
+impl FusionNames {
+    /// Ids from here up are renamed too, so a number given is never another line's own.
+    const FIRST: u64 = 1 << 31;
+}
+
+impl ShortNumbers {
+    /// Gives a number to each of `ids` that needs one and has none.
+    fn add(&mut self, ids: impl Iterator<Item = u64>) {
+        let mut new: Vec<u64> = ids.filter(|id| *id >= FusionNames::FIRST && !self.given.contains_key(id)).collect();
+        new.sort_unstable();
+        new.dedup();
+        for id in new {
+            self.given.insert(id, FusionNames::FIRST + self.real.len() as u64);
+            self.real.push(id);
+        }
+    }
+
+    /// The number of `id` ([`Self::add`]ed before).
+    fn of(&self, id: u64) -> u64 {
+        if id < FusionNames::FIRST { id } else { self.given[&id] }
+    }
+
+    fn real(&self, number: u64) -> u64 {
+        let given = number.checked_sub(FusionNames::FIRST).and_then(|i| self.real.get(i as usize));
+        given.copied().unwrap_or(number)
+    }
 }
 
 /// `hit`'s group led by `lead` (one of its grouped lines) with `rest` grouped under it: the
@@ -914,6 +963,13 @@ impl LineIndex {
         let section_field = line_columns.section;
         let keys_by_text = request.keys_by_text(vectors.is_some());
         let foundational: HashSet<u64> = request.foundational_books.iter().copied().collect();
+        let mut names = FusionNames::default();
+        let ranked = &mut semantic.ranking_books;
+        names.books.add(ranked.primary.iter().chain(&ranked.era).chain(&ranked.category).copied());
+        for book in ranked.primary.iter_mut().chain(&mut ranked.era).chain(&mut ranked.category) {
+            *book = names.books.of(*book);
+        }
+        let mut names = std::sync::Arc::new(names);
         let full_text_side = || -> Result<std::sync::Arc<[LexicalHit]>> {
             let full_text = match full_text {
                 Some(f) if semantic.mode != HybridMode::Semantic => f,
@@ -937,6 +993,7 @@ impl LineIndex {
             if let Some(kept) = o.kept.clone().filter(|kept| kept.pool == pool) {
                 let (total, exact) = o.total();
                 side = Some((kept.lines, total, exact, o.result.info()));
+                names = kept.names;
                 return Ok(kept.hits);
             }
             POOL_READS.with(|n| n.set(n.get() + 1));
@@ -977,16 +1034,17 @@ impl LineIndex {
             };
             let mut lexical = Vec::with_capacity(best.len());
             let mut lines = HashMap::with_capacity(best.len());
+            let named = std::sync::Arc::make_mut(&mut names);
+            named.books.add(best.iter().map(|h| h.book_id));
+            named.lines.add(o.lines[..take].iter().filter_map(|l| l.flatten()));
             for (j, h) in best.iter().enumerate() {
+                // (a line with no line index cannot be named)
                 let Some(Some(line)) = o.lines[j] else { continue };
-                if line > u64::from(u32::MAX) {
-                    continue;
-                }
                 let score = scores.get(j).copied().unwrap_or(0.0);
                 lines.insert((h.book_id, line), (h.line_id, score));
                 lexical.push(LexicalHit {
-                    book_id: h.book_id,
-                    line_index: line,
+                    book_id: named.books.of(h.book_id),
+                    line_index: named.lines.of(line),
                     score,
                     text: text.as_ref().and_then(|t| t[j].clone()).unwrap_or_default(),
                     section: section.as_ref().and_then(|s| s[j]).unwrap_or(0),
@@ -1008,7 +1066,7 @@ impl LineIndex {
                     t.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            let kept = PoolLines { pool, hits: lexical.into(), lines: lines.into() };
+            let kept = PoolLines { pool, hits: lexical.into(), lines: lines.into(), names: names.clone() };
             o.kept = Some(kept.clone());
             let (total, exact) = o.total();
             side = Some((kept.lines, total, exact, o.result.info()));
@@ -1131,6 +1189,13 @@ impl LineIndex {
         let mut hits: Vec<HybridHit> = result
             .hits
             .into_iter()
+            .map(|mut h| {
+                (h.book_id, h.line_index) = (names.books.real(h.book_id), names.lines.real(h.line_index));
+                for m in &mut h.merged {
+                    (m.book_id, m.line_index) = (names.books.real(m.book_id), names.lines.real(m.line_index));
+                }
+                h
+            })
             .map(|h| HybridHit {
                 line_id: lexical.get(&(h.book_id, h.line_index)).map(|&(id, _)| id),
                 book_id: h.book_id,
@@ -1342,7 +1407,7 @@ impl OpenFullText {
             Some(t) => (t as u64, true),
             None => {
                 let n = self.result.hits.len();
-                (n as u64, self.result.is_complete() && n < OPEN_LIMIT && self.result.out_of_key == 0)
+                (n as u64, self.result.is_complete() && n < OPEN_LIMIT)
             }
         }
     }
@@ -1376,8 +1441,7 @@ impl LineIndex {
     /// Opens the full-text side's search on `snapshot` (pinned while it runs): the regular search
     /// with BM25 scores, best first, sorted as far as read; or (`whole`, or a relevance order)
     /// the whole list read and its best lines ordered by score here, ties in the search's order.
-    /// Only lines the semantic key can name (book ids within 32 bits) are kept. `plain`: the
-    /// search in its own order, no scores, streamed, every line ([`HybridSearchRequest::plain_route`]).
+    /// `plain`: the search in its own order, no scores, streamed, every line ([`HybridSearchRequest::plain_route`]).
     /// `call` (the opening page's token) cancels the opening; the search runs on its own token after.
     fn open_full_text(
         &self,
@@ -1424,10 +1488,7 @@ impl LineIndex {
                     None if result.hits.is_empty() => &[],
                     None => return Err(Error::Unsupported("hybrid search: the full-text search gave no scores".into())),
                 };
-                let in_key: Vec<usize> =
-                    (0..result.hits.len()).filter(|&i| result.hits[i].book_id <= u64::from(u32::MAX)).collect();
-                let key_scores: Vec<f32> = in_key.iter().map(|&i| scores[i]).collect();
-                let keep: Vec<usize> = best_by_score(&key_scores, OPEN_LIMIT).into_iter().map(|j| in_key[j]).collect();
+                let keep = best_by_score(scores, OPEN_LIMIT);
                 result.scored_total = Some(result.hits.len());
                 result.keep_only(&keep);
             }
@@ -1832,11 +1893,8 @@ impl LineIndex {
                 o.line_indexes(self, &session.request.columns, upto)?;
                 for j in session.read..upto {
                     let h = &o.result.hits[j];
-                    // lines the semantic key cannot name are left out, as in a fused list
+                    // (a line with no line index cannot be named)
                     let Some(Some(line)) = o.lines[j] else { continue };
-                    if h.book_id > u64::from(u32::MAX) || line > u64::from(u32::MAX) {
-                        continue;
-                    }
                     session.hits.push(HybridHit {
                         book_id: h.book_id,
                         line_index: line,

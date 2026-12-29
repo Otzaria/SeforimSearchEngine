@@ -268,10 +268,10 @@ fn line_index_from_positions_also_after_a_book_update() {
     assert_eq!(positions(&index), [(104, 3, 1), (201, 2, 1), (202, 2, 2)]);
 }
 
-/// A line whose book id does not fit the semantic key (a footnote's virtual notes book) is left
-/// out of the combined list instead of failing the search.
+/// Issue #106 item 7: a line whose book id does not fit 32 bits (a user document, a footnote's
+/// virtual notes book) is in the combined list with its own ids, ranked and grouped as any other.
 #[test]
-fn lines_outside_the_semantic_key_are_left_out() {
+fn lines_of_large_book_ids_are_listed() {
     let dir = tempfile::tempdir().unwrap();
     let index = library(dir.path());
     let mut w = index.writer(50_000_000, 1).unwrap();
@@ -291,9 +291,77 @@ fn lines_outside_the_semantic_key_are_left_out() {
     let mut r = request(json!({}));
     r.columns = Default::default();
     let result = index.hybrid_search(&r, None, None).unwrap();
-    assert_eq!(result.fulltext_total, 4);
-    assert_eq!(result.fulltext_candidates, 3);
-    assert!(result.hits.iter().all(|h| h.book_id < 1 << 32));
+    assert_eq!((result.fulltext_total, result.fulltext_candidates, result.total), (4, 4, 4));
+    let large: Vec<_> = result.hits.iter().filter(|h| h.book_id >= 1 << 32).collect();
+    assert_eq!(large.len(), 1);
+    assert_eq!((large[0].book_id, large[0].line_index, large[0].line_id), (1 << 40, 0, Some(900)));
+    assert!(large[0].lexical_score.is_some() && large[0].semantic_score.is_none());
+    // the books order lists it too
+    r.order = seforim_engine::HybridOrder::Books;
+    let books = index.hybrid_search(&r, None, None).unwrap();
+    assert_eq!(books.hits.len(), 4);
+    assert_eq!(books.hits.last().unwrap().line_id, Some(900));
+}
+
+/// Issue #106 item 7: large book ids and line indexes, each line under its own ids whatever the
+/// window, the pages of a session and the grouping; ranked as the same lines under small ids.
+#[test]
+fn large_ids_rank_as_small_ones() {
+    let build = |dir: &std::path::Path, book: u64, far: u64| {
+        let index = LineIndex::create(dir, &sample_line_spec(true, false)).unwrap();
+        let mut w = index.writer(50_000_000, 1).unwrap();
+        for i in 0..60u64 {
+            // two books in turn; the second half of each far from its first line
+            let (own, line) = (i % 2, i / 2);
+            let position = own * (1 << 40) + line + if line >= 15 { far } else { 0 };
+            w.add(&LineDoc {
+                line_id: 1 + i,
+                position,
+                book_id: book + own,
+                text: format!("{}סוף", "שמע ".repeat(1 + (i % 7) as usize)),
+                scope_key: Some(1 + own),
+                no_cross: false,
+                extra: Vec::new(),
+            })
+            .unwrap();
+        }
+        w.commit(None).unwrap();
+        drop(w);
+        index.reload().unwrap();
+        index
+    };
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let small = build(dirs[0].path(), 5, 100);
+    let large = build(dirs[1].path(), 1 << 52, 1 << 35);
+    let pages = |index: &LineIndex, grouped: bool| {
+        let mut r = positions_request();
+        if grouped {
+            r.semantic.grouping = Some(serde_json::from_value(json!("same_section")).unwrap());
+        }
+        let mut session = seforim_engine::HybridSession::new(r);
+        let mut out = Vec::new();
+        for offset in (0..60).step_by(7) {
+            out.extend(index.hybrid_page(&mut session, offset, 7, None, None).unwrap().hits);
+        }
+        out
+    };
+    for grouped in [false, true] {
+        let (want, got) = (pages(&small, grouped), pages(&large, grouped));
+        assert_eq!(got.len(), if grouped { 2 } else { 60 });
+        let ranked = |hits: &[seforim_engine::HybridHit]| {
+            hits.iter().map(|h| (h.line_id, h.score, h.merged_count)).collect::<Vec<_>>()
+        };
+        assert_eq!(ranked(&got), ranked(&want), "grouped {grouped}");
+        let named = |(book, line): (u64, u64)| {
+            (book - (1 << 52) + 5, if line >= 1 << 35 { line - (1 << 35) + 100 } else { line })
+        };
+        let keys = |h: &seforim_engine::HybridHit| {
+            std::iter::once((h.book_id, h.line_index)).chain(h.merged.iter().map(|m| (m.book_id, m.line_index))).collect::<Vec<_>>()
+        };
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(keys(g).into_iter().map(named).collect::<Vec<_>>(), keys(w));
+        }
+    }
 }
 
 /// A session's pages continue the lines shown: across window expansions no line repeats or is
@@ -592,11 +660,11 @@ fn a_failed_first_window_leaves_the_session_unset() {
 }
 
 #[test]
-fn the_pool_is_cut_after_lines_out_of_the_key_are_left_out() {
+fn a_line_of_a_large_book_id_takes_its_place_in_the_pool() {
     let dir = tempfile::tempdir().unwrap();
     let index = LineIndex::create(dir.path(), &sample_line_spec(true, false)).unwrap();
     let mut w = index.writer(50_000_000, 1).unwrap();
-    // The out-of-key line scores higher (more matches).
+    // The line of the large book id scores higher (more matches).
     for (id, book, text) in [(1u64, 2u64, "שמע"), (2, 1 << 40, "שמע שמע שמע שמע")] {
         w.add(&LineDoc {
             line_id: id,
@@ -616,7 +684,7 @@ fn the_pool_is_cut_after_lines_out_of_the_key_are_left_out() {
     r.lexical_pool = Some(1);
     let result = index.hybrid_search(&r, None, None).unwrap();
     assert_eq!(result.fulltext_candidates, 1);
-    assert_eq!(result.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), [Some(1)]);
+    assert_eq!(result.hits.iter().map(|h| h.line_id).collect::<Vec<_>>(), [Some(2)]);
 }
 
 /// A session pages up to the cap like a single search: the page ending at 10,000 lines says

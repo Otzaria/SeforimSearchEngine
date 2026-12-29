@@ -37,9 +37,8 @@
 //!    postings' positions), then the rule: in order a split `s` with slots
 //!    `0..s` on `L` and `s..` on `L + 1`; in any order every slot (or
 //!    `min`) on either line with a slot on each. A line whose next line is
-//!    not its next doc (a deleted next doc, a segment's last doc, lines of
-//!    one book in several segments, two books on the same positions until a
-//!    repack) is a boundary line: its book's next line is
+//!    not its next doc (lines of one book in several segments, two books on
+//!    the same positions until a repack) is a boundary line: its book's next line is
 //!    found by position and its pair decided the same way. A streamed
 //!    search keeps the docsets from chunk to chunk.
 //! 3. Line checks: `L + 1` alive in the same book, no flag on either line,
@@ -947,17 +946,39 @@ pub(crate) struct BoundaryDocs {
     pub(crate) reads: AtomicU64,
 }
 
-/// The alive docs of a segment whose next doc is not their book's next line.
+/// The alive docs of a segment whose next doc is not their book's next line, ascending.
 #[derive(Default)]
 struct SegmentBoundary {
-    /// The next doc is not alive at the next position (a deleted next doc, a gap, a position
-    /// shared with another line, the segment's last doc), or it is another book's there and the
-    /// book's own line shares that position further on. Ascending.
-    docs: Vec<DocId>,
-    /// The next doc is another book's line at the next position, and this segment holds no line
-    /// of the doc's book there: the book ends, or goes on at a shared position of another
-    /// segment. (position, doc), ascending.
-    book_ends: Vec<(u64, DocId)>,
+    /// The book's next line is further on in this segment (positions two books share).
+    here: Vec<DocId>,
+    /// It is not in this segment: another may hold it, or there is none (the book ends, a gap).
+    away: Vec<DocId>,
+}
+
+/// A column's values asked in (nearly) ascending doc order, read in blocks.
+struct Ahead<'a> {
+    column: &'a Column<u64>,
+    max_doc: DocId,
+    start: DocId,
+    block: Vec<u64>,
+}
+
+impl<'a> Ahead<'a> {
+    fn new(column: &'a Column<u64>, max_doc: DocId) -> Self {
+        Ahead { column, max_doc, start: 0, block: Vec::new() }
+    }
+
+    fn at(&mut self, d: DocId) -> u64 {
+        if !matches!(self.column.index, tantivy::columnar::ColumnIndex::Full) {
+            return self.column.first(d).unwrap_or(0);
+        }
+        if d < self.start || (d - self.start) as usize >= self.block.len() {
+            self.start = d;
+            self.block.resize((self.max_doc - d).min(65_536) as usize, 0);
+            self.column.values.get_range(u64::from(d), &mut self.block);
+        }
+        self.block[(d - self.start) as usize]
+    }
 }
 
 impl BoundaryDocs {
@@ -975,80 +996,84 @@ impl BoundaryDocs {
             let max_doc = segment.max_doc();
             let alive = segment.alive_bitset();
             let is_alive = |d: DocId| alive.is_none_or(|a| a.is_alive(d));
-            let position = |d: DocId| columns.position.first(d).unwrap_or(0);
-            let book = |d: DocId| columns.book_id.first(d).unwrap_or(0);
+            let mut position = Ahead::new(&columns.position, max_doc);
+            let mut book = Ahead::new(&columns.book_id, max_doc);
             let mut out = SegmentBoundary::default();
-            // the doc before, when alive: its position and book
-            let mut before: Option<(u64, u64)> = None;
-            for d in 0..max_doc {
-                if d % 65_536 == 0 {
+            // the docs of one position (`a..b`) against those of the next one (`b..c`)
+            let mut end_of = |a: DocId| {
+                let p = position.at(a);
+                let mut b = a + 1;
+                while b < max_doc && position.at(b) == p {
+                    b += 1;
+                }
+                (p, b)
+            };
+            let mut books: HashSet<u64> = HashSet::new();
+            let (mut a, mut seen) = (0, 0);
+            let mut group = (max_doc > 0).then(|| end_of(0));
+            while let Some((p, b)) = group {
+                if b - seen >= 65_536 {
                     check(cancel)?;
+                    seen = b;
                 }
-                let here = is_alive(d).then(|| (position(d), book(d)));
-                match (before, here) {
-                    (None, _) => {}
-                    (Some((p, own)), Some((next, other))) if next == p + 1 => {
-                        if own != other {
-                            let mut shared = (d + 1..max_doc).take_while(|&e| position(e) == next);
-                            if shared.any(|e| is_alive(e) && book(e) == own) {
-                                out.docs.push(d - 1);
-                            } else {
-                                out.book_ends.push((p, d - 1));
-                            }
-                        }
+                let next = (b < max_doc).then(|| end_of(b));
+                let after = next.filter(|n| n.0 == p + 1).map_or(b, |n| n.1);
+                // the one doc after a line of a position of its own: nothing to collect
+                let one = after == b + 1;
+                let first = (after > b && is_alive(b)).then(|| book.at(b));
+                books.clear();
+                if !one {
+                    for e in (b..after).filter(|&e| is_alive(e)) {
+                        books.insert(book.at(e));
                     }
-                    (Some(_), _) => out.docs.push(d - 1),
                 }
-                before = here;
-            }
-            if before.is_some() {
-                out.docs.push(max_doc - 1);
+                for d in (a..b).filter(|&d| is_alive(d)) {
+                    let own = book.at(d);
+                    if d + 1 == b && first == Some(own) {
+                        continue;
+                    }
+                    let here = if one { first == Some(own) } else { books.contains(&own) };
+                    let list = if here { &mut out.here } else { &mut out.away };
+                    list.push(d);
+                }
+                (a, group) = (b, next);
             }
             self.count(u64::from(max_doc));
-            out.docs.shrink_to_fit();
-            out.book_ends.shrink_to_fit();
+            out.here.shrink_to_fit();
+            out.away.shrink_to_fit();
             Ok(out)
         })
     }
 }
 
-/// The lines whose next line is not their segment's next doc, ascending:
-/// (position, segment, doc).
+/// The lines whose next line may be another than their segment's next doc,
+/// ascending: (position, segment, doc).
 type Boundary = Vec<(u64, u32, DocId)>;
 
 /// This search's boundary lines ([`BoundaryDocs`]). Every segment is sorted
-/// by position (the sort role is required: `crate::index::lines::line_fields`),
-/// and an index merged to one segment is repacked (no two lines share a position),
-/// so there a line's next line can only be its next doc, unless that
-/// doc is deleted (an update's old copy): only lines before a deleted doc.
-/// On several segments a book's end counts only where another segment has positions.
+/// by position (the sort role is required: `crate::index::lines::line_fields`).
+/// One segment has them too: a plain merge keeps the positions two books
+/// share until a repack. A line whose next one is not in its own segment
+/// counts only where another segment has positions.
 fn boundary_lines(pass: &Pass<'_, '_>) -> Result<Boundary> {
-    let segments = pass.searcher.segment_readers();
-    let one = segments.len() == 1;
     let mut lines = Vec::new();
-    for (ord, segment) in segments.iter().enumerate() {
-        if one && segment.num_deleted_docs() == 0 {
-            continue;
-        }
-        let position = &pass.columns[ord].position;
+    for (ord, segment) in pass.searcher.segment_readers().iter().enumerate() {
+        let position = |d: DocId| pass.columns[ord].position.first(d).unwrap_or(0);
         let kept = pass.ix.boundary.of(pass.searcher, segment, &pass.columns[ord], pass.input.cancel)?;
-        let before_deleted = |d: DocId| d + 1 < segment.max_doc() && segment.is_deleted(d + 1);
-        lines.extend(
-            kept.docs.iter().filter(|&&d| !one || before_deleted(d)).map(|&d| (position.first(d).unwrap_or(0), ord as u32, d)),
-        );
-        // the book ends whose next position lies in another segment's positions
-        let ends = &kept.book_ends;
+        lines.extend(kept.here.iter().map(|&d| (position(d), ord as u32, d)));
+        // those whose next position lies in another segment's positions
+        let away = &kept.away;
         let mut within: Vec<(usize, usize)> = (pass.columns.iter().enumerate())
             .filter(|&(other, _)| other != ord)
             .map(|(_, c)| {
                 let (first, last) = (c.position.min_value(), c.position.max_value());
-                (ends.partition_point(|e| e.0 + 1 < first), ends.partition_point(|e| e.0 < last))
+                (away.partition_point(|&d| position(d) + 1 < first), away.partition_point(|&d| position(d) < last))
             })
             .collect();
         within.sort_unstable();
         let mut done = 0;
         for (from, to) in within {
-            lines.extend(ends[from.max(done).min(to)..to].iter().map(|&(p, d)| (p, ord as u32, d)));
+            lines.extend(away[from.max(done).min(to)..to].iter().map(|&d| (position(d), ord as u32, d)));
             done = done.max(to);
         }
     }

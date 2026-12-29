@@ -510,8 +510,6 @@ pub struct SearchResult {
     /// `SearchRequest::by_score`: the number of lines the search matched before the best
     /// were kept (None: not known until every hit is decided).
     pub(crate) scored_total: Option<usize>,
-    /// `SearchRequest::by_score`: the candidates left out as the semantic key cannot name them.
-    pub(crate) out_of_key: usize,
     /// `SearchRequest::count_only`: the hits counted as the scorer yielded
     /// them (none collected); [`counts`](Self::counts) returns these.
     counted: Option<HitCounts>,
@@ -602,7 +600,6 @@ impl SearchResult {
             windows: None,
             pending_windows: None,
             scored_total: None,
-            out_of_key: 0,
             counted: None,
             max_hits: None,
             keeps_every_hit: false,
@@ -4246,34 +4243,23 @@ impl LineIndex {
                 }
             }
             if let (Some(limit), true) = (request.by_score, aligned) {
-                // The combined search's full-text side: the lines the semantic key can name,
-                // best score first, ties in the requested order; at most `limit` held.
-                let mut keys = order::score_keys(&hits, &scores, request.order, &request.book_generations);
+                // The combined search's full-text side: best score first, ties in the requested
+                // order; at most `limit` held.
+                let keys = order::score_keys(&hits, &scores, request.order, &request.book_generations);
                 let streamed = stream && self.options.positions;
                 // the positions still decide the hits (a phrase, a distance): the producer
                 // keeps the first `limit` that pass; otherwise only the best `limit` are kept
                 let decided = streamed && self.decides_in_stream(&session);
-                // lines the semantic key cannot name sort after every other (then are dropped)
-                let mut out_of_key = 0;
-                for (k, h) in keys.iter_mut().zip(&hits) {
-                    if h.book_id > u64::from(u32::MAX) {
-                        k.0 = u64::MAX;
-                        out_of_key += 1;
-                    }
-                }
-                // every line matched, those out of the key included (decided: not known yet)
+                // every line matched (decided: not known yet)
                 let total = (!decided).then_some(hits.len());
                 // Not decided: the best `limit`, sorted now (in parallel), the rest freed. Decided:
-                // every line in the key, ordered as far as the producer reads (it stops at `limit`).
+                // every line, ordered as far as the producer reads (it stops at `limit`).
                 let mut lazy = None;
                 let chosen: Vec<u32> = if decided {
-                    let chosen: Vec<u32> =
-                        (0..hits.len() as u32).filter(|&i| hits[i as usize].book_id <= u64::from(u32::MAX)).collect();
-                    let sub = chosen.iter().map(|&i| keys[i as usize]).collect();
-                    lazy = Some(order::LazyOrder::new(sub, crate::search::searcher::streamed_hits::FIRST_CHUNK));
-                    chosen
+                    lazy = Some(order::LazyOrder::new(keys, crate::search::searcher::streamed_hits::FIRST_CHUNK));
+                    (0..hits.len() as u32).collect()
                 } else {
-                    let first = limit.min(hits.len() - out_of_key);
+                    let first = limit.min(hits.len());
                     let mut chosen = order::LazyOrder::new(keys, first).into_first_places();
                     chosen.truncate(first);
                     chosen
@@ -4291,7 +4277,6 @@ impl LineIndex {
                         crate::search::searcher::streamed_hits::Source::Hits { hits, docs, scores: Some(scores), at: 0, order: lazy };
                     let mut result = self.stream_result_limited(session, source, limit)?;
                     result.scored_total = total;
-                    result.out_of_key = out_of_key;
                     return Ok(result.with_notices(with_fm_notice(notices)).with_truncated(truncated));
                 }
                 let mut result = SearchResult::new(hits, session).with_notices(with_fm_notice(notices)).with_truncated(truncated);

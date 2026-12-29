@@ -2713,7 +2713,7 @@ fn cross_line_boundary_lines_follow_every_change() {
 
 /// Issue #106 item 4: two books' lines on the same positions (per-book updates before their
 /// repack), in every split of the lines over two segments: each line's next line is its own
-/// book's. (A far line in a third segment: an index of one segment is a repacked one.)
+/// book's.
 #[test]
 fn cross_line_finds_the_next_line_among_shared_positions() {
     let text = format!("{XB} {XF} {XA}");
@@ -2744,7 +2744,50 @@ fn cross_line_finds_the_next_line_among_shared_positions() {
     }
 }
 
-/// A search with a peer attached reads a position per boundary line, the
+/// The same in an index of one segment: two books updated in one commit, or in commits a plain
+/// merge joined (it keeps the positions; also the one an open starts). A deleted copy between.
+#[test]
+fn cross_line_shared_positions_in_one_segment() {
+    let text = format!("{XB} {XF} {XA}");
+    let twin = |id: u64, position: u64, book: u64| LineDoc { position, ..xline(id, book, &text, false) };
+    let first = [twin(110, 10, 1), twin(111, 11, 1), twin(112, 12, 1)];
+    let second = [twin(210, 10, 2), twin(211, 11, 2), twin(212, 12, 2)];
+    let options = SearchOptions {
+        proximity: Some(ProximitySpec::Ordered { gaps: vec![0] }),
+        cross_line: true,
+        ..ftslib_query_syntax::opts_plain(&format!("{XA} {XB}"))
+    };
+    let check = |index: &LineIndex, want: &[(u64, u64)], what: &str| {
+        assert_eq!(index.searcher().segment_readers().len(), 1, "{what}");
+        let mut got: Vec<_> = index.search_options(&options).unwrap().hits.iter().map(|h| (h.line_id, h.next_line_id)).collect();
+        got.sort_unstable();
+        assert_eq!(got, want.iter().map(|&(l, n)| (l, Some(n))).collect::<Vec<_>>(), "{what}");
+    };
+    let all = [(110, 111), (111, 112), (210, 211), (211, 212)];
+    for how in ["one commit", "merge_all", "background merge"] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = LineIndex::create_sample(dir.path(), IndexOptions::default()).unwrap();
+        if how == "one commit" {
+            cross_edit(&index, &[], &[&first[..], &second[..]].concat());
+        } else {
+            cross_edit(&index, &[], &first);
+            cross_edit(&index, &[], &second);
+        }
+        if how == "merge_all" {
+            index.writer(50_000_000, 1).unwrap().merge_all().unwrap();
+        }
+        if how == "background merge" {
+            assert!(index.start_background_merge(None).unwrap());
+            index.wait_background_merge().unwrap();
+        }
+        index.reload().unwrap();
+        check(&index, &all, how);
+        cross_edit(&index, &[111], &[]);
+        check(&index, &all[2..], how);
+    }
+}
+
+/// A search looks up only the lines whose next one may be in another place, the
 /// same number whatever the size of the library: each segment's positions
 /// are read once, and again only when its deletes change.
 #[test]
@@ -2769,20 +2812,21 @@ fn cross_line_boundary_reads_do_not_grow_with_the_index() {
             library.boundary_position_reads() - before
         };
         let pairs = lines - lines / 100;
-        assert_eq!(reads(&options, pairs), 0, "one segment without deletes");
+        // every line once, then nothing
+        assert_eq!([reads(&options, pairs), reads(&options, pairs)], [lines, 0], "one segment");
         // two personal books of 3 lines, far apart
         let peer = std::sync::Arc::new(LineIndex::create_sample(dirs[1].path(), IndexOptions::default()).unwrap());
         let mine: Vec<LineDoc> = (0..6u64).map(|i| xline((1 << 40) + (i / 3 << 22) + i % 3, 90 + i / 3, &text, false)).collect();
         cross_edit(&peer, &[], &mine);
         library.attach_peers(vec![peer.clone()]).unwrap();
-        // every line once, then a read per boundary line: each segment's last, the first book's last
-        assert_eq!(reads(&options, pairs + 4), lines + 6 + 3);
+        // the peer's lines once; no book goes on in the other index
+        assert_eq!(reads(&options, pairs + 4), 6);
         let next = [reads(&options, pairs + 4), reads(&scoped, 2)];
-        assert_eq!(next, [3, 3]);
+        assert_eq!(next, [0, 0]);
         // the peer changes: its own lines are read again, never the library's
         cross_edit(&peer, &[mine[5].line_id], &[]);
         let changed = reads(&options, pairs + 3);
-        assert_eq!(changed, 6 + 3);
+        assert_eq!(changed, 6);
         per_search.push((next, changed));
     }
     assert_eq!(per_search[0], per_search[1]);

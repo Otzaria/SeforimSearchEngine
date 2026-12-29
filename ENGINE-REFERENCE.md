@@ -1611,23 +1611,25 @@ way: every query, collector and statistic sees one index with more segments.
     within that span of L's last content word and on L+1 only within it of
     L+1's first (a crossing match holds a word on each line; 7.6.2 reads
     this from its `lineEdge` field, here from the positions). A boundary
-    line, whose next line is not its next doc (before a deleted doc; on
-    several segments also a segment's last doc, a gap in the positions, a
-    position two lines share, or a book's end where another segment has
-    positions), has its book's next line found by position and book (a
+    line, whose book's next line is not its next doc (two books share
+    positions; or it is not in its segment and another segment has positions
+    there), has that line found by position and book (a
     galloping search in each segment) and its pair decided on the same
     slots, rule and line checks; one outside the search's books or
-    positions is not looked up. On one segment with no deletes there are
-    none. Which docs are boundary docs depends on no query: a segment's
+    positions is not looked up. One segment has them
+    too: a plain merge (one asked with no book order, an open's merge of
+    several segments with no repack recorded) keeps the positions two books
+    share. Which docs are boundary docs depends on no query: a segment's
     position and book columns are read for them once, at the first cross-line search
     over it, and the docs are kept on the index that leads the search
     (`BoundaryDocs`; 4 bytes each, a few per segment in catalog order, at
-    worst every line of segments whose lines interleave, and 16 bytes per book's end) until the
+    worst every line of segments whose lines interleave) until the
     segment's deletes change; `release_memory` drops them. So a search costs by the
     number of boundary lines, not of lines. They are not found by bisection
     (p(b) - p(a) = b - a): live lines of two books may share a position
     until a per-book update's repack, which can hide a gap
-    (`cross_line_finds_the_next_line_among_shared_positions`). Every line index
+    (`cross_line_finds_the_next_line_among_shared_positions`,
+    `cross_line_shared_positions_in_one_segment`). Every line index
     is sorted by position (the sort role is required), so no lookup table
     is needed. A streamed search keeps the docsets from chunk to chunk, and
     jumps over the lines outside the books it reads (their doc ranges).
@@ -3700,7 +3702,7 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    (a session's later page, or a filtered search widening) reads on in it, it is never run again.
    It holds at most 10,001 lines (the largest pool and one more): the rest are dropped when scored, or,
    when the positions still decide the hits (a phrase, a distance), the producer stops once that many
-   passed; only lines the semantic key can name (book ids within 32 bits) are kept. It runs on its own
+   passed. It runs on its own
    cancel token (a page's cancel stops only that page; freeing the session ends it) and does not pause
    for the host after its first batch. `fulltext_total` is every full-text line when
    `fulltext_total_exact` (plain words: always, counted when scored), else the lines read so far.
@@ -3837,8 +3839,11 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
 7. Result: the page (`book_id`, `line_index`, `line_id` when the full-text side found it, `source`, scores,
    `window`, `merged`), `total`, `group_count`, `fulltext_total`, `fulltext_candidates`, mode, fallback.
 
-Lines whose book id or line index does not fit 32 bits (footnotes' virtual notes books, user documents) cannot
-be named on the semantic side and are left out of the combined list (`fulltext_total` still counts them).
+Lines whose book id or line index does not fit the fusion's 32 bits (footnotes' virtual notes books, user
+documents) are in no vector set: they are full-text hits, ranked by the same fusion under a short number of
+their own (`FusionNames`, from 2^31 up, for the time of the fusion) and returned with their own ids. A line with
+no line index (`columns.line_index` names a column the line has no value in; read in the library index only) is
+left out, though `fulltext_total` counts it.
 Checked on the full seforim.db (hybrid-full-library.yml, run 50947374523, the C#-built library index of
 7,920,835 lines): every book's lineIndex runs 0..n-1 (0 offending books of 8154), and all 300 first-page hits of
 6 queries match seforim.db's (book, lineIndex) by their line ids. First page (50) with no vector set, warm
