@@ -175,10 +175,6 @@ class _Entry {
     }
     return lo == 0 ? null : loc[lo - 1];
   }
-
-  _Entry copy() => _Entry(no, stamp, stored)
-    ..lines = lines
-    ..loc.addAll(loc);
 }
 
 /// The documents registry of a user index (its commit payload, JSON).
@@ -226,15 +222,6 @@ class _Registry {
           }
       }
     });
-  }
-
-  _Registry copy() {
-    final r = _Registry();
-    for (final MapEntry(:key, :value) in docs.entries) {
-      r.docs[key] = value.copy();
-      r.byNo[value.no] = key;
-    }
-    return r;
   }
 
   /// Records [path] with no lines; returns its number and the one it had. The
@@ -288,11 +275,17 @@ class _Registry {
 /// One user index on a [SearchWorker], attached to the worker's library
 /// index as its peer: searches read both ([SearchOptions.sources]).
 final class UserIndex {
-  UserIndex._(this._worker, this._id, this._reg);
+  UserIndex._(this._worker, this._id, this._reg, this._replacing);
 
   final SearchWorker _worker;
   final int _id;
+
+  /// The documents of the last commit read here ([update], [reload]).
   _Registry _reg;
+
+  /// Created in the place of an index another handle keeps open: empty, but
+  /// until its first commit the disk still holds the old index's documents.
+  bool _replacing;
   var _closed = false;
 
   static const _rules = IndexRules(fullBuild: false, resort: false, peer: true);
@@ -314,7 +307,18 @@ final class UserIndex {
     var rebuilt = false;
     int id;
     _Registry reg;
-    Future<int> fresh() => worker.openShared(directory, create: true, options: options, rules: _rules);
+    var replacing = false;
+    Future<int> fresh() async {
+      final id = await worker.openShared(directory, create: true, options: options, rules: _rules);
+      try {
+        replacing = (await worker.sharedInfo(id)).payload != null;
+      } catch (_) {
+        await worker.closeShared(id);
+        rethrow;
+      }
+      return id;
+    }
+
     if (create) {
       id = await fresh();
       reg = _Registry();
@@ -352,7 +356,7 @@ final class UserIndex {
       await worker.closeShared(id);
       rethrow;
     }
-    return (UserIndex._(worker, id, reg), rebuilt);
+    return (UserIndex._(worker, id, reg, replacing), rebuilt);
   }
 
   /// The stored schema starts with the fields [options] declares, in order;
@@ -423,7 +427,8 @@ final class UserIndex {
   /// index to one segment and rebuilds its FM sidecar. Returns how many of
   /// [delete] were indexed. [cancel] stops the merge and the sidecar build:
   /// the commit is kept and the call returns as usual, the documents are
-  /// searchable, and the next update with [merge] merges them.
+  /// searchable, and the next update with [merge] merges them. Documents
+  /// another window or process put or deleted since are kept as it left them.
   Future<int> update(
       {List<(String, String, List<UserDocumentLine>, bool)> put = const [],
       List<String> delete = const [],
@@ -432,10 +437,12 @@ final class UserIndex {
       bool lowPriority = false,
       SearchCancelToken? cancel}) async {
     if (_closed) throw StateError('UserIndex is closed');
-    final reg = _reg.copy();
     final w = await _worker.openSharedWriter(_id, threads: threads, lowPriority: lowPriority);
     var deleted = 0;
     try {
+      // no other writer from here on: the documents of the last commit, another
+      // window's or process's included, are what this one adds to
+      final reg = await _committed();
       for (final p in delete) {
         final no = reg.remove(normalizeUserPath(p));
         if (no == null) continue;
@@ -483,11 +490,12 @@ final class UserIndex {
         e.lines = lines.length;
       }
       await w.commit(reg.toJson());
+      _reg = reg;
+      _replacing = false;
     } catch (_) {
       await w.close();
       rethrow;
     }
-    _reg = reg;
     if (merge) {
       try {
         await w.mergeAndClose(cancel: cancel);
@@ -497,11 +505,24 @@ final class UserIndex {
         // committed and searchable as it is
         await _worker.reloadShared(_id);
       }
+      // the lines were read again without the writer's lock: the documents with them
+      await reload();
     } else {
       await w.close();
     }
     return deleted;
   }
+
+  /// Reads the documents of the last commit again, for lines read again after
+  /// another window or process wrote the index
+  /// ([SeforimLibrary.reloadIfChanged] calls it).
+  Future<void> reload() async {
+    if (_closed) return;
+    _reg = await _committed();
+  }
+
+  Future<_Registry> _committed() async =>
+      _replacing ? _Registry() : _Registry.parse((await _worker.sharedInfo(_id)).payload);
 
   /// Detaches and closes the user index.
   Future<void> close() async {

@@ -300,7 +300,7 @@ await lib.close();
 | `worker.firstValues('position', ids)`, then `positionRanges` | `SearchOptions.lineRanges`: `(bookId, firstLineIndex, lastLineIndex)`, a single line `(bookId, line, line)`; no position needed |
 | a session's `groupTerms()` | `list.wordTerms` (a list per word, on the last list) |
 | a session's `locateBatch(texts)` | `lib.marks(list, texts)`, the marks as in `rows`; every occurrence: the list of `search(..., matchMode: SnippetMatchMode.allMatches)` |
-| `lib.worker.reloadIfChanged()`, `lib.worker.info()` | `lib.reloadIfChanged()` (the book titles are read again too), `lib.info()` |
+| `lib.worker.reloadIfChanged()`, `lib.worker.info()` | `lib.reloadIfChanged()` (the book titles and the user documents are read again too), `lib.info()` |
 
 A `Snippet` mark's `termId` has no meaning on a row (rows of one list may be located by
 different term tables): use `start` and `length`.

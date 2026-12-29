@@ -150,46 +150,17 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// <summary>A lease on the database; Dispose ends it (a pooling source keeps the database open).</summary>
         public SeforimDbFtsCorpus OpenCorpus() => _source.OpenCorpus();
 
-        private readonly object _lock = new object();
-        private System.Collections.Generic.Dictionary<long, (long First, long Count)>? _bookPositions;
-
-        /// <summary>Forgets the cached book position runs (call after a per-book index update,
-        /// issue #29: the catalog numbering may have moved).</summary>
-        public void InvalidateBookPositions()
-        {
-            lock (_lock) _bookPositions = null;
-        }
-
         /// <summary>
-        /// The index position of a line (<see cref="SeforimDbFtsCorpus.PositionOfLine"/>), to
-        /// resume a search after it. Null when the line cannot be placed (gone from the library,
-        /// or a book this index does not hold): the caller then starts over. (Core 277de7a9.)
+        /// The position of a line in the index (FtsLib's, from 1), to resume a search after it. Read from the
+        /// index itself, so it is the numbering the search runs on, also while an update waits for its repack
+        /// (the database may number the later books anew by then; issue #106 item 17). Null when the index does
+        /// not hold the line: the caller then starts over. (Core 277de7a9.)
         /// </summary>
         public long? PositionOfLine(long lineId)
         {
-            var books = BookPositions();
-            using var corpus = OpenCorpus();
-            return corpus.PositionOfLine(lineId, books);
+            long position = Index.PositionsOfLines(new[] { lineId })[0];
+            return position == 0 ? (long?)null : position;
         }
-
-        /// <summary>Each book's block of index positions (FtsLib's 1-based rowids), read once
-        /// and kept until <see cref="InvalidateBookPositions"/>.</summary>
-        internal System.Collections.Generic.Dictionary<long, (long First, long Count)> BookPositions()
-        {
-            lock (_lock)
-            {
-                if (_bookPositions == null)
-                {
-                    using var positions = OpenCorpus();
-                    _bookPositions = positions.BookPositionRanges();
-                }
-                return _bookPositions;
-            }
-        }
-
-        /// <summary>Core's WarmBookPositions: the book positions into memory ahead of the first
-        /// in-book / commentary search or resumed stream. Safe from any thread.</summary>
-        public void WarmBookPositions() => BookPositions();
 
         /// <summary>Core's constant: a fragment contained in more dictionary terms than this is
         /// too common for the index to be the cheap answer; the caller reads the book instead.</summary>
@@ -199,72 +170,61 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// Core's <c>SubstringCandidates</c>, ported step for step (issue G-K1): the lines inside
         /// the given (book, first lineIndex, last lineIndex) ranges whose text may hold
         /// <paramref name="query"/> as a substring (a superset: the caller confirms on the text),
-        /// as (book, lineIndex, line id), in range order then reading order. Null when the index
-        /// cannot answer exactly (a fragment too common, no FM sidecar, a word with no term):
-        /// the caller reads the lines itself. A book the index does not hold contributes nothing.
-        /// One index range per BOOK over the span of its ranges, rows filtered back to the exact
-        /// ranges afterwards (Core's plan).
+        /// as (book, lineIndex, line id), in book order (as the ranges name them) then reading order; from
+        /// <see cref="LineIndexAdapter.ManyRanges"/> books on, in catalog order. Null when the index
+        /// cannot answer exactly (a fragment too common, no FM sidecar, a word with no term), when a book of the
+        /// ranges is not in it yet, or when an update was published meanwhile: the caller reads the lines itself.
+        /// A book with no line in the database contributes nothing.
+        /// Both directions use the INDEX's numbering of each book (the engine resolves the line ranges, and a
+        /// hit's lineIndex is its distance from its book's first line there), so the answer also holds while an
+        /// update waits for its repack (issue #106 item 16).
         /// </summary>
         public System.Collections.Generic.List<(int BookId, int LineIndex, long LineId)>? SubstringCandidates(
             string query, System.Collections.Generic.IReadOnlyList<(int BookId, int FirstLineIndex, int LastLineIndex)> lineRanges,
             System.Threading.CancellationToken ct = default)
         {
-            var books = BookPositions();
-            var spans = new System.Collections.Generic.Dictionary<int, (long First, long Last)>();
-            var wanted = new System.Collections.Generic.Dictionary<int, System.Collections.Generic.List<(long First, long Last)>>();
+            var none = new System.Collections.Generic.List<(int BookId, int LineIndex, long LineId)>();
+            var wanted = new System.Collections.Generic.List<(long BookId, long FirstLine, long LastLine)>();
+            var asked = new System.Collections.Generic.List<long>();
+            var seen = new System.Collections.Generic.HashSet<long>();
             foreach (var (bookId, firstLine, lastLine) in lineRanges)
             {
-                if (!books.TryGetValue(bookId, out var book) || book.Count == 0) continue;
-                long from = System.Math.Max(0, firstLine), to = System.Math.Min(book.Count - 1, lastLine);
-                if (to < from) continue;
-                long first = book.First + from, last = book.First + to;
-                if (spans.TryGetValue(bookId, out var span))
-                    spans[bookId] = (System.Math.Min(span.First, first), System.Math.Max(span.Last, last));
-                else
-                {
-                    spans[bookId] = (first, last);
-                    wanted[bookId] = new System.Collections.Generic.List<(long, long)>();
-                }
-                wanted[bookId].Add((first, last));
+                int from = System.Math.Max(0, firstLine);
+                if (lastLine < from) continue;
+                wanted.Add((bookId, from, lastLine));
+                if (seen.Add(bookId)) asked.Add(bookId);
             }
-            if (spans.Count == 0) return new System.Collections.Generic.List<(int, int, long)>();
-            var ranges = new System.Collections.Generic.List<(long First, long Last)>(spans.Count);
-            var owners = new System.Collections.Generic.List<(int BookId, long First, System.Collections.Generic.List<(long First, long Last)> Wanted)>(spans.Count);
-            foreach (var kv in spans)
-            {
-                ranges.Add(kv.Value);
-                var list = wanted[kv.Key];
-                list.Sort((a, b) => a.First.CompareTo(b.First));
-                owners.Add((kv.Key, books[kv.Key].First, list));
-            }
-            var found = Index.FindSubstringCandidates(query, ranges, MaxTermsPerSubstringFragment, ct);
+            if (asked.Count == 0) return none;
+
+            System.Collections.Generic.Dictionary<long, long> firstLines;
+            using (var corpus = OpenCorpus()) firstLines = corpus.FirstLinesOfBooks(asked);
+            asked.RemoveAll(b => !firstLines.ContainsKey(b));
+            wanted.RemoveAll(r => !firstLines.ContainsKey(r.BookId));
+            if (asked.Count == 0) return none;
+            var firstIds = asked.ConvertAll(b => firstLines[b]);
+            long[] bases = Index.PositionsOfLines(firstIds);
+            if (System.Array.IndexOf(bases, 0L) >= 0) return null;
+
+            var found = Index.SubstringLines(query, wanted, MaxTermsPerSubstringFragment, ct);
             if (found == null) return null;
-            var result = new System.Collections.Generic.List<(int, int, long)>(found.Count);
-            foreach (var (range, position, lineId) in found)
+            // an update published between the reads: the hits and the first lines are of two numberings
+            long[] now = Index.PositionsOfLines(firstIds);
+            for (int i = 0; i < bases.Length; i++) if (now[i] != bases[i]) return null;
+
+            var place = new System.Collections.Generic.Dictionary<long, int>(asked.Count);
+            for (int i = 0; i < asked.Count; i++) place[asked[i]] = i;
+            // book by book: the sort keeps each book's hits in reading order
+            if (asked.Count < LineIndexAdapter.ManyRanges)
+                found.Sort((a, b) => a.BookId != b.BookId
+                    ? place[a.BookId].CompareTo(place[b.BookId]) : a.Position.CompareTo(b.Position));
+            var result = new System.Collections.Generic.List<(int BookId, int LineIndex, long LineId)>(found.Count);
+            foreach (var (position, lineId, bookId) in found)
             {
-                var owner = owners[range];
-                if (!InsideAny(owner.Wanted, position)) continue;
-                result.Add((owner.BookId, (int)(position - owner.First), lineId));
+                long lineIndex = position - bases[place[bookId]];
+                if (lineIndex < 0) return null;   // the book changed and its update has not been written yet
+                result.Add(((int)bookId, (int)lineIndex, lineId));
             }
             return result;
-        }
-
-        /// <summary>Core's InsideAny: whether <paramref name="position"/> falls inside one of the
-        /// ranges sorted by start (binary search on the starts, then a short walk back).</summary>
-        private static bool InsideAny(System.Collections.Generic.List<(long First, long Last)> sorted, long position)
-        {
-            int lo = 0, hi = sorted.Count - 1, at = -1;
-            while (lo <= hi)
-            {
-                int mid = (lo + hi) >> 1;
-                if (sorted[mid].First <= position) { at = mid; lo = mid + 1; } else hi = mid - 1;
-            }
-            for (int i = at; i >= 0; i--)
-            {
-                if (sorted[i].Last >= position) return true;
-                if (at - i >= 4) break;
-            }
-            return false;
         }
 
         public void Dispose()

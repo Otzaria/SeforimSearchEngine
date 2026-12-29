@@ -144,20 +144,25 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// <summary><see cref="Ensure"/>, then (index with positions) the pending hits'
         /// descriptors finished with their texts (<see cref="FtsWindowFinisher"/>: the window
         /// was decided during the search, only offsets and marks are computed), then the rows
-        /// that turned out short ask for their neighbour context.</summary>
+        /// that turned out short ask for their neighbour context. A hit whose text did not arrive (a failed
+        /// read) stays pending and is asked again next time; a line gone from the database reads empty, once,
+        /// and its hit is finished without a snippet (issue #106 item 21).</summary>
         public async Task EnsureFinished(IReadOnlyList<FtsHit> rows)
         {
             await Ensure(rows).ConfigureAwait(false);
-            var pending = rows.Where(h => h.IsPending && h.Finisher != null).Distinct().ToList();
-            if (pending.Count == 0) return;
-            foreach (var group in pending.GroupBy(h => h.Finisher!))
+            var read = new List<FtsHit>();
+            var texts = new Dictionary<long, string>();
+            foreach (var h in rows.Where(h => h.IsPending && h.Finisher != null).Distinct())
+                if (TextOf(h.LineId, false) is { } t) { read.Add(h); texts[h.LineId] = t.Text; }
+            if (read.Count == 0) return;
+            foreach (var group in read.GroupBy(h => h.Finisher!))
             {
                 var hits = group.ToList();
-                group.Key.Finish(hits, hits.Select(h => TextOf(h.LineId, false)?.Text ?? "").ToList());
+                group.Key.Finish(hits, hits.Select(h => texts[h.LineId]).ToList());
                 var added = group.Key.Terms.TakeNewTerms();
                 if (added.Count > 0) OnNewTerms?.Invoke(added);
             }
-            await Ensure(pending).ConfigureAwait(false);
+            await Ensure(read).ConfigureAwait(false);
         }
 
         private async Task FetchInto(List<long> plain, List<long> shorts, TaskCompletionSource<bool> done)
@@ -169,9 +174,9 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                 foreach (var r in rows) byId[r.LineId] = r;
                 lock (_lock)
                 {
-                    // an id the service did not return has no line: kept as empty, not asked again.
-                    // An empty answer (the coordinator logs and swallows a failed read, as Core) is
-                    // not cached: those rows are asked again next time.
+                    // An empty answer is a failed read (the coordinator logs it, and names every line it
+                    // did read): nothing is cached, those rows are asked again next time. Beside other
+                    // rows, an id not returned has no line: kept as empty, not asked again.
                     if (rows.Count > 0)
                     {
                         foreach (long id in plain) Put(id, byId.TryGetValue(id, out var t) ? t : null, false);
