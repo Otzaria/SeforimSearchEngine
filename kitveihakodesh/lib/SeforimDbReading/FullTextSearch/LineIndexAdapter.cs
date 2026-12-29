@@ -141,7 +141,7 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         private readonly string _indexPath;
         private readonly Func<SeforimDbFtsCorpus> _openCorpus;
         private readonly SeforimDbSqliteDataSource _source;
-        private SeforimIndex? _index;
+        private volatile SeforimIndex? _index;   // set under _openLock
         private readonly object _openLock = new object();
 
         /// <param name="source">seforim.db as the host reads it (the host layer holds no SQL of its own).</param>

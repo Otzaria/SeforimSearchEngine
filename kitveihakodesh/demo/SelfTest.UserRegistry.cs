@@ -231,6 +231,23 @@ namespace SeforimSearch.Demo
                 UserSpaceIndex.AttachTo(library, Array.Empty<UserSpaceIndex>());
             }
 
+            // created anew while another handle keeps it open, and that handle commits first: the new index's first
+            // commit deletes every line, so no document of the old one may stay in its registry (issue #106 item 23)
+            string anew = Path.Combine(root, "anew");
+            using (var old = UserSpaceIndex.Create(anew))
+            {
+                Put(old, "c:/old.txt", "s1", "alpha");
+                using var fresh = UserSpaceIndex.Create(anew);
+                Put(old, "c:/late.txt", "s1", "alpha");
+                Check(Paths(fresh) == "", "created empty: " + Paths(fresh));
+                Put(fresh, "c:/new.txt", "s1", "alpha");
+                Check(Paths(fresh) == "c:/new.txt=s1" && Hits(fresh, "alpha") == 1, "only its own document: " + Paths(fresh));
+                old.Reload();
+                Check(Paths(old) == "c:/new.txt=s1" && Hits(old, "alpha") == 1, "the old handle follows: " + Paths(old));
+            }
+            using (var ix = UserSpaceIndex.Open(anew))
+                Check(Paths(ix) == "c:/new.txt=s1", "opened again: " + Paths(ix));
+
             // pool: a number is held by a committed or queued document only
             using (var ix = UserSpaceIndex.Create(Path.Combine(root, "pool")))
             {

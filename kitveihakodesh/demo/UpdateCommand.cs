@@ -43,7 +43,6 @@ namespace SeforimSearch.Demo
             try
             {
                 var report = engine.Index.UpdateChangedBooks(ct, line => Console.Error.WriteLine(line));
-                engine.InvalidateBookPositions();
                 Console.Error.WriteLine("update: " + report);
                 if (!report.Applicable) return 3;
                 if (wait && report.MergeStarted)

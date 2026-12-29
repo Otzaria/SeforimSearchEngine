@@ -207,9 +207,17 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
             return state != null && state.Complete && (state.Fingerprint != fingerprint || !string.IsNullOrEmpty(state.Pending));
         }
 
-        /// <summary>The background merge of the engine index (issue #29): see
-        /// <see cref="SeforimIndex.StartBackgroundMerge"/>.</summary>
-        public bool BackgroundMergeRunning => Engine().BackgroundMergeRunning;
+        /// <summary>True while the background merge of the engine index runs (issue #29): see
+        /// <see cref="SeforimIndex.StartBackgroundMerge"/>. Asking never opens the index, nor waits for an open
+        /// under way: an index not open here merges nothing here.</summary>
+        public bool BackgroundMergeRunning
+        {
+            get
+            {
+                try { return _index is { } index && index.BackgroundMergeRunning; }
+                catch (ObjectDisposedException) { return false; }   // closed meanwhile, its merge with it
+            }
+        }
 
         /// <summary>Waits for the background merge; throws its error.</summary>
         public void WaitBackgroundMerge() => Engine().WaitBackgroundMerge();

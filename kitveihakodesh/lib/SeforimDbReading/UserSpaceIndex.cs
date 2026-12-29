@@ -97,6 +97,10 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         /// <summary>Held by a commit and by a re-read of the committed documents, so neither undoes the other.</summary>
         internal readonly object CommitGate = new object();
 
+        /// <summary>Created in the place of an index another handle keeps open: until this one's first commit,
+        /// which deletes every line, what the index holds is the old one's (under <see cref="CommitGate"/>).</summary>
+        internal bool Replacing;
+
         private UserSpaceIndex(SharedSeforimIndex shared, string directory, bool created)
         {
             _shared = shared;
@@ -107,6 +111,7 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
                 // a created index is empty, also when another handle kept the old one open: its files are then
                 // replaced by the first commit, and until then the payload is still the old one's
                 Committed = created ? new Registry(Index.GetInfo().Payload) : ReadCommitted(null)!;
+                Replacing = created && Committed.Payload != null;
             }
             catch
             {
@@ -157,7 +162,7 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             lock (CommitGate)
             {
                 // disposed (it stays open in an index it is attached to), or already reading: the reload is its own
-                if (_disposed || _catchingUp) return;
+                if (_disposed || _catchingUp || Replacing) return;
                 _catchingUp = true;
                 try
                 {
@@ -653,6 +658,7 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
                 var written = committed.Write(_index.Directory, _changes, newLog);
                 Writer.Commit(written.Payload);
                 _newLog = false;
+                _index.Replacing = false;
                 committed.Apply(_changes, written);
             }
             Settle();

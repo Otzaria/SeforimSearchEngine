@@ -1780,9 +1780,9 @@ way: every query, collector and statistic sees one index with more segments.
     instead of skipping or repeating hits: the host restarts. No stamp = no
     check (FtsLib). The C# demo resumes by line id, re-placed on
     the current index (Core's Restarted), so it needs no stamp.
-  - C# demo, as Core: `SeforimDbFtsEngine.PositionOfLine(lineId)` (book
-    position ranges cached, plus the line's rank in its book:
-    `FtsLineRankInBook`), `SeforimDbFtsSearcher.SearchInBatches(...,
+  - C# demo, as Core: `SeforimDbFtsEngine.PositionOfLine(lineId)` (the
+    line's position read from the index, `FirstValues`: right also while an
+    update waits for its repack), `SeforimDbFtsSearcher.SearchInBatches(...,
     afterPosition)` (a resumed run seeds no snippet texts) and
     `LineIndexAdapter.Search(..., afterPosition)`. Positions there are
     FtsLib's (from 1); the demo passes `afterPosition - 1` to the engine
@@ -2878,16 +2878,21 @@ stay available):
   calls, same names and shapes: `EnsureIndexing` (background build or resume
   through `BuildLines`, ready once a commit lands, merge + FM sidecar as the
   final `IsMerging` phase), `RebuildIfDbChanged` (content fingerprint changed:
-  the per-book update, else a wipe and rebuild), `ResetIndex(reason)`,
+  the per-book update, else a wipe and rebuild; asked while a build or update
+  runs, it is remembered and looked at once when that ends), `ResetIndex(reason)`,
   `Status()` / `StreamIndexingProgress(emit, ct)` (`FtsIndexStatus`, ends on
   ready+idle, no DB, or failed), `Shutdown`, `ReleaseIdleResources`,
-  `IsBusy`, `DescribeResidentState`, `LastBuildReason` (`IndexBuildReason`),
+  `IsBusy` (the engine's merge after an update too: the index is not closed
+  meanwhile), `DescribeResidentState`, `LastBuildReason` (`IndexBuildReason`),
   one-shot `Search(query, cap, maxWordDistance, requireOrdered,
   contextWords, matchMode)` (`FtsSearchResult`), `StreamSearch(...,
   matchMode)`, `SnippetTexts`, and `LinesSearch(query, ranges)`
   (`FtsLineRange` -> `FtsLinesSearchResult`; Core's `SubstringCandidates`
-  plan on `LineIndexAdapter.FindSubstringCandidates`, = FtsLib's, over
-  the substring query + position ranges + decline, issue G-K1). Words marked
+  over the substring query + line ranges + decline, issue G-K1: the index's
+  own numbering of each book, not the database's; a book not indexed yet =
+  not answered). `LineIndexAdapter.FindSubstringCandidates` is FtsLib's, over
+  position ranges. A handed-in index that does not open is a failed state
+  (logged once; a busy one is tried again). Words marked
   `+` / `=` go through Core's `SeforimDbFtsRelatedFormExpander` (ported as
   is, with FtsLib's `WordMarkers`) before the search. Core's `matchMode`
   parameter (all-matches snippets) is not mirrored: no KitveiHakodesh caller
@@ -2925,7 +2930,9 @@ stay available):
     seeded texts, the rest when the page shows them
     (`FtsSnippetTextCache.EnsureFinished`: texts, finish, then the short rows'
     context) or all at once (`SeforimDbFtsSearcher.FinishPending`, used by the
-    parity dump). A finished row's new matched terms reach the receiver
+    parity dump). A row whose text did not arrive stays pending and is asked
+    again (`SnippetTexts` empty = the read failed; a line that is gone comes
+    back with an empty text, once). A finished row's new matched terms reach the receiver
     through `OnNewTerms` / the returned list. An unreadable row on such an
     index stays a hit (the index decided it) and is counted when its text is
     read. Index without positions: Core's path unchanged.

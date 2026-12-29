@@ -21,7 +21,8 @@ namespace SeforimSearch.Demo
             string index = Path.Combine(dir, "index-substring");
             using var engine = new SeforimDbFtsEngine(index, new SeforimDbSqliteDataSource(db));
             engine.Index.BuildLines(linesPerCommit: 500, heapBytes: 60_000_000);
-            var books = engine.BookPositions();
+            Dictionary<long, (long First, long Count)> books;
+            using (var corpus = engine.OpenCorpus()) books = corpus.BookPositionRanges();
             long b1 = books[1].First, b2 = books[2].First;
             Check(b2 == 1 && b1 == LinesPerBook + 1, $"catalog: book 2 first ({b2}, {b1})");
 
@@ -53,6 +54,29 @@ namespace SeforimSearch.Demo
             Check(engine.Index.FindSubstringCandidates("a", new[] { (b1, b1 + 9) }, 3, CancellationToken.None)!.Count == 10, "at the cap: answered");
         }
 
+        /// <summary>Adds <paramref name="lines"/> lines of many different words to book 1: a merge and a sidecar
+        /// build then take long enough to be met while they run.</summary>
+        private static void AddManyWords(string db, int lines, int wordsPerLine)
+        {
+            using var conn = new SqliteConnection($"Data Source={db};Pooling=False");
+            conn.Open();
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "INSERT INTO line (id, bookId, lineIndex, content, heRef) VALUES ($id, 1, $i, $t, '')";
+            var id = cmd.Parameters.Add("$id", SqliteType.Integer);
+            var i = cmd.Parameters.Add("$i", SqliteType.Integer);
+            var t = cmd.Parameters.Add("$t", SqliteType.Text);
+            for (int k = 0; k < lines; k++)
+            {
+                id.Value = 100_000 + k;
+                i.Value = LinesPerBook + k;
+                t.Value = "omega " + string.Join(" ", Enumerable.Range(0, wordsPerLine).Select(n => "q" + (k * wordsPerLine + n) * 7919L % 1_000_003));
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+
         /// <summary>A cancel asked after the final merge, or the sidecar build, has started stops it (the mistake
         /// it catches: the token is only looked at between the stages, so the build runs to its end). The index then
         /// opens with every line, and the next build merges it and builds the sidecar.</summary>
@@ -61,26 +85,7 @@ namespace SeforimSearch.Demo
             const int Lines = 30_000, WordsPerLine = 10;
             string copy = Path.Combine(dir, "build-cancelled.db"), index = Path.Combine(dir, "index-build-cancelled");
             File.Copy(db, copy, overwrite: true);
-            using (var conn = new SqliteConnection($"Data Source={copy};Pooling=False"))
-            {
-                conn.Open();
-                using var tx = conn.BeginTransaction();
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = "INSERT INTO line (id, bookId, lineIndex, content, heRef) VALUES ($id, 1, $i, $t, '')";
-                var id = cmd.Parameters.Add("$id", SqliteType.Integer);
-                var i = cmd.Parameters.Add("$i", SqliteType.Integer);
-                var t = cmd.Parameters.Add("$t", SqliteType.Text);
-                for (int k = 0; k < Lines; k++)
-                {
-                    id.Value = 100_000 + k;
-                    i.Value = LinesPerBook + k;
-                    // many different words: the merge and the sidecar then take long enough to be cancelled inside
-                    t.Value = "omega " + string.Join(" ", Enumerable.Range(0, WordsPerLine).Select(n => "q" + (k * WordsPerLine + n) * 7919L % 1_000_003));
-                    cmd.ExecuteNonQuery();
-                }
-                tx.Commit();
-            }
+            AddManyWords(copy, Lines, WordsPerLine);
             int Segments()
             {
                 using var meta = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(index, "meta.json")));
