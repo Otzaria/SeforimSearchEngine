@@ -156,7 +156,8 @@ as a `first_of` step of its own: then its answer is taken from the key); a query
 out in several places is tested in each. The steps are checked and planned before the search, from the request and the schema,
 so a wrong one is refused also when nothing is found (only the room of a row's key, 2048 bits, depends on what is found). Then no
 step reads anything, nor makes the weight of a query of its own (a capped or ranked fuzzy one walks the dictionary for it). Work: the search as without an order, then per row the steps asked (closeness: the words'
-positions in the row times the words), then sorting the rows; a text or bytes column over several
+positions in the row times the words), then sorting the rows; from 16,384 rows on, reading and sort are split over the
+search pool (at least 8,192 rows a part, at most two parts a thread), the parts sharing the lists; a text or bytes column over several
 segments also reads the rows' values (all found when a rule asks the column, else of the kept ones). Tests: `units/index/documents.rs` (module `ordered`, against the rules worked out from the
 documents), `documents_order_work.rs` (lists opened, postings read).
 
@@ -174,9 +175,10 @@ To compare matches of two readings of a query in one step, join the readings in 
 
 How it works: every different step of the rules and the order (`against` and `unless` too, as steps of one
 query) has its own bits in the row's one key and is read once per row: the rules' for every match found, the others for the
-kept ones. A rule looks at its steps' bits: one pass finds each group's first match (a hash map from the group's
-bits to a row number), one holds every match against it. Work: the matches times the rules, no sort; a
-group may span segments. tantivy has no field collapsing: its `top_hits` under `terms` / `composite` buckets returns field values
+kept ones. A rule looks at its steps' bits: matches `unless` spares cannot go, and when that is all, the rule ends
+there. Else one pass finds the groups of those that can go (a hash map from the group's bits, asked once for a run of
+matches of one group), one each group's first match, one holds those that can go against it. Work: the matches times the rules, no sort,
+on one core; a group may span segments. tantivy has no field collapsing: its `top_hits` under `terms` / `composite` buckets returns field values
 and no addresses, and groups by columns alone.
 
 ### The line index on the host's schema

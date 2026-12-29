@@ -881,6 +881,12 @@ mod ordered {
             ),
             (json!({"by":"closeness","field":"seq","words":["b","a","c"]}), rule(move |d| close(d, &["b", "a", "c"]))),
             (json!({"by":"closeness","field":"seq","words":["d","e","d"]}), rule(move |d| close(d, &["d", "e", "d"]))),
+            // one word: its positions are not read
+            (json!({"by":"closeness","field":"seq","words":["c"]}), rule(move |d| close(d, &["c"]))),
+            (
+                json!({"by":"first_of","queries":[{"type":"in_order","field":"seq","words":["a"]}],"when":term("seq", "b")}),
+                rule(|d| vec![flag(d.holds("b"))]),
+            ),
             (
                 json!({"by":"column","field":"delta","when":term("seq", "a")}),
                 rule(move |d| match (d.holds("a"), d.delta) {
@@ -997,7 +1003,7 @@ mod ordered {
         unless: Option<usize>,
     }
 
-    fn conditions() -> [Condition; 8] {
+    fn conditions() -> [Condition; 9] {
         [
             (term("level", 0), |d| d.level == 0),
             (term("seq", "a"), |d| d.holds("a")),
@@ -1007,6 +1013,7 @@ mod ordered {
             (json!({"type":"in_order","field":"seq","words":["b","a","c"]}), |d| d.closeness(&["b", "a", "c"]).1),
             (compound(), is_compound),
             (json!({"type":"bool","must":[compound(), term("level", 0)]}), |d| is_compound(d) && d.level == 0),
+            (json!({"type":"all"}), |_| true),
         ]
     }
 
@@ -1061,7 +1068,7 @@ mod ordered {
         let name = place(json!({"by":"column","field":"name"}));
         let typed = place(json!({"by":"first_of","queries":[term("seq", "a")]}));
         let words = place(json!({"by":"words","field":"seq","sets":[{"values":["a"]},{"values":["b"]}],"when":term("level", 2)}));
-        let in_order = steps.iter().position(|(step, _)| step.to_string().contains("in_order")).unwrap();
+        let in_order = steps.iter().position(|(step, _)| step.to_string().contains(r#"["c","b","c"]"#)).unwrap();
         // the shapes a catalog asks: words in order, then the fewest words missing, by reading and book
         let catalog = vec![
             Out { group: vec![typed, level, name], by: vec![in_order], ..Out::default() },
@@ -1087,6 +1094,13 @@ mod ordered {
             let mut chains: Vec<Vec<Out>> = catalog.iter().map(|rule| vec![rule.clone()]).collect();
             chains.push(catalog.clone());
             chains.push(vec![same.clone()]);
+            // no row can go; alone, and between rules that leave rows out
+            let none = Out { group: vec![name], by: vec![level], against: None, unless: Some(8) };
+            chains.push(vec![none.clone()]);
+            chains.push(vec![catalog[0].clone(), none, catalog[2].clone()]);
+            // groups in runs (few levels) and groups whose rows stand apart
+            chains.push(vec![Out { group: vec![level], by: vec![words], against: Some(1), unless: Some(3) }]);
+            chains.push(vec![Out { group: vec![name, level], by: vec![in_order, words], ..Out::default() }]);
             chains.push(vec![Out { by: vec![level], ..Out::default() }]);
             chains.push(vec![Out { group: vec![level], ..Out::default() }]);
             let (more, asked) = if count > 1000 { (3, 1) } else { (40, queries().len()) };
@@ -1265,6 +1279,47 @@ mod ordered {
         assert!(error.contains("no query is named 'a'"), "{error}");
         let error = index.writer(20_000_000, 1).unwrap().delete(&name).unwrap_err().to_string();
         assert!(error.contains("no query is named 'a'"), "{error}");
+    }
+
+    /// Rows read, held against the rules and sorted in many parts, in one part, and worked out from
+    /// the documents.
+    #[test]
+    fn many_parts_are_as_one() {
+        let (steps, conditions) = (steps(), conditions());
+        let (_dir, index, docs) = documents(31, 1200, 3);
+        let query = json!({"type":"all"});
+        let plain = found(&index, &query, None);
+        let mut random = Random(31);
+        let flags = json!([compound(), term("seq", "a"), {"type":"prefix","field":"name","value":"n"}]);
+        for _ in 0..60 {
+            let order = random.some(0, 3, steps.len());
+            let rules = random_rules(&mut random, 0, &steps, &conditions);
+            let mut want = kept(plain.clone(), &docs, &rules, &steps, &conditions);
+            want.sort_by_key(|id| -> Vec<Vec<i64>> { order.iter().map(|&s| (steps[s].1)(&docs[*id as usize])).collect() });
+            let order: Vec<_> = order.iter().map(|&s| &steps[s].0).collect();
+            let leave_out = sent(&rules, &steps, &conditions);
+            let request = json!({"fast":["id"], "order":order, "leave_out":leave_out, "flags":flags});
+            let request: MatchRequest = serde_json::from_value(request).unwrap();
+            let read = |part_rows: usize| {
+                order::set_part_rows_for_tests(part_rows);
+                let matches = index.search(&serde_json::from_value(query.clone()).unwrap(), &request).unwrap();
+                let ids: Vec<u64> = numbers(&matches, 0).into_iter().map(|id| id[0]).collect();
+                (ids, matches.flags)
+            };
+            let one = read(usize::MAX);
+            assert_eq!(one.0, want, "{request:?}");
+            for part_rows in [1, 7, 150, 500] {
+                assert_eq!(read(part_rows), one, "{part_rows}, {request:?}");
+            }
+        }
+        order::set_part_rows_for_tests(10);
+        let token = CancelToken::new();
+        let request = json!({"order":[steps[0].0], "leave_out":[{"group":[steps[1].0],"by":[steps[4].0]}]});
+        let request: MatchRequest = serde_json::from_value(request).unwrap();
+        assert!(index.plan_for_tests(&request, &token).is_ok());
+        token.cancel();
+        assert!(matches!(index.plan_for_tests(&request, &token), Err(Error::Cancelled)));
+        order::set_part_rows_for_tests(8 * 1024);
     }
 
     /// Words standing at one position, and more than sixteen different words.

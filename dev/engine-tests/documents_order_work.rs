@@ -3,7 +3,7 @@
 //! terms are read by tantivy's term queries, which open no `TermLists`.) In a program of its own, one
 //! test: the counts are the process's.
 
-use seforim_engine::index::documents::{DocIndex, DocQuery};
+use seforim_engine::index::documents::{order, DocIndex, DocQuery};
 use seforim_engine::index::schema::SchemaSpec;
 use seforim_engine::CancelToken;
 use serde_json::json;
@@ -54,7 +54,7 @@ fn a_search_and_its_order_open_each_step_list_once() {
         {"by":"words","field":"seq","sets":[{"values":["a"]},{"values":["c"],"wanted":2}],"when":term("b")},
         {"by":"closeness","field":"seq","words":["a","b","c"]}
     ]);
-    assert_eq!(opened(steps), 3 * segments);
+    assert_eq!(opened(steps.clone()), 3 * segments);
     // and in the rules that leave rows out: the second text has no "b" after its "a"
     let in_order =
         json!({"by":"first_of","queries":[{"type":"in_order","field":"seq","words":["a","b"]}]});
@@ -81,6 +81,11 @@ fn a_search_and_its_order_open_each_step_list_once() {
         opened(json!([prefix, term_step("d"), prefix])),
         one + segments
     );
+    // in parts too: they share the lists
+    order::set_part_rows_for_tests(16);
+    assert_eq!(opened(steps), 3 * segments);
+    assert_eq!(opened(json!([prefix, term_step("d")])), one + segments);
+    order::set_part_rows_for_tests(8 * 1024);
     // a query named in the search and in steps
     let named = json!({"type":"named","name":"typed"});
     let request = json!({"queries":[{"name":"typed","query":{"type":"bool","must":[term("a"), term("b")]}}],

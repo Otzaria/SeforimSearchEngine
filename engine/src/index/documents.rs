@@ -206,12 +206,16 @@ mod batch {
 /// Rows can be left out first ([`LeaveOut`]). All steps, of the rules and of the order, have their
 /// place in the one key: those the rules ask are read for every row found, the others for the rows
 /// kept, and none twice. A request's flags are steps of one query each, outside the order.
+///
+/// Many rows are read and sorted in parts on the search pool ([`part_rows`]); no result depends on
+/// the parts.
 pub mod order {
     use std::borrow::Cow;
-    use std::cell::OnceCell;
     use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
+    use rayon::prelude::*;
     use rustc_hash::FxHashMap;
     use serde::{Deserialize, Serialize};
     use tantivy::columnar::{Cardinality, Column, ColumnType, MonotonicallyMappableToU64};
@@ -223,6 +227,7 @@ pub mod order {
     use super::{bad, batch_terms, place_named, DocIndex, DocQuery, NamedQuery};
     use crate::index::schema::{FieldSpec, FieldType};
     use crate::search::order::smallest_range;
+    use crate::search::searcher::pool::search_pool;
     use crate::search::searcher::CancelToken;
     use crate::Result;
 
@@ -650,8 +655,10 @@ pub mod order {
                     different.len() - 1
                 }));
             }
-            let option = IndexRecordOption::WithFreqsAndPositions;
-            let field = self.text(field, option)?;
+            let positions = IndexRecordOption::WithFreqsAndPositions;
+            let field = self.text(field, positions)?;
+            // (how one word stands is known without its positions)
+            let option = if words.len() > 1 { positions } else { IndexRecordOption::Basic };
             let sets = different.into_iter().map(|w| self.word(field, w, option));
             Ok(PlacedWords { sets: sets.collect(), words: places })
         }
@@ -767,7 +774,7 @@ pub mod order {
                 };
                 steps.push(PlacedStep { step, min, max, bits: start..end });
             }
-            let unopened = |_: &SegmentReader| self.sets.iter().map(|_| OnceCell::new()).collect();
+            let unopened = |_: &SegmentReader| self.sets.iter().map(|_| OnceLock::new()).collect();
             let opened = segments.iter().map(unopened).collect();
             let texts = vec![Ranks::new(); self.texts.len()];
             let rows = Rows { plan: self, searcher, steps, numbers, texts, opened };
@@ -851,6 +858,30 @@ pub mod order {
     /// Rows whose columns are read at a time (and between two looks at the cancel token).
     const BLOCK: usize = 4096;
 
+    /// A part has at least so many rows: it has a cursor of its own for every word (as a range of scored
+    /// hits, `SCORE_RANGE_MIN`). In a search of 344,045 rows one took about 0.6 us, so a part some 5 ms;
+    /// splitting work over the pool costs about 0.1 ms (`PARALLEL_MIN_BYTES`).
+    static PART_ROWS: AtomicUsize = AtomicUsize::new(8 * 1024);
+
+    /// Tests only (process-wide): rows of so many are read in parts. No result depends on it.
+    #[doc(hidden)]
+    pub fn set_part_rows_for_tests(rows: usize) {
+        PART_ROWS.store(rows, Ordering::Relaxed);
+    }
+
+    /// The rows of each part `rows` rows are worth working on in: at most two parts a thread of the
+    /// search pool; all of them for few rows (the pool is not asked) or a pool of one thread.
+    fn part_rows(rows: usize) -> usize {
+        let parts = rows / PART_ROWS.load(Ordering::Relaxed);
+        if parts < 2 {
+            return rows.max(1);
+        }
+        match search_pool().current_num_threads() {
+            1 => rows,
+            threads => rows.div_ceil(parts.min(threads * 2)),
+        }
+    }
+
     /// A step, with the least and greatest value of its column and its bits in a row's key.
     struct PlacedStep<'a> {
         step: &'a Step,
@@ -868,7 +899,7 @@ pub mod order {
         /// Per text column; empty until a step read asks it.
         texts: Vec<Ranks>,
         /// Per segment, each term set's lists, opened by the first row that asks them.
-        opened: Vec<Vec<OnceCell<Arc<TermLists>>>>,
+        opened: Vec<Vec<OnceLock<Arc<TermLists>>>>,
     }
 
     /// Takes the rows not `kept` out.
@@ -895,13 +926,16 @@ pub mod order {
             if !self.plan.rules.is_empty() {
                 self.read(true, segments, found, &mut rows, cancel)?;
                 let kept = self.kept(&rows, cancel)?;
-                retain(&mut rows, &kept);
-                let mut rest = &kept[..];
-                for (ord, docs) in found.iter_mut().enumerate() {
-                    let (kept, after) = rest.split_at(docs.len());
-                    rest = after;
-                    retain(docs, kept);
-                    self.texts.iter_mut().filter(|text| !text.is_empty()).for_each(|text| retain(&mut text[ord], kept));
+                if kept.contains(&false) {
+                    retain(&mut rows, &kept);
+                    let mut rest = &kept[..];
+                    for (ord, docs) in found.iter_mut().enumerate() {
+                        let (kept, after) = rest.split_at(docs.len());
+                        rest = after;
+                        retain(docs, kept);
+                        let read = self.texts.iter_mut().filter(|text| !text.is_empty());
+                        read.for_each(|text| retain(&mut text[ord], kept));
+                    }
                 }
             }
             self.read(false, segments, found, &mut rows, cancel)?;
@@ -919,7 +953,11 @@ pub mod order {
                 *number = row;
             }
             CancelToken::check(cancel)?;
-            rows.sort_unstable();
+            if part_rows(rows.len()) < rows.len() {
+                search_pool().install(|| rows.par_sort_unstable());
+            } else {
+                rows.sort_unstable();
+            }
             // (from a borrow: collected in place, the numbers would keep the keys' memory)
             Ok((rows.iter().map(|&(_, row)| row).collect(), flags))
         }
@@ -959,12 +997,20 @@ pub mod order {
                 }
             }
             let answered = if ruled { Vec::new() } else { self.answered() };
-            let mut rows = rows.iter_mut();
-            for (ord, (segment, docs)) in segments.iter().zip(found).enumerate() {
-                let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
-                    continue;
-                };
-                let mut reader = RowReader::new(self, ord, segment, first..last + 1);
+            let this = &*self;
+            let (all, size) = (rows.len(), part_rows(rows.len()));
+            // (segment, the first row's place in it, docs, keys)
+            let mut parts = Vec::new();
+            let mut rest = rows;
+            for (ord, docs) in found.iter().enumerate() {
+                let (own, after) = std::mem::take(&mut rest).split_at_mut(docs.len());
+                rest = after;
+                let own = docs.chunks(size).zip(own.chunks_mut(size)).enumerate();
+                parts.extend(own.map(|(part, (docs, rows))| (ord, part * size, docs, rows)));
+            }
+            let read = |(ord, start, docs, rows): (usize, usize, &[DocId], &mut [([u64; N], usize)])| -> Result<()> {
+                let mut reader = RowReader::new(this, ord, &segments[ord], docs[0]..docs[docs.len() - 1] + 1);
+                let mut rows = rows.iter_mut();
                 for (block, docs) in docs.chunks(BLOCK).enumerate() {
                     CancelToken::check(cancel)?;
                     reader.block = docs;
@@ -975,7 +1021,7 @@ pub mod order {
                         for &(named, bit) in &answered {
                             reader.answers[named] = (doc, is_set(key, bit));
                         }
-                        let text = |column: usize| self.texts[column][ord][block * BLOCK + at];
+                        let text = |column: usize| this.texts[column][ord][start + block * BLOCK + at];
                         for step in &steps {
                             reader.put(step, text, &mut Key { words: &mut *key, end: step.bits.start });
                         }
@@ -984,8 +1030,40 @@ pub mod order {
                         return Err(error.into());
                     }
                 }
+                Ok(())
+            };
+            if size >= all {
+                return parts.into_iter().try_for_each(read);
             }
-            Ok(())
+            search_pool().install(|| {
+                CancelToken::check(cancel)?;
+                let shared = segments.iter().zip(found).enumerate().filter(|(_, (_, docs))| docs.len() > size);
+                let open = |(ord, (segment, docs)): (usize, (&SegmentReader, &Vec<DocId>))| {
+                    this.open_shared(ord, segment, docs)
+                };
+                let _held = shared.map(open).collect::<tantivy::Result<Vec<_>>>()?;
+                parts.into_par_iter().try_for_each(read)
+            })
+        }
+
+        /// Opens what the parts of a segment share before they start, so that each list is opened
+        /// once: the lists of the word sets, and a scorer of each other query, to hold and not to read
+        /// (a query's scorers share its lists as long as one is held).
+        fn open_shared(
+            &self,
+            ord: usize,
+            segment: &SegmentReader,
+            docs: &[DocId],
+        ) -> tantivy::Result<Vec<Box<dyn Scorer>>> {
+            let sets = self.plan.sets.par_iter().zip(&self.opened[ord]).filter(|(_, opened)| opened.get().is_none());
+            sets.try_for_each(|(set, opened)| -> tantivy::Result<()> {
+                let _ = opened.set(Arc::new(set.open(segment, docs[0]..docs[docs.len() - 1] + 1)?));
+                Ok(())
+            })?;
+            let scorer = |query: &SharedQuery| {
+                query.weight(EnableScoring::disabled_from_searcher(self.searcher))?.scorer(segment, 1.0)
+            };
+            self.plan.others.par_iter().map(scorer).collect()
         }
 
         /// The bits of the steps at `places`.
@@ -997,40 +1075,85 @@ pub mod order {
             mask
         }
 
-        /// Which rows the rules keep. Each rule passes over the rows twice: the first row of each
-        /// group is found, then every row is held against its group's.
+        /// The bits of the steps at `places`: each word of a key they are in, and which of its bits.
+        fn words<const N: usize>(&self, places: impl IntoIterator<Item = usize>) -> Vec<(usize, u64)> {
+            let mask: [u64; N] = self.mask(places);
+            mask.into_iter().enumerate().filter(|&(_, bits)| bits != 0).collect()
+        }
+
+        /// Which rows the rules keep. Each rule finds the groups of the rows that can go, then the
+        /// first row of each, and holds the rows that can go against it.
         fn kept<const N: usize>(&self, rows: &[([u64; N], usize)], cancel: Option<&CancelToken>) -> Result<Vec<bool>> {
+            const NONE: u32 = u32::MAX;
             let mut kept = vec![true; rows.len()];
             for rule in &self.plan.rules {
-                let group: [u64; N] = self.mask(rule.group.iter().copied());
-                let by: Vec<[u64; N]> = rule.by.iter().map(|&step| self.mask([step])).collect();
-                let against: [u64; N] = self.mask(rule.against);
-                let unless: Option<[u64; N]> = rule.unless.map(|step| self.mask([step]));
-                let part = |row: usize, mask: &[u64; N]| -> [u64; N] {
-                    std::array::from_fn(|word| rows[row].0[word] & mask[word])
+                CancelToken::check(cancel)?;
+                let group = self.words::<N>(rule.group.iter().copied());
+                let by: Vec<_> = rule.by.iter().flat_map(|&step| self.words::<N>([step])).collect();
+                let against = self.words::<N>(rule.against);
+                let unless = rule.unless.map(|step| self.words::<N>([step]));
+                let holds = |row: usize, bits: &[(usize, u64)]| bits.iter().all(|&(at, bits)| rows[row].0[at] & bits == bits);
+                let can_go = |row: usize| kept[row] && !unless.as_ref().is_some_and(|unless| holds(row, unless));
+                let Some(from) = (0..rows.len()).find(|&row| can_go(row)) else {
+                    continue;
                 };
                 let is_before = |row: usize, other: usize| {
-                    let mut parts = by.iter().map(|step| (part(row, step), part(other, step)));
-                    parts.find(|(a, b)| a != b).is_some_and(|(a, b)| a > b)
+                    let mut both = by.iter().map(|&(at, bits)| (rows[row].0[at] & bits, rows[other].0[at] & bits));
+                    both.find(|(a, b)| a != b).is_some_and(|(a, b)| a > b)
                 };
-                let mut first_of: FxHashMap<[u64; N], usize> = FxHashMap::default();
+                // The rows of a group mostly stand together: only the first of a run is looked up.
+                let is_same_group = |row: usize, other: usize| {
+                    group.iter().all(|&(at, bits)| (rows[row].0[at] ^ rows[other].0[at]) & bits == 0)
+                };
+                let key_of = |row: usize| {
+                    let mut key = [0; N];
+                    group.iter().for_each(|&(at, bits)| key[at] = rows[row].0[at] & bits);
+                    key
+                };
+                // the groups of the rows that can go, by their place in `firsts`
+                let mut places: FxHashMap<[u64; N], u32> = FxHashMap::default();
+                let mut place_of = vec![NONE; rows.len()];
+                let mut last = None;
+                for row in from..rows.len() {
+                    if row % BLOCK == 0 {
+                        CancelToken::check(cancel)?;
+                    }
+                    if can_go(row) {
+                        let next = places.len() as u32;
+                        let place = match last {
+                            Some((other, place)) if is_same_group(row, other) => place,
+                            _ => *places.entry(key_of(row)).or_insert(next),
+                        };
+                        place_of[row] = place;
+                        last = Some((row, place));
+                    }
+                }
+                let mut firsts: Vec<Option<usize>> = vec![None; places.len()];
+                let mut last = None;
                 for row in 0..rows.len() {
                     if row % BLOCK == 0 {
                         CancelToken::check(cancel)?;
                     }
-                    if kept[row] && part(row, &against) == against {
-                        let first = first_of.entry(part(row, &group)).or_insert(row);
-                        if is_before(row, *first) {
-                            *first = row;
+                    if !kept[row] || !holds(row, &against) {
+                        continue;
+                    }
+                    let place = match (place_of[row], last) {
+                        (NONE, Some((other, place))) if is_same_group(row, other) => place,
+                        (NONE, _) => places.get(&key_of(row)).copied().unwrap_or(NONE),
+                        (place, _) => place,
+                    };
+                    last = Some((row, place));
+                    // (NONE: no row of its group can go)
+                    if let Some(first) = firsts.get_mut(place as usize) {
+                        if first.is_none_or(|first| is_before(row, first)) {
+                            *first = Some(row);
                         }
                     }
                 }
-                for row in 0..rows.len() {
-                    if row % BLOCK == 0 {
-                        CancelToken::check(cancel)?;
-                    }
-                    if kept[row] && !unless.is_some_and(|unless| part(row, &unless) == unless) {
-                        kept[row] = !first_of.get(&part(row, &group)).is_some_and(|&first| is_before(first, row));
+                for (row, &place) in place_of.iter().enumerate().skip(from) {
+                    let first = firsts.get(place as usize).copied().flatten();
+                    if first.is_some_and(|first| is_before(first, row)) {
+                        kept[row] = false;
                     }
                 }
             }
@@ -1049,7 +1172,7 @@ pub mod order {
         named: &'a [Option<Test>],
         /// Per named query, the last row it was asked of and the answer.
         answers: Vec<(DocId, bool)>,
-        opened: &'a [OnceCell<Arc<TermLists>>],
+        opened: &'a [OnceLock<Arc<TermLists>>],
         /// Per term set, made by the first row that asks it.
         cursors: Vec<Option<DocUnion>>,
         /// Per other query, the same.
@@ -1166,6 +1289,7 @@ pub mod order {
                     self.answers[*place] = (self.doc, answer);
                     answer
                 }
+                Test::InOrder(words) if words.words.len() < 2 => true,
                 Test::InOrder(words) => {
                     self.read_positions(words);
                     self.in_order(words)
@@ -1223,6 +1347,9 @@ pub mod order {
         /// How many of the words are in the row, whether in the order given, and the smallest distance
         /// from the first to the last of them (words may stand at one position). None: no word is.
         fn closeness(&mut self, words: &PlacedWords) -> Option<(u64, bool, u32)> {
+            if words.words.len() == 1 {
+                return self.holding(words.sets[0]).map(|_| (1, true, 0));
+            }
             self.read_positions(words);
             let in_order = self.in_order(words);
             let of_words = &mut self.positions[..words.sets.len()];
