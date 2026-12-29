@@ -440,6 +440,57 @@ fn phrase_alternative_adds_only_to_its_own_hits() {
     assert_eq!(r.scores().unwrap(), &[2.0, 2.0, 2.0]);
 }
 
+/// Issue #106 item 3: an alternative of several words in a word's place is scored with the distance
+/// it is matched with, as the typed words are: a line holding it with a word in between scores.
+#[test]
+fn a_phrase_alternative_scores_with_its_own_gaps() {
+    let texts = [format!("{A} {B} {Y}"), format!("{A} {B} {X} {Y}"), format!("{C} {Y}"), format!("{C} {X} {Y}")];
+    let texts: Vec<(u64, &str)> = texts.iter().map(|t| (1, t.as_str())).collect();
+    let (_d, index) = build(IndexOptions::default(), &texts);
+    // `C Y` with up to one word between; `A B` may stand for C
+    let mut o = SearchOptions {
+        terms: vec![WordSpec::new(C), WordSpec::new(Y)],
+        alternatives_as_phrases: true,
+        proximity: Some(ProximitySpec::Ordered { gaps: vec![1] }),
+        order: ResultsOrder::Relevance,
+        ..Default::default()
+    };
+    o.terms[0].options.alternatives = vec![format!("{A} {B}").into()];
+    let r = index.search_options(&o).unwrap();
+    let by_id: std::collections::HashMap<u64, Score> = ids(&r).into_iter().zip(r.scores().unwrap().to_vec()).collect();
+    assert_eq!(by_id.len(), 4);
+    let typed = tantivy_phrase_scores(&index, &[C, Y], 1);
+    let alternative = tantivy_phrase_scores(&index, &[A, B, Y], 1);
+    let mut got = [vec![by_id[&2], by_id[&3]], vec![by_id[&0], by_id[&1]]];
+    got.iter_mut().for_each(|s| s.sort_by(|a, b| b.total_cmp(a)));
+    assert_eq!(got, [typed, alternative]);
+    assert!(by_id.values().all(|&s| s > 0.0), "{by_id:?}");
+}
+
+/// Issue #106 item 5: one word in the same-section scope is ranked as without the scope: the word
+/// as typed before a longer form of it.
+#[test]
+fn one_word_in_a_section_is_ranked_as_without_the_scope() {
+    let longer = format!("\u{05D5}{A}");
+    let texts = [format!("{longer} {X}"), format!("{Y} {X}"), format!("{A} {X}"), format!("{A} {X} {Y} {C}")];
+    let texts: Vec<(u64, &str)> = texts.iter().map(|t| (1, t.as_str())).collect();
+    let prefixed = GroupSpec::Word { word: A.into(), options: WalkOptionsSpec { grammar_prefixes: true, ..Default::default() } };
+    for positions in [true, false] {
+        let (_d, index) = build(IndexOptions { positions, keep_marks: false }, &texts);
+        for bm25_relevance in [false, true] {
+            for group in [prefixed.clone(), word(A)] {
+                let plain = SearchRequest { bm25_relevance, ..relevance(vec![group]) };
+                let scoped = SearchRequest { same_section: true, ..plain.clone() };
+                let (want, got) = (index.search(&plain).unwrap(), index.search(&scoped).unwrap());
+                assert_eq!(ids(&got), ids(&want));
+                assert_eq!(got.scores(), want.scores());
+            }
+        }
+        let scoped = SearchRequest { same_section: true, ..relevance(vec![prefixed.clone()]) };
+        assert_eq!(ids(&index.search(&scoped).unwrap()), vec![2, 3, 0], "positions={positions}");
+    }
+}
+
 #[test]
 fn unordered_gaps_score_as_any_order() {
     let texts = [format!("{A} {B}"), format!("{B} {A}"), format!("{B} {C} {A}")];

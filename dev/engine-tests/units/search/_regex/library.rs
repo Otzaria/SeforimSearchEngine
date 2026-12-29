@@ -213,8 +213,42 @@ fn locate_after_cancel_answers_and_the_try_calls_report_it() {
     assert!(snippet.is_some_and(|s| s.marks.len() == 3), "the line matches: a snippet, not a hidden cancel");
     assert!(r.session.locate(TEXTS[1].1).is_none());
     let windows = [(WordWindow::NONE, TEXTS[0].1, None)];
-    assert!(matches!(r.session.try_finish_windows(&windows), Err(Error::Cancelled)));
+    // (a row the host holds is finished all the same: issue #106 item 19)
+    assert!(r.session.try_finish_windows(&windows).unwrap()[0].as_ref().is_some_and(|s| s.marks.len() == 3));
     assert!(matches!(r.session.try_locate_many(&[TEXTS[0].1]), Err(Error::Cancelled)));
+}
+
+/// Issue #106 item 19: a streamed search gave rows and is then cancelled (a newer search): the
+/// rows it gave are finished with their marks as before the cancel, a pull reports it.
+#[test]
+fn rows_given_before_a_cancel_are_finished_after_it() {
+    const TEXT: &str = "שמע ישראל";
+    let dir = tempfile::tempdir().unwrap();
+    let index = many_lines(dir.path(), 200_000);
+    let groups = r#""groups":[{"kind":"word","word":"שמע"},{"kind":"word","word":"ישראל"}],"word_windows":true"#;
+    let words = |rule: &str| serde_json::from_str::<SearchRequest>(&format!("{{{groups}{rule}}}")).unwrap();
+    // the windows read when asked, and decided during the search
+    for request in [Some(words("")), Some(words(",\"max_word_distance\":0")), None] {
+        let token = CancelToken::new();
+        let mut r = match &request {
+            Some(request) => index.search_streaming(request, Some(token.clone())),
+            None => index.search_options_streaming(&regex("/^.{3} .{5}$/"), Some(token.clone())),
+        }
+        .unwrap();
+        assert!(!r.hits.is_empty() && !r.is_complete(), "{request:?}");
+        let window = match request {
+            Some(_) => r.word_windows(0, 1).unwrap()[0],
+            None => WordWindow::NONE,
+        };
+        assert_eq!(window.is_some(), request.is_some());
+        let row = [(window, TEXT, None), (window, TEXT, None)];
+        let before = r.finish_windows(&row).unwrap();
+        assert!(before.iter().all(|s| s.as_ref().is_some_and(|s| !s.marks.is_empty())), "{request:?}");
+        token.cancel();
+        assert_eq!(r.finish_windows(&row).unwrap(), before, "{request:?}");
+        assert!(matches!(r.pull(usize::MAX, None), Err(Error::Cancelled)), "{request:?}");
+        assert_eq!(r.finish_windows(&row).unwrap(), before, "after the pull: {request:?}");
+    }
 }
 
 /// An index whose schema has no line flags (no first / last word roles):

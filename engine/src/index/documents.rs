@@ -3259,7 +3259,8 @@ impl DocWriter {
         Ok(())
     }
 
-    /// Deletes every document matching `query` (as of this call). A `fuzzy`
+    /// Deletes every document matching `query` (as of this call: documents
+    /// added later stay; [`DocQuery::All`] deletes everything). A `fuzzy`
     /// node with `max_expansions` / `expansion_rank` is refused: its terms
     /// depend on a searcher's view, which a delete does not have.
     pub fn delete(&mut self, query: &DocQuery) -> Result<()> {
@@ -3267,11 +3268,6 @@ impl DocWriter {
             return bad("a delete query takes no fuzzy max_expansions / expansion_rank");
         }
         self.writer.delete_query(self.index.build_query(query)?)?;
-        Ok(())
-    }
-
-    pub fn delete_all(&mut self) -> Result<()> {
-        self.writer.delete_all_documents()?;
         Ok(())
     }
 

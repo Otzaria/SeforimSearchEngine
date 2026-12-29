@@ -510,8 +510,6 @@ pub struct SearchResult {
     /// `SearchRequest::by_score`: the number of lines the search matched before the best
     /// were kept (None: not known until every hit is decided).
     pub(crate) scored_total: Option<usize>,
-    /// `SearchRequest::by_score`: the candidates left out as the semantic key cannot name them.
-    pub(crate) out_of_key: usize,
     /// `SearchRequest::count_only`: the hits counted as the scorer yielded
     /// them (none collected); [`counts`](Self::counts) returns these.
     counted: Option<HitCounts>,
@@ -602,7 +600,6 @@ impl SearchResult {
             windows: None,
             pending_windows: None,
             scored_total: None,
-            out_of_key: 0,
             counted: None,
             max_hits: None,
             keeps_every_hit: false,
@@ -1311,7 +1308,7 @@ impl HitScope {
 }
 
 /// The parts of `a` inside `b` (inclusive ranges; `b` sorted and apart).
-fn intersect_ranges<T: Copy + Ord>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
+pub(crate) fn intersect_ranges<T: Copy + Ord>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut out = Vec::new();
     for &(x0, x1) in a {
         let from = b.partition_point(|&(_, y1)| y1 < x0);
@@ -2137,7 +2134,7 @@ impl LineIndex {
     /// per segment and kept ([`crate::index::lines::PerSegment`]). Memory: per book of the segment
     /// 16 bytes, 20 to 40 with the table's free room.
     fn book_docs(&self, searcher: &tantivy::Searcher, segment: &SegmentReader) -> Result<Arc<BookDocs>> {
-        self.book_docs.get_or_read(searcher, segment, None, || {
+        self.book_docs.get_or_read(searcher, segment, || {
             let column = crate::index::lines::fast_u64(segment, self.fields.book_id)?;
             let mut map: std::collections::HashMap<u64, (DocId, DocId)> = std::collections::HashMap::new();
             // a book's docs are one run in catalog order: the map is touched
@@ -3482,9 +3479,11 @@ impl LineIndex {
             Some(ids) => ids.iter().map(|&i| &request.groups[i]).collect(),
             None => request.groups.iter().collect(),
         };
+        // (one word in a section is any line holding it: Otzaria ranks it as without the scope,
+        // `build_query_from_patterns`)
         let shape = order::Shape::of(
             main_slots.len(),
-            partial || section,
+            partial || (section && main_slots.len() > 1),
             proximity.as_ref(),
             request.gaps.as_deref(),
             request.require_ordered,
@@ -4080,10 +4079,11 @@ impl LineIndex {
         for ((alt_sinks, _), ((groups, own_gaps), lists)) in alternatives.iter().zip(of_alternatives) {
             let terms: Vec<SlotTerms> = alt_sinks.iter().map(slot_terms).collect();
             if terms.iter().all(|g| !g.is_empty()) {
-                if relevance {
-                    phrase_plans.push((groups, terms.clone(), lists));
-                }
                 let gaps = own_gaps.clone().unwrap_or_else(|| vec![0; terms.len().saturating_sub(1)]);
+                if relevance {
+                    let slop = order::slop_of(&gaps);
+                    phrase_plans.push(order::PhrasePlan { slots: groups, terms: terms.clone(), lists, slop });
+                }
                 session.matchers.push(Matcher {
                     original_group_count: terms.len(),
                     prepared: Arc::new(
@@ -4243,34 +4243,23 @@ impl LineIndex {
                 }
             }
             if let (Some(limit), true) = (request.by_score, aligned) {
-                // The combined search's full-text side: the lines the semantic key can name,
-                // best score first, ties in the requested order; at most `limit` held.
-                let mut keys = order::score_keys(&hits, &scores, request.order, &request.book_generations);
+                // The combined search's full-text side: best score first, ties in the requested
+                // order; at most `limit` held.
+                let keys = order::score_keys(&hits, &scores, request.order, &request.book_generations);
                 let streamed = stream && self.options.positions;
                 // the positions still decide the hits (a phrase, a distance): the producer
                 // keeps the first `limit` that pass; otherwise only the best `limit` are kept
                 let decided = streamed && self.decides_in_stream(&session);
-                // lines the semantic key cannot name sort after every other (then are dropped)
-                let mut out_of_key = 0;
-                for (k, h) in keys.iter_mut().zip(&hits) {
-                    if h.book_id > u64::from(u32::MAX) {
-                        k.0 = u64::MAX;
-                        out_of_key += 1;
-                    }
-                }
-                // every line matched, those out of the key included (decided: not known yet)
+                // every line matched (decided: not known yet)
                 let total = (!decided).then_some(hits.len());
                 // Not decided: the best `limit`, sorted now (in parallel), the rest freed. Decided:
-                // every line in the key, ordered as far as the producer reads (it stops at `limit`).
+                // every line, ordered as far as the producer reads (it stops at `limit`).
                 let mut lazy = None;
                 let chosen: Vec<u32> = if decided {
-                    let chosen: Vec<u32> =
-                        (0..hits.len() as u32).filter(|&i| hits[i as usize].book_id <= u64::from(u32::MAX)).collect();
-                    let sub = chosen.iter().map(|&i| keys[i as usize]).collect();
-                    lazy = Some(order::LazyOrder::new(sub, crate::search::searcher::streamed_hits::FIRST_CHUNK));
-                    chosen
+                    lazy = Some(order::LazyOrder::new(keys, crate::search::searcher::streamed_hits::FIRST_CHUNK));
+                    (0..hits.len() as u32).collect()
                 } else {
-                    let first = limit.min(hits.len() - out_of_key);
+                    let first = limit.min(hits.len());
                     let mut chosen = order::LazyOrder::new(keys, first).into_first_places();
                     chosen.truncate(first);
                     chosen
@@ -4288,7 +4277,6 @@ impl LineIndex {
                         crate::search::searcher::streamed_hits::Source::Hits { hits, docs, scores: Some(scores), at: 0, order: lazy };
                     let mut result = self.stream_result_limited(session, source, limit)?;
                     result.scored_total = total;
-                    result.out_of_key = out_of_key;
                     return Ok(result.with_notices(with_fm_notice(notices)).with_truncated(truncated));
                 }
                 let mut result = SearchResult::new(hits, session).with_notices(with_fm_notice(notices)).with_truncated(truncated);
@@ -4584,6 +4572,8 @@ impl LineIndex {
             marked: if session.negative.iter().any(|n| n.vocalized) { self.fields.marked } else { None },
             locator,
             windows: session.word_windows,
+            // else no in-line hit is among the pairs (`CrossInput::inline_exact`)
+            cross_windows: session.word_windows && session.count_needs_text,
         })
     }
 
@@ -5374,18 +5364,21 @@ pub(crate) struct HitFilter {
     pub locator: SnippetWindowLocator,
     /// Keep each passing hit's word-level descriptor (`SearchRequest::word_windows`).
     pub windows: bool,
+    /// Look for one in a cross-line pair's own line too: a line that matches by itself.
+    pub cross_windows: bool,
 }
 
 impl HitFilter {
     /// Whether each of `docs` passes, from its positions alone, and (with
     /// `windows`) each one's word-level descriptor and words, from the same
-    /// read (none for a cross-line pair or a doc that does not pass).
+    /// read (none for a match across two lines or a doc that does not pass).
     pub(crate) fn passes(&mut self, docs: &[(u64, u32, DocId)], crossing: &[bool]) -> Result<(Vec<bool>, HitWindows)> {
         // a cross-line pair's positions are read only for a text-level
-        // negative (the cross-line pass applied the query-level ones)
+        // negative (the cross-line pass applied the query-level ones) and for
+        // the window of a line that matches by itself
         let cross_negatives = self.negative.iter().any(|n| !n.required);
         let keys: Vec<Option<DocKey>> =
-            docs.iter().zip(crossing).map(|(&(_, s, d), &c)| (!c || cross_negatives).then_some((s, d))).collect();
+            docs.iter().zip(crossing).map(|(&(_, s, d), &c)| (!c || cross_negatives || self.cross_windows).then_some((s, d))).collect();
         let occurrences = self.source.occurrences(&keys)?;
         let marked = match self.marked {
             Some(field) => Some(self.source.marked_docs(field, &keys)?),
@@ -5396,20 +5389,26 @@ impl HitFilter {
         let mut kept = HitWindows::default();
         for (i, o) in occurrences.iter().enumerate() {
             if crossing[i] {
-                kept.push_none(usize::from(self.windows));
                 // a cross-line pair the cross-line pass already decided on
                 // the joined positions (`next_line_id`): it passes across,
                 // unless a text-level negative (a distance / order rule
                 // checked on the words) drops its line
-                if cross_negatives {
+                if cross_negatives || self.cross_windows {
                     self.locator.tokenize_occurrences(o);
-                    let line_marked = marked.as_ref().is_none_or(|m| m[i]);
-                    if crate::search::snippets::session::excluded_tokenized(&self.negative, &mut self.locator, line_marked, maps) {
-                        out.push(false);
-                        continue;
-                    }
                 }
-                out.push(true);
+                let line_marked = marked.as_ref().is_none_or(|m| m[i]);
+                let passes = !cross_negatives
+                    || !crate::search::snippets::session::excluded_tokenized(&self.negative, &mut self.locator, line_marked, maps);
+                out.push(passes);
+                let window = if passes && self.cross_windows {
+                    crate::search::snippets::session::window_tokenized(&self.matchers, &mut self.locator, maps)
+                } else {
+                    None
+                };
+                match window {
+                    Some(w) if w.is_some() => kept.push(w, self.locator.last_window_terms()),
+                    _ => kept.push_none(usize::from(self.windows)),
+                }
                 continue;
             }
             self.locator.tokenize_occurrences(o);

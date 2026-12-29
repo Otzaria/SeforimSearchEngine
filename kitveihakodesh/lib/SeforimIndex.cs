@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using KitveiHakodesh.Search.Native;
 
 namespace KitveiHakodesh.Search
@@ -200,6 +201,7 @@ namespace KitveiHakodesh.Search
             using var registration = ct.Register(s => NativeMethods.se_cancel_token_cancel(((CancelTokenHandle)s!).DangerousGetHandle()), token);
             int built = NativeMethods.se_index_build_fm_sidecar(_handle, token);
             if (built < 0) throw Interop.Fail(Interop.LastError());
+            TellReloaded();   // the build reads the last commit, maybe another handle's
             return built == 1;
         }
 
@@ -245,6 +247,56 @@ namespace KitveiHakodesh.Search
         public void Reload()
         {
             Interop.Check(NativeMethods.se_index_reload(_handle));
+            TellReloaded();
+        }
+
+        /// <summary>Called when this index was read again from the disk, for what a host keeps beside its lines
+        /// (a user index's documents, <c>UserSpaceIndex</c>).</summary>
+        internal volatile Action? Reloaded;
+
+        /// <summary>The attached peers (<see cref="AttachPeers"/>).</summary>
+        private volatile IReadOnlyList<SharedSeforimIndex> _peers = Array.Empty<SharedSeforimIndex>();
+
+        /// <summary>Read again, and <see cref="Reloaded"/> did not hear of it yet, or threw: the next
+        /// <see cref="ReloadIfChanged"/> tells it (again).</summary>
+        private volatile bool _untold;
+
+        /// <summary>This index was read again.</summary>
+        internal void TellReloaded()
+        {
+            _untold = true;
+            Exception? failed = null;
+            TellIfUntold(ref failed);
+            if (failed != null) ExceptionDispatchInfo.Capture(failed).Throw();
+        }
+
+        private bool TellIfUntold(ref Exception? failed)
+        {
+            if (!_untold) return false;
+            _untold = false;   // before the call: a reload during it is told again
+            try { Reloaded?.Invoke(); }
+            catch (Exception e)
+            {
+                _untold = true;
+                failed ??= e;
+            }
+            return true;
+        }
+
+        /// <summary>This index and its peers, as the engine's reload takes them.</summary>
+        private void MarkUntold()
+        {
+            _untold = true;
+            foreach (var peer in _peers) peer.Index.MarkUntold();
+        }
+
+        /// <summary>Tells every one that is untold, also after one that throws (the first error is kept).
+        /// True when there was one.</summary>
+        private bool TellAllUntold(ref Exception? failed)
+        {
+            bool told = TellIfUntold(ref failed);
+            foreach (var peer in _peers) told |= peer.Index.TellAllUntold(ref failed);
+            return told;
         }
 
         /// <summary>True when the last commit on disk is not this index's snapshot (another process or
@@ -260,12 +312,17 @@ namespace KitveiHakodesh.Search
         }
 
         /// <summary>Reloads (this index and its peers) only when <see cref="Changed"/>; true when it did.
-        /// The way to follow another process's updates: call it before a search (throttled).</summary>
+        /// The way to follow another process's updates: call it before a search (throttled). When what is kept
+        /// beside the lines (a user index's documents) could not be read, it throws, and the next call reads it
+        /// again (true then too).</summary>
         public bool ReloadIfChanged()
         {
             int r = NativeMethods.se_index_reload_if_changed(_handle);
-            if (r < 0) throw Interop.Fail(Interop.LastError());
-            return r == 1;
+            Exception? failed = r < 0 ? Interop.Fail(Interop.LastError()) : null;
+            if (r != 0) MarkUntold();   // on an error too: some of them may be read again already
+            bool told = TellAllUntold(ref failed);
+            if (failed != null) ExceptionDispatchInfo.Capture(failed).Throw();
+            return told;
         }
 
         /// <summary>Drops the index's rebuildable caches without closing it (issue #40): the FM

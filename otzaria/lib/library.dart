@@ -150,7 +150,6 @@ final class SeforimLibrary {
   /// ([withNotes]).
   bool _textParts = false;
   Map<int, String>? _titles, _allTitles;
-  Map<int, String>? _userTitles;
   UserIndex? _user;
 
   /// Builds the index when missing or stale, else applies the per-book
@@ -297,7 +296,6 @@ final class SeforimLibrary {
     try {
       await _endSearches('the user index was closed');
       if (_rowsRead case final reading?) await reading.future;
-      _userTitles = null;
       final u = _user;
       _user = null;
       await u?.close();
@@ -341,7 +339,6 @@ final class SeforimLibrary {
       int threads = 0,
       bool lowPriority = false,
       SearchCancelToken? cancel}) async {
-    _userTitles = null;
     final u = _user ?? (throw StateError('no user index is open (openUserIndex)'));
     return u.update(
         put: [for (final d in put) (d.key, d.stamp, d.lines, true)],
@@ -351,9 +348,6 @@ final class SeforimLibrary {
         lowPriority: lowPriority,
         cancel: cancel);
   }
-
-  Future<Map<int, String>> _userBookTitles() async =>
-      _userTitles ??= {for (final d in await documents()) d.bookId: d.key};
 
   /// The texts of [ids]: library lines from [source], user lines from the
   /// user index (it stores them).
@@ -1056,12 +1050,11 @@ final class SeforimLibrary {
     final (where, userSources) = await _locations(shown);
     final refs = await _references(show.reference, shown);
     final titles = await _ownTitles();
-    final userTitles = userSources.isEmpty ? const <int, String>{} : await _userBookTitles();
     int bookOf(int id) => where[id]?.bookId ?? (_isUser(id) ? _userBookOf(id) : 0);
     String titleOf(int id) {
       final book = bookOf(id);
       return titles[book] ??
-          userTitles[book] ??
+          userSources[id]?.key ??
           (!_isUser(id) && isVirtualId(book) ? SeforimSqlDb.notesBookTitle(titles, book) : '');
     }
     return [
@@ -1263,7 +1256,8 @@ final class SeforimLibrary {
         ? [for (final w in plain) WordSpec(w, phrase: 0)]
         : [WordSpec(plain.first, alternatives: [for (final w in plain.skip(1)) w])];
     final ids = <int>[];
-    await for (final b in worker.searchStream(SearchOptions(terms: terms, books: [bookId]), cancel: cancel)) {
+    final options = SearchOptions(terms: terms, books: [bookId], ignoreQuotes: ignoreQuotes);
+    await for (final b in worker.searchStream(options, cancel: cancel)) {
       ids.addAll(b.hits.map((h) => h.lineId));
     }
     final texts = await _texts(ids);
@@ -1295,15 +1289,28 @@ final class SeforimLibrary {
 
   /// [reload] only when the index or the attached user index changed since it
   /// was opened or loaded (another process or window committed); true when it
-  /// did. Cheap: call it before a search, throttled. Running searches and the
-  /// lists held go on as they are; the next search reads the new index.
+  /// did. The user index's documents are read again with it ([documents]).
+  /// Cheap: call it before a search, throttled. Running searches and the
+  /// lists held go on as they are; the next search reads the new index. When
+  /// the documents cannot be read it throws, and the next call reads them
+  /// again (true then too).
   Future<bool> reloadIfChanged() async {
-    var changed = true; // on an error too: the library may be reloaded, the user index not
+    final bool changed;
     try {
-      return changed = await worker.reloadIfChanged();
-    } finally {
-      if (changed) _reloaded();
+      changed = await worker.reloadIfChanged();
+    } catch (_) {
+      // one of the two may be read again already
+      _reloaded();
+      try {
+        await _user?.reload();
+      } catch (_) {} // the first error is thrown; the next call reads them (isBehind)
+      rethrow;
     }
+    if (changed) _reloaded();
+    final user = _user;
+    if (user == null || !(changed || user.isBehind)) return changed;
+    await user.reload();
+    return true;
   }
 
   var _reloads = 0;

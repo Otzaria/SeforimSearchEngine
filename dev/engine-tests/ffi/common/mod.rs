@@ -87,6 +87,15 @@ pub fn round_trip(msgpack: bool) {
                 {"line_id": line(5), "position": line(5), "book_id": book + 1, "text": "delta", "values": {"tag": "/c/b"}},
             ]),
         );
+        // a facet without its `/`: refused, and the line before it is not queued (issue #106 item 10)
+        let bad = enc(
+            msgpack,
+            &json!([
+                {"line_id": line(8), "position": line(8), "book_id": book, "text": "alpha", "values": {"tag": "/c/a"}},
+                {"line_id": line(9), "position": line(9), "book_id": book, "text": "alpha", "values": {"tag": "c/a"}},
+            ]),
+        );
+        assert_eq!(se_writer_add_lines_values(w, bad.as_ptr(), bad.len()), -1);
         assert_eq!(se_writer_add_lines_values(w, lines.as_ptr(), lines.len()), 3, "{:?}", CStr::from_ptr(se_last_error()));
         assert_eq!(se_writer_delete_book(w, book + 1), 0);
         let host = "host registry";

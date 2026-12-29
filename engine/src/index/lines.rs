@@ -314,8 +314,8 @@ pub enum ExtraValue {
     U64s(Vec<u64>),
     /// A text (str) field's value.
     Text(String),
-    /// A facet field's path (`/a/b`).
-    Facet(String),
+    /// A facet field's path.
+    Facet(tantivy::schema::Facet),
 }
 
 /// The type a host-valued column has in the schema ([`LineWriter::extra_field`]).
@@ -391,10 +391,9 @@ pub struct LineIndex {
     /// change): see `_regex::line::library`'s `long_word_lines`. Dropped by
     /// [`Self::release_memory`].
     pub(crate) long_word_docs: std::sync::Mutex<crate::search::_regex::line::library::LongWordDocs>,
-    /// Per segment of a cross-line search, its lines whose next line is not
-    /// the next doc: kept until its deletes change, dropped by
-    /// [`Self::release_memory`].
-    pub(crate) boundary_docs: std::sync::Arc<crate::search::_cross_line::BoundaryDocs>,
+    /// Lines the cross-line searches looked at so far for a next line that is
+    /// not the next doc (for the tests).
+    pub(crate) boundary_reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Docs the same-section searches read so far (for the tests).
     pub(crate) section_docs_read: std::sync::atomic::AtomicU64,
     /// Hits whose lines this index's searches read (for the tests).
@@ -420,11 +419,10 @@ pub struct LineIndex {
 }
 
 /// What searches read from a whole segment, kept so that each segment is
-/// read once: by segment id (a segment's files never change), with the
-/// delete stamp it depends on (None: it does not depend on the deletes).
+/// read once: by segment id (a segment's files never change).
 #[derive(Default)]
 pub(crate) struct PerSegment<T> {
-    kept: std::sync::Mutex<HashMap<SegmentId, (Option<u64>, Arc<T>)>>,
+    kept: std::sync::Mutex<HashMap<SegmentId, Arc<T>>>,
     /// Segments read (for the tests).
     pub(crate) reads: std::sync::atomic::AtomicU64,
 }
@@ -437,34 +435,33 @@ impl<T> PerSegment<T> {
         self.kept().clear();
     }
 
-    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<SegmentId, (Option<u64>, Arc<T>)>> {
+    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<SegmentId, Arc<T>>> {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The kept value of `segment` (one of `searcher`'s) under `deletes`,
-    /// else `read`. No lock is held while it reads: two searches may read one
-    /// segment at once, the first kept wins.
+    /// The kept value of `segment` (one of `searcher`'s), else `read`. No lock
+    /// is held while it reads: two searches may read one segment at once, the
+    /// first kept wins.
     pub(crate) fn get_or_read(
         &self,
         searcher: &Searcher,
         segment: &tantivy::SegmentReader,
-        deletes: Option<u64>,
         read: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<T>> {
         let id = segment.segment_id();
-        if let Some((_, value)) = self.kept().get(&id).filter(|k| k.0 == deletes) {
+        if let Some(value) = self.kept().get(&id) {
             return Ok(value.clone());
         }
         let value = Arc::new(read()?);
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut kept = self.kept();
-        if let Some((_, first)) = kept.get(&id).filter(|k| k.0 == deletes) {
+        if let Some(first) = kept.get(&id) {
             return Ok(first.clone());
         }
         if kept.len() >= Self::MAX_SEGMENTS {
             kept.retain(|id, _| searcher.segment_readers().iter().any(|s| s.segment_id() == *id));
         }
-        kept.insert(id, (deletes, value.clone()));
+        kept.insert(id, value.clone());
         Ok(value)
     }
 }
@@ -637,7 +634,7 @@ impl LineIndex {
             rules: Default::default(),
             book_docs: Default::default(),
             long_word_docs: Default::default(),
-            boundary_docs: Default::default(),
+            boundary_reads: Default::default(),
             section_docs_read: Default::default(),
             hits_read: Default::default(),
             docs_visited: Default::default(),
@@ -1122,25 +1119,23 @@ impl LineIndex {
 
     /// Drops every rebuildable cache without closing the index (issue #40,
     /// Otzaria's `releaseMemory`): the FM sidecar mapping, the line-regex
-    /// long-word flags, the cross-line boundary lines and the book maps kept
-    /// per segment, and the reader's segment readers (a fresh snapshot replaces the shared
-    /// one). Each is reopened lazily by the next call that needs it. Safe
+    /// long-word flags and the book maps kept per segment, and the reader's
+    /// segment readers (a fresh snapshot replaces the shared one). Each is reopened lazily by the next call that needs it. Safe
     /// while searches run: a running search keeps its own `Arc`s (sidecar,
     /// store, searcher), so a mapping is released only when its last holder
     /// ends. Sessions stay open.
     pub fn release_memory(&self) -> Result<()> {
         self.fm.clear();
         *self.long_word_docs.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
-        self.boundary_docs.clear();
         self.book_docs.clear();
         self.reader.reload()
     }
 
-    /// Tests only: positions read so far to find and place the cross-line
-    /// boundary lines (each one's own lookups by binary search not counted).
+    /// Tests only: lines the cross-line searches looked at so far for a next
+    /// line that is not the next doc (each one's lookup is not counted).
     #[doc(hidden)]
     pub fn boundary_position_reads(&self) -> u64 {
-        self.boundary_docs.reads.load(std::sync::atomic::Ordering::Relaxed)
+        self.boundary_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Tests only: segments whose book column was read so far for a book map.
@@ -1892,7 +1887,7 @@ impl LineWriter {
             match value {
                 ExtraValue::U64s(values) => values.iter().for_each(|&v| document.add_u64(*field, v)),
                 ExtraValue::Text(text) => document.add_text(*field, text),
-                ExtraValue::Facet(path) => document.add_facet(*field, tantivy::schema::Facet::from(path.as_str())),
+                ExtraValue::Facet(path) => document.add_facet(*field, path.clone()),
             }
         }
         document

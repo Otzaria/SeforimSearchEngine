@@ -59,6 +59,12 @@ namespace SeforimSearch.Demo
                 ("Otzaria-format index: a build cancelled in its merge or sidecar keeps the finished index (issue #55 item 199)", OtzariaBuildCancelledLate),
                 ("build cancelled in its final merge and in its sidecar build (issue #55 item 199): the index opens, the next build finishes", BuildCancelledLate),
                 ("coordinator (Core drop-in): build, progress, status, search, lines, reset, DB change", CoordinatorLifecycle),
+                ("an update not repacked yet (issue #106 items 16, 17): in-book find and resume use the index's own positions", PositionsBeforeRepack),
+                ("coordinator (issue #106 item 18): a database change during an update is looked at when it ends", DbChangedDuringUpdate),
+                ("coordinator (issue #106): a change reported while the database cannot be read is looked at again", DbUnreadableWhenChanged),
+                ("coordinator (issue #106 item 20): busy, and not closed, while the engine repacks after an update", BusyWhileMerging),
+                ("snippet texts (issue #106 item 21): a failed read is asked again, a line that is gone is not", SnippetTextsMissing),
+                ("coordinator (issue #106 item 22): a handed-in index that does not open is a failed state", ExternalIndexDamaged),
                 ("related forms (Core's '+' / '=' rewrite): artifact lookup, markers", RelatedForms),
                 ("user index set (issue #44): union of user indexes, path prefix, stored / not stored text, FM", UserSpaceIndexSetTest),
                 ("user index registry (issue #55 item 209): a commit writes its own documents, a kill before the commit, the old form, log growth", UserRegistryTest),
@@ -147,8 +153,7 @@ namespace SeforimSearch.Demo
                 Enumerable.Range(0, LinesPerBook).Where(k => k % 3 == 0).Select(k => (long)((book - 1) * LinesPerBook + k + 1)).ToList();
             void Resumes(SeforimDbFtsEngine e, List<long> expected)
             {
-                // positions = the DB's current numbering: a resume after the n-th hit gives the rest
-                e.InvalidateBookPositions();
+                // a resume after the n-th hit gives the rest
                 foreach (int n in new[] { 1, expected.Count / 2, expected.Count - 1 })
                 {
                     long? after = e.PositionOfLine(expected[n - 1]);
@@ -216,7 +221,6 @@ namespace SeforimSearch.Demo
                 Check(r.Removed == 1 && r.Repack, "removed book: " + r);
                 engine.Index.WaitBackgroundMerge();
                 Check(Hits(engine, "psi").Count == 0, "removed book's lines gone");
-                engine.InvalidateBookPositions();
                 Check(engine.PositionOfLine(1) == 1, "book 1 is first now");
                 Check(Hits(engine, "beta").SequenceEqual(Book1()), "book 1 alone");
                 Resumes(engine, Book1());
@@ -931,8 +935,6 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
                 Check(resumed.Count == 3 && resumed[0] == n110, "resume skip lands inside the notes book");
                 var ranges = corpus.BookPositionRanges();
                 Check(ranges.TryGetValue(notesBook, out var nr) && nr.First == 4 && nr.Count == 3, "notes book position range");
-                Check(corpus.PositionOfLine(n111, ranges) == 6, "position of a note");
-                Check(corpus.PositionOfLine(20, ranges) == 7, "position of a later real line unchanged");
                 var placement = corpus.FetchPlacements(new long[] { n110, 12 });
                 Check(placement[n110].BookId == notesBook && placement[12].BookId == 1, "placements: virtual book for a note");
                 Check(corpus.GetDocumentText(n10) == "thetanote", "document text of a note");
@@ -957,6 +959,7 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
                       "plain hit is not a note");
                 Check(clean.Count == 0, "no unreadable rows on a clean db");
                 Check(engine.PositionOfLine(n111) == 6, "resume position of a note through the engine");
+                Check(engine.PositionOfLine(20) == 7, "position of a later real line unchanged");
 
                 // A row that went bad after the build: the search counts it instead of failing.
                 using (var c = new SqliteConnection("Data Source=" + db + ";Pooling=False"))

@@ -205,6 +205,170 @@ void main() {
     }
   });
 
+  // Issue #106 item 13: two windows on one user index. The mistakes it catches:
+  // an update that commits over the other window's documents (their lines stay,
+  // with no document); lines read again without their documents.
+  test('two windows on one user index: each keeps the documents of the other', () async {
+    await SeforimLibrary.buildOrUpdateIndex(SeforimDb.opener(dbPath), idx, nativePath: native).toList();
+    final dir = '${tmp.path}/user-two';
+    UserDocument doc(String name, String text) => UserDocuments.fromText('c:/$name.txt', text);
+    Future<List<String>> keys(SeforimLibrary lib) async => [for (final d in await lib.documents()) d.key]..sort();
+    // every line found has its document, its title and its text
+    Future<List<String>> found(SeforimLibrary lib) async {
+      final (_, rows) = await searchRows(lib, SearchOptions(terms: ftsTerms('omega')));
+      for (final h in rows) {
+        expect(h.userSource?.key, h.bookTitle);
+        expect(h.text, startsWith('omega'));
+      }
+      return [for (final h in rows) h.bookTitle]..sort();
+    }
+
+    final a = await openSeforimLibrary(idx, dbPath: dbPath, nativePath: native);
+    final b = await openSeforimLibrary(idx, dbPath: dbPath, nativePath: native);
+    try {
+      await a.openUserIndex(dir, create: true);
+      await a.updateUserDocuments(put: [doc('one', 'omega one')]);
+      await b.openUserIndex(dir);
+      expect(await keys(b), ['c:/one.txt']);
+
+      // b adds: a sees it at its next look
+      await b.updateUserDocuments(put: [doc('two', 'omega two')]);
+      expect(await a.reloadIfChanged(), isTrue);
+      expect(await keys(a), ['c:/one.txt', 'c:/two.txt']);
+      expect(await found(a), ['c:/one.txt', 'c:/two.txt']);
+      expect(await a.reloadIfChanged(), isFalse);
+
+      // b adds and a updates without having looked
+      await b.updateUserDocuments(put: [doc('three', 'omega three')], merge: false);
+      await a.updateUserDocuments(put: [doc('four', 'omega four')]);
+      const all = ['c:/four.txt', 'c:/one.txt', 'c:/three.txt', 'c:/two.txt'];
+      expect(await keys(a), all);
+      expect(await found(a), all);
+
+      // a document of the other window is deleted by its key, one it replaced leaves no old line
+      await b.updateUserDocuments(put: [doc('two', 'omega two again')]);
+      expect(await a.updateUserDocuments(delete: ['c:/three.txt'], put: [doc('two', 'omega two at last')]), 1);
+      const left = ['c:/four.txt', 'c:/one.txt', 'c:/two.txt'];
+      expect(await found(a), left);
+      expect(await b.reloadIfChanged(), isTrue);
+      expect(await keys(b), left);
+      expect(await found(b), left);
+      await b.closeUserIndex();
+      await b.openUserIndex(dir);
+      expect(await keys(b), left);
+      expect(await found(b), left);
+
+      // created anew while a has it open: its first commit replaces the old
+      // index, whose documents never come back
+      await b.openUserIndex(dir, create: true);
+      expect(await keys(b), isEmpty);
+      await b.reloadIfChanged();
+      expect(await keys(b), isEmpty);
+      await b.updateUserDocuments(put: [doc('new', 'omega new')]);
+      expect(await keys(b), ['c:/new.txt']);
+      expect(await found(b), ['c:/new.txt']);
+      expect(await a.reloadIfChanged(), isTrue);
+      expect(await keys(a), ['c:/new.txt']);
+      expect(await found(a), ['c:/new.txt']);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  // Issue #106: the lines are read again, their documents cannot be. The
+  // mistake it catches: the next look says "nothing changed", and the
+  // documents stay old.
+  test('documents that cannot be read are read again at the next look', () async {
+    await SeforimLibrary.buildOrUpdateIndex(SeforimDb.opener(dbPath), idx, nativePath: native).toList();
+    final dir = '${tmp.path}/user-behind';
+    final lib = await openSeforimLibrary(idx, dbPath: dbPath, nativePath: native);
+    try {
+      await lib.openUserIndex(dir, create: true);
+      await lib.updateUserDocuments(put: [UserDocuments.fromText('c:/one.txt', 'omega one')]);
+      expect(lib.userIndex!.isBehind, isFalse);
+
+      SeforimNative.load(native);
+      final other = SeforimIndex.openShared(dir)..setRules(const IndexRules(fullBuild: false, resort: false, peer: true));
+      final good = other.info().payload;
+      // a commit is seen by its lines
+      const book = userIdBase + 7, line = userIdBase + (7 << 22);
+      void commit(String? payload, void Function(IndexWriter w) write) {
+        final w = other.openWriter(heapBytes: 30000000, threads: 1);
+        write(w);
+        w.commit(payload);
+        w.close();
+      }
+
+      try {
+        commit('no registry', (w) => w.add(const LineDocument(lineId: line, position: line, bookId: book, text: 'sigma')));
+        await expectLater(lib.reloadIfChanged(), throwsA(isA<SeforimEngineException>()));
+        expect(lib.userIndex!.isBehind, isTrue);
+        await expectLater(lib.reloadIfChanged(), throwsA(isA<SeforimEngineException>()));
+        commit(good, (w) => w.deleteBook(book));
+      } finally {
+        other.close();
+      }
+      expect(await lib.reloadIfChanged(), isTrue);
+      expect(lib.userIndex!.isBehind, isFalse);
+      expect([for (final d in await lib.documents()) d.key], ['c:/one.txt']);
+      expect(await lib.reloadIfChanged(), isFalse);
+    } finally {
+      await lib.close();
+    }
+  });
+
+  // Issue #106 item 14: rows shown while an update runs kept the old titles
+  // for good, so a new document had none.
+  test('rows read during an update: a new document has its title', () async {
+    await SeforimLibrary.buildOrUpdateIndex(SeforimDb.opener(dbPath), idx, nativePath: native).toList();
+    final lib = await openSeforimLibrary(idx, dbPath: dbPath, nativePath: native);
+    try {
+      await lib.openUserIndex('${tmp.path}/user-titles', create: true);
+      await lib.updateUserDocuments(put: [UserDocuments.fromText('c:/old.txt', 'omega old')]);
+      final list = await lib.search(SearchOptions(terms: ftsTerms('omega'))).last;
+      final updating = lib.updateUserDocuments(put: [UserDocuments.fromText('c:/new.txt', 'sigma new')]);
+      expect((await lib.rows(list, 0, 1)).single.bookTitle, 'c:/old.txt');
+      await updating;
+      final (_, rows) = await searchRows(lib, SearchOptions(terms: ftsTerms('sigma')));
+      expect(rows.single.bookTitle, 'c:/new.txt');
+    } finally {
+      await lib.close();
+    }
+  });
+
+  // Issue #106 item 15: the index chose the lines without the option the text
+  // was then read with.
+  test('find in a book with quotes ignored: the lines the text itself gives', () async {
+    await SeforimLibrary.buildOrUpdateIndex(SeforimDb.opener(dbPath), idx, nativePath: native).toList();
+    final lib = await openSeforimLibrary(idx, dbPath: dbPath, nativePath: native);
+    try {
+      await lib.openUserIndex('${tmp.path}/user-quotes', create: true);
+      const lines = ['אמר הרמב"ם כאן', 'אמר הרמבם שם', 'הרמב"ם אמר', 'דבר אחר'];
+      await lib.updateUserDocuments(put: [UserDocuments.fromText('c:/quotes.txt', lines.join('\n'))]);
+      final book = (await lib.documents()).single.bookId;
+      for (final ignoreQuotes in [true, false]) {
+        for (final (words, phrase) in [
+          (['הרמב"ם'], false),
+          (['הרמבם'], false),
+          (['אחר', 'הרמב"ם'], false),
+          (['אמר', 'הרמב"ם'], true),
+        ]) {
+          final want = [
+            for (var i = 0; i < lines.length; i++)
+              if (SeforimLibrary.findInText(lines[i], words, phrase: phrase, ignoreQuotes: ignoreQuotes).isNotEmpty) i
+          ];
+          final found = await lib.findInBook(book, words, phrase: phrase, ignoreQuotes: ignoreQuotes);
+          expect([for (final m in found) m.lineIndex], want, reason: '$words phrase $phrase ignoreQuotes $ignoreQuotes');
+        }
+      }
+      final both = await lib.findInBook(book, ['הרמב"ם'], ignoreQuotes: true);
+      expect([for (final m in both) m.lineIndex], [0, 1, 2]);
+    } finally {
+      await lib.close();
+    }
+  });
+
   // A line regex: the texts decide the candidates. The hit count is passing
   // hits, not candidates; only the rows shown get their references and places.
   test('line regex rows: the lines shown only, hit count', () async {

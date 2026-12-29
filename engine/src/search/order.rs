@@ -47,8 +47,9 @@
 //!   no clause of its own), each phrase 1 per word + the typed words'
 //!   phrase BM25 (slop 1), and the 2000 boost over all typed words.
 //! - each phrase alternative (Otzaria's acronym expansion, ORed): its
-//!   phrase BM25 (slop 0) when it has several words, 1 for one word, added
-//!   to the main query's score when the line matches both.
+//!   phrase BM25 (slop: the sum of its own gaps, 0 without) when it has
+//!   several words, 1 for one word, added to the main query's score when
+//!   the line matches both.
 //!
 //! Index data: the tiers and the counts need only the postings (both index
 //! flavours); fuzzy BM25 uses the term frequencies and field norms (an index
@@ -416,15 +417,19 @@ impl Shape {
         if slots <= 1 {
             return Shape::Single;
         }
-        let sum = |g: &[u32]| g.iter().fold(0u32, |a, &x| a.saturating_add(x));
         match (proximity, gaps) {
-            (Some(crate::Proximity::Ordered { gaps }), _) => Shape::Phrase { slop: sum(gaps) },
+            (Some(crate::Proximity::Ordered { gaps }), _) => Shape::Phrase { slop: slop_of(gaps) },
             (Some(crate::Proximity::AnyOrder { .. }), _) => Shape::AnyOrder,
             (None, Some(_)) if !ordered => Shape::AnyOrder,
-            (None, Some(g)) => Shape::Phrase { slop: sum(g) },
+            (None, Some(g)) => Shape::Phrase { slop: slop_of(g) },
             (None, None) => Shape::Count { partial: false },
         }
     }
+}
+
+/// The slop a phrase matched with `gaps` per pair scores with: their sum.
+pub(crate) fn slop_of(gaps: &[u32]) -> u32 {
+    gaps.iter().fold(0u32, |a, &x| a.saturating_add(x))
 }
 
 /// The main query's part of the score.
@@ -438,9 +443,16 @@ pub(crate) struct MainPlan<'a> {
     pub lists: Option<Arc<SharedTermLists>>,
 }
 
-/// A phrase alternative of a score: its slots, the terms each matched and, when it is searched as a
-/// span query, the lists of these terms that query reads.
-pub(crate) type PhrasePlan<'a> = (&'a [GroupSpec], Vec<SlotTerms>, Option<Arc<SharedTermLists>>);
+/// A phrase alternative of a score.
+pub(crate) struct PhrasePlan<'a> {
+    pub slots: &'a [GroupSpec],
+    /// The terms each slot matched.
+    pub terms: Vec<SlotTerms>,
+    /// The lists of these terms the search reads, when it is searched as a span query.
+    pub lists: Option<Arc<SharedTermLists>>,
+    /// [`slop_of`] the gaps it is matched with.
+    pub slop: u32,
+}
 
 /// Everything a relevance score is made of.
 pub(crate) struct ScorePlan<'a> {
@@ -1401,18 +1413,18 @@ impl ScoreSpecs {
             (Some(m), Some(w)) => w.specs(m, &plan.boosts),
             _ => Vec::new(),
         };
-        let phrase = |groups: &[GroupSpec]| -> Result<PartKind> {
+        let phrase = |p: &PhrasePlan<'_>| -> Result<PartKind> {
             // one word: 1; several words anywhere: 1 per word, all required
-            if groups.len() < 2 || plan.phrases_as_count {
+            if p.slots.len() < 2 || plan.phrases_as_count {
                 return Ok(PartKind::AllOf);
             }
-            let typed: Vec<Term> = groups.iter().map(|g| Term::from_field_text(plan.field, &first_root(g))).collect();
-            Ok(PartKind::Phrase { bm25: Some(Bm25Weight::for_terms(searcher, &typed)?), slop: 0, constant: None })
+            let typed: Vec<Term> = p.slots.iter().map(|g| Term::from_field_text(plan.field, &first_root(g))).collect();
+            Ok(PartKind::Phrase { bm25: Some(Bm25Weight::for_terms(searcher, &typed)?), slop: p.slop, constant: None })
         };
         let phrases = plan
             .phrases
             .iter()
-            .map(|(groups, terms, lists)| Ok(PartSpec::new(phrase(groups)?, terms).of_span(lists.as_ref())))
+            .map(|p| Ok(PartSpec::new(phrase(p)?, &p.terms).of_span(p.lists.as_ref())))
             .collect::<Result<Vec<_>>>()?;
         let membership = plan.main_membership.clone();
         Ok((ScoreSpecs { field: plan.field, main, membership, phrases, scope: plan.scope.clone() }, text_phrase))

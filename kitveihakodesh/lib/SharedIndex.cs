@@ -133,6 +133,7 @@ namespace KitveiHakodesh.Search
                 }
                 fixed (IntPtr* p = raw)
                     Interop.Check(NativeMethods.se_index_attach_peers(_handle, p, (UIntPtr)held.Count));
+                _peers = new List<SharedSeforimIndex>(peers);
             }
             finally
             {

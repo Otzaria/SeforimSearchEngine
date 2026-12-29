@@ -83,8 +83,8 @@ this section only describes how the engine implements it.
 - `order` (ABI 100): the matches, and everything read for them, in the order the host asks for
   instead of index order; see "The order of a documents search" below.
 - `document` reads a match's stored fields from the view its search ran on; `terms` lists a field's terms by
-  prefix with document counts; `delete` by query, `delete_all`, commit with a
-  payload, `merge_all`.
+  prefix with document counts; `delete` by query (`all` = everything; only
+  documents added before the delete), commit with a payload, `merge_all`.
 C ABI (version 42, `engine/src/ffi.rs`): `se_docs_create` / `_open` /
 `_close` / `_info` / `_reload`; `se_docs_writer_open` / `_add` / `_delete` /
 `_commit` / `_rollback` / `_merge` / `_close`; `se_docs_search` and its matches
@@ -1427,8 +1427,7 @@ way: every query, collector and statistic sees one index with more segments.
   Otzaria's `releaseMemory`): `se_index_release_memory` (C# `ReleaseMemory()`,
   Dart `releaseMemory()`, also on `SearchWorker`; `LineIndex::release_memory`)
   drops every rebuildable cache without closing the index: the FM sidecar
-  mapping, the line-search long-word flags, the cross-line boundary lines and the
-  book maps kept per segment and the reader's segment readers (a fresh snapshot). A user regex's words are
+  mapping, the line-search long-word flags, the book maps kept per segment and the reader's segment readers (a fresh snapshot). A user regex's words are
   compiled once per request and kept only while it runs (no process-wide cache).
   Each reopens lazily on the next search. Running searches and open sessions
   keep the `Arc`s they hold, so a mapping is freed only when its last holder
@@ -1461,11 +1460,9 @@ way: every query, collector and statistic sees one index with more segments.
   ranges alone and jumps over the rest (`LineIndex::scope_doc_ranges`), so its
   work follows the books searched, not the library (issue #56;
   `LineIndex::docs_visited` counts it for the tests). Not limited to the
-  books: finding a word's dictionary terms, and the first read of a segment's
-  cross-line boundary lines (kept after it).
+  books: finding a word's dictionary terms.
   Each book's first and last doc is read from a segment's book column once
-  and kept by segment id (`LineIndex::book_docs`, a `PerSegment` as the
-  cross-line boundary docs: at 64 segments those outside the search go; 20
+  and kept by segment id (`LineIndex::book_docs`, a `PerSegment`: at 64 segments those outside the search go; 20
   to 40 bytes per book of the segment), deletes and attached peers included.
 - **Filtered search by lines of a book** (an in-book search, C ABI 93):
   `line_ranges` (`[[book_id, first_line, last_line], ...]`, inclusive; C#
@@ -1617,22 +1614,26 @@ way: every query, collector and statistic sees one index with more segments.
     first: `Matcher::cross_span`), a slot counts on L only with a word
     within that span of L's last content word and on L+1 only within it of
     L+1's first (a crossing match holds a word on each line; 7.6.2 reads
-    this from its `lineEdge` field, here from the positions). A boundary
-    line, whose next line is not its next doc (before a deleted doc; on
-    several segments also a segment's last doc, a gap in the positions or a
-    position two lines share), has its next line found by position (a
-    galloping search in each segment) and its pair decided on the same
-    slots, rule and line checks; one outside the search's books or
-    positions is not looked up. On one segment with no deletes there are
-    none. Which docs are boundary docs depends on no query: a segment's
-    position column is read for them once, at the first cross-line search
-    over it, and the docs are kept on the index that leads the search
-    (`BoundaryDocs`; 4 bytes each: a few per segment in catalog order, at
-    worst every line of segments whose lines interleave) until the
-    segment's deletes change; `release_memory` drops them. So a search costs by the
-    number of boundary lines, not of lines. They are not found by bisection
-    (p(b) - p(a) = b - a): live lines of two books may share a position
-    until a per-book update's repack, which can hide a gap. Every line index
+    this from its `lineEdge` field, here from the positions). A
+    line's next line can also be another doc than the next one: two books
+    share positions in one segment (several books updated in one commit, a
+    plain merge with no book order, an open's merge of several segments
+    with no repack recorded), or its book goes on in another segment or
+    peer. Those pairs (`Way::apart_pairs`) are looked for only where there
+    can be one (`places`): in a segment, at the docs whose position the
+    position column's metadata does not show to go up by one
+    (`loose_docs`, tantivy's `ColumnValues::consecutive_runs`: blocks of 512
+    lines stored as a line of slope one with no bits; no position is read;
+    a segment's first and last position do not tell, a gap can hide a
+    shared one); between two segments, at the docs whose positions meet. One
+    built or repacked segment has none, so its search does nothing more,
+    the first as the next. Elsewhere the search goes over the lines there
+    that hold a slot: L's, L+1's, or the rarest slots' on both, whichever
+    are fewest; those whose next doc is their next line are passed over;
+    the others have it looked up by position and book (the docs beside
+    it, or a galloping search in the other segment), then the line checks,
+    then the same slots and rule. So its cost follows the matches there, not
+    the library; nothing is kept between searches. Every line index
     is sorted by position (the sort role is required), so no lookup table
     is needed. A streamed search keeps the docsets from chunk to chunk, and
     jumps over the lines outside the books it reads (their doc ranges).
@@ -1747,7 +1748,9 @@ way: every query, collector and statistic sees one index with more segments.
     Distance, order and proximity do not
   apply; phrase alternatives still add their own lines; `cross_line` is
   ignored. Both index flavours; no text check (`count_needs_text` false).
-  Relevance: the count score (1 per slot the line holds).
+  Relevance: the count score (1 per slot the line holds); one word is ranked
+  as without the scope (tiers, or its BM25), as Otzaria 7.6.2's
+  `build_query_from_patterns` does.
   - The negative query's scope (`exclude.same_section`, C# / Dart
     `ExcludeOptions.SameSection` / `sameSection`, Otzaria demo
     `--exclude-scope section`): a section holding every negative word
@@ -1787,14 +1790,17 @@ way: every query, collector and statistic sees one index with more segments.
     instead of skipping or repeating hits: the host restarts. No stamp = no
     check (FtsLib). The C# demo resumes by line id, re-placed on
     the current index (Core's Restarted), so it needs no stamp.
-  - C# demo, as Core: `SeforimDbFtsEngine.PositionOfLine(lineId)` (book
-    position ranges cached, plus the line's rank in its book:
-    `FtsLineRankInBook`), `SeforimDbFtsSearcher.SearchInBatches(...,
+  - C# demo, as Core: `SeforimDbFtsEngine.PositionOfLine(lineId)` (the
+    line's position read from the index, `FirstValues`: right also while an
+    update waits for its repack), `SeforimDbFtsSearcher.SearchInBatches(...,
     afterPosition)` (a resumed run seeds no snippet texts) and
     `LineIndexAdapter.Search(..., afterPosition)`. Positions there are
     FtsLib's (from 1); the demo passes `afterPosition - 1` to the engine
     (whose positions start at 0). A line that cannot be placed (null) means
-    restart from the start, with `Restarted` on the first frame.
+    restart from the start, with `Restarted` on the first frame. So does a
+    stream resumed while an update's merge is recorded and not published
+    (`BackgroundMergePending`, one file looked for): the updated books stand
+    at new positions, the others at old ones.
   - C# demo stream coordinator (Core's ftsSearchStream, ported step for
     step): `SeforimDbFtsIndexCoordinator.StreamSearch(query,
     maxWordDistance, requireOrdered, contextWords, emit, clientCt,
@@ -1861,7 +1867,9 @@ way: every query, collector and statistic sees one index with more segments.
   - Checked before the walks, per segment, every 4096 collected docs (the
     collection then walks the scorer itself), and per chunk of every
     `try_locate_many` / `count_batch` of the session (`locate_many` gives
-    all-None once cancelled). The 4096 counts matched docs, deleted ones
+    all-None once cancelled). Not checked by `finish_windows`: the rows a host
+    already holds can be finished after a newer search cancelled theirs
+    (`rows_given_before_a_cancel_are_finished_after_it`). The 4096 counts matched docs, deleted ones
     included. A search without a token runs the old path (no check, no
     cost); with one, the same speed (234k-hit count: 99-123 ms with a
     token, 117-310 ms without: run-to-run noise). The C# demo
@@ -2084,7 +2092,9 @@ way: every query, collector and statistic sees one index with more segments.
     `phrase` on negative words (issue #55): outside the same-section scope all
     the negative words must form that one quoted phrase, and only lines
     holding it as typed are dropped (an excluded phrase alternative); any
-    other mix of a negative phrase with negative words is refused.
+    other mix of a negative phrase with negative words is refused. In every
+    scope the phrase's words are literal, as a positive phrase's: word options
+    and alternatives do not reach them (issue #106).
     `fuzzy_distance` on a word (C# `FuzzyDistance`, Dart `fuzzyDistance`; 0 to
     2) makes the word and its alternatives fuzzy words at that distance
     (`GroupSpec::Fuzzy`); 0 means no fuzzy expansion and is
@@ -2510,7 +2520,8 @@ way: every query, collector and statistic sees one index with more segments.
       (Otzaria's per-word `TermSetQuery`s); a fuzzy slot scores as above.
     - per-pair `gaps` in either order (`require_ordered` false; no Otzaria
       counterpart): as any order.
-    - each phrase alternative (acronyms): its phrase BM25 (1 for one word);
+    - each phrase alternative (acronyms): its phrase BM25, slop = the sum of
+      the gaps it is matched with (0 without its own; 1 for one word);
       when the main query is several words anywhere, 1 per word, all
       required (Otzaria builds the alternative in the main query's
       paragraph scope; no positions needed then). Added to the main
@@ -2684,7 +2695,10 @@ Otzaria and Kitvei HaKodesh can open the same index folder at the same time
   segments and delete stamps with the snapshot, peers included) and
   `se_index_reload_if_changed` (reloads only then; 1 / 0 / -1). C# `Changed` /
   `ReloadIfChanged()`, Dart `changed` / `reloadIfChanged()` (`SeforimLibrary.reloadIfChanged()`
-  also reads the book titles again; `SeforimLibrary.info()`); the same for the
+  also reads the book titles and the user index's documents again; `SeforimLibrary.info()`); a C#
+  `UserSpaceIndex` reads its documents again whoever reloads it (its `Index`, a set, a library it is
+  attached to). Documents that cannot be read then: the call throws, every other peer is still told, and the
+  next call reads them again (Dart `UserIndex.isBehind`); the same for the
   documents index (`se_docs_changed` / `se_docs_reload_if_changed`). Call it before a
   search, throttled.
 - **Builders wait for each other:** the Dart builder (`buildIndexFromDb`, `SeforimIndexBuilder.ensure` /
@@ -2883,16 +2897,23 @@ stay available):
   calls, same names and shapes: `EnsureIndexing` (background build or resume
   through `BuildLines`, ready once a commit lands, merge + FM sidecar as the
   final `IsMerging` phase), `RebuildIfDbChanged` (content fingerprint changed:
-  the per-book update, else a wipe and rebuild), `ResetIndex(reason)`,
+  the per-book update, else a wipe and rebuild; asked while a build or update
+  runs, it is remembered and looked at once when that ends; a database that
+  cannot be read then (locked) is looked at again, in the background, by the
+  next search or status; during a reset nothing starts), `ResetIndex(reason)`,
   `Status()` / `StreamIndexingProgress(emit, ct)` (`FtsIndexStatus`, ends on
   ready+idle, no DB, or failed), `Shutdown`, `ReleaseIdleResources`,
-  `IsBusy`, `DescribeResidentState`, `LastBuildReason` (`IndexBuildReason`),
+  `IsBusy` (the engine's merge after an update too: the index is not closed
+  meanwhile), `DescribeResidentState`, `LastBuildReason` (`IndexBuildReason`),
   one-shot `Search(query, cap, maxWordDistance, requireOrdered,
   contextWords, matchMode)` (`FtsSearchResult`), `StreamSearch(...,
   matchMode)`, `SnippetTexts`, and `LinesSearch(query, ranges)`
   (`FtsLineRange` -> `FtsLinesSearchResult`; Core's `SubstringCandidates`
-  plan on `LineIndexAdapter.FindSubstringCandidates`, = FtsLib's, over
-  the substring query + position ranges + decline, issue G-K1). Words marked
+  over the substring query + line ranges + decline, issue G-K1: the index's
+  own numbering of each book, not the database's; a book not indexed yet =
+  not answered). `LineIndexAdapter.FindSubstringCandidates` is FtsLib's, over
+  position ranges. A handed-in index that does not open is a failed state
+  (logged once; a busy one is tried again). Words marked
   `+` / `=` go through Core's `SeforimDbFtsRelatedFormExpander` (ported as
   is, with FtsLib's `WordMarkers`) before the search. Core's `matchMode`
   parameter (all-matches snippets) is not mirrored: no KitveiHakodesh caller
@@ -2930,7 +2951,9 @@ stay available):
     seeded texts, the rest when the page shows them
     (`FtsSnippetTextCache.EnsureFinished`: texts, finish, then the short rows'
     context) or all at once (`SeforimDbFtsSearcher.FinishPending`, used by the
-    parity dump). A finished row's new matched terms reach the receiver
+    parity dump). A row whose text did not arrive stays pending and is asked
+    again (`SnippetTexts` empty = the read failed; a line that is gone comes
+    back with an empty text, once). A finished row's new matched terms reach the receiver
     through `OnNewTerms` / the returned list. An unreadable row on such an
     index stays a hit (the index decided it) and is counted when its text is
     read. Index without positions: Core's path unchanged.
@@ -3109,7 +3132,8 @@ positions needed.
   rank that holds the phrase decides.
 - **Killed early:** past `line_limit` candidate lines the match stops inside
   the intersection (`TooMany`). It goes on from there as the user types;
-  deleting a letter returns to the step before. `work_limit` bounds one call
+  deleting a letter returns to the step before. A divine name just finished starts again
+  from the words before it: its other spellings need not begin as the letters typed. `work_limit` bounds one call
   (`Paused`: call again to go on).
 - **Texts:** under the limit the step is `NeedTexts`; the host feeds those
   lines (`add_texts`) and the words are checked there, adjacent and in order.
@@ -3262,7 +3286,8 @@ a text-level negative) every window is decided during the search; otherwise
 position read, and `se_search_copy_windows` reads the positions of the hits
 it is asked for only, in that call (nothing kept; the same windows). A cross-line
 pair has no descriptor (`WordWindow::NONE`, most pairs are decided from the slots'
-lines): finishing locates it from its two lines. A text that
+lines): finishing locates it from its two lines. A line that matches by itself and may
+also go on in the next line keeps its own window. A text that
 disagrees with the positions (the line changed since indexing) finishes as
 no snippet. Off (default): nothing kept, nothing costs.
 
@@ -3521,6 +3546,8 @@ or file formats is in the engine: the host extracts the text and feeds lines.
   stored). The registry (path -> number, stamp, locators, stored flag) is in
   the user index's commit payload (Dart) or in a log whose committed length is the payload (C#), so it lands
   atomically with the lines. All of it is the apps' code (stage 11).
+  Several windows or processes may hold one user index: a writer starts from the last commit's
+  registry, read once it holds the writer's lock, so it keeps what the others put (issue #106 item 13).
 - **Streamed put** (ABI 55): `begin_document(path, stamp, store_text)` ->
   book id, `add_document_lines(batch)` (indexes and `scope_key` continue over
   the whole document), `end_document()`; the same result as one
@@ -3698,7 +3725,7 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    (a session's later page, or a filtered search widening) reads on in it, it is never run again.
    It holds at most 10,001 lines (the largest pool and one more): the rest are dropped when scored, or,
    when the positions still decide the hits (a phrase, a distance), the producer stops once that many
-   passed; only lines the semantic key can name (book ids within 32 bits) are kept. It runs on its own
+   passed. It runs on its own
    cancel token (a page's cancel stops only that page; freeing the session ends it) and does not pause
    for the host after its first batch. `fulltext_total` is every full-text line when
    `fulltext_total_exact` (plain words: always, counted when scored), else the lines read so far.
@@ -3809,8 +3836,7 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    complete (`fulltext_total_exact`), hits with `score` 0 and no `lexical_score`, no texts asked for, votes
    ignored. When that order is the catalog order (one index, one segment sorted by position, each book's
    lines after the previous book's) the search runs in catalog order; otherwise it runs as a generation
-   order of one book per generation. Both stream. Lines out of the
-   semantic key are left out as in a fused list.
+   order of one book per generation. Both stream.
 6. Filters: the semantic side's lines pass the full-text side's `position_ranges`, `line_ranges` (each range
    with its own book) and `skip_positions` too (a
    semantic line's position = its book's first position in the library index + its line index), grouped lines
@@ -3826,8 +3852,7 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    When the semantic side can serve no line (`sources: user`, the attached indexes alone: the vector set holds
    library lines; ranges that cover no library book; or none of the books asked for in the ranges; each its
    own `fallback_reason`) a hybrid search runs on the full-text side alone and a
-   semantic-only search returns no hits, with `fallback_reason` saying why. Lines out of the semantic key are
-   left out before the lexical pool is cut. The full-text search, its scores and the line indexes read one view
+   semantic-only search returns no hits, with `fallback_reason` saying why. The full-text search, its scores and the line indexes read one view
    of the index set: its searchers are pinned on the calling thread when the search opens, and the open
    search, the filters and the line indexes keep that view; a reload landing meanwhile (a build
    commits while searches run) is not seen. A session needing a wider window after the index changed fails as
@@ -3835,8 +3860,11 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
 7. Result: the page (`book_id`, `line_index`, `line_id` when the full-text side found it, `source`, scores,
    `window`, `merged`), `total`, `group_count`, `fulltext_total`, `fulltext_candidates`, mode, fallback.
 
-Lines whose book id or line index does not fit 32 bits (footnotes' virtual notes books, user documents) cannot
-be named on the semantic side and are left out of the combined list (`fulltext_total` still counts them).
+Lines whose book id or line index does not fit the fusion's 32 bits (footnotes' virtual notes books, user
+documents) are in no vector set: they are full-text hits, ranked by the same fusion under a short number of
+their own (`FusionNames`, from 2^31 up, for the time of the fusion) and returned with their own ids. A line with
+no line index (`columns.line_index` names a column the line has no value in; read in the library index only) is
+left out, though `fulltext_total` counts it.
 Checked on the full seforim.db (hybrid-full-library.yml, run 50947374523, the C#-built library index of
 7,920,835 lines): every book's lineIndex runs 0..n-1 (0 offending books of 8154), and all 300 first-page hits of
 6 queries match seforim.db's (book, lineIndex) by their line ids. First page (50) with no vector set, warm

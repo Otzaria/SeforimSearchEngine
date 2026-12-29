@@ -111,8 +111,8 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         public Dictionary<long, long>? BookContentHashes() => C.BookContentHashes();
         public IEnumerable<(long Id, string Text)> ReadBookDocuments(long bookId, CancellationToken ct = default) =>
             Guard(C.ReadBookDocuments(bookId, ct));
-        public long? PositionOfLine(long lineId, Dictionary<long, (long First, long Count)> books) =>
-            C.PositionOfLine(lineId, books);
+        /// <summary>Each book's first line id in reading order (one index seek a book); a book with no line is absent.</summary>
+        public Dictionary<long, long> FirstLinesOfBooks(IReadOnlyList<long> bookIds) => C.FirstLinesOfBooks(bookIds);
         public List<FtsSnippetText> FetchSnippetTexts(IReadOnlyList<long> lineIds, IReadOnlyCollection<long> shortLineIds) =>
             C.FetchSnippetTexts(lineIds, shortLineIds);
 
@@ -538,38 +538,19 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
             return ranges;
         }
 
-        /// <summary>
-        /// A line's index position (<see cref="BookPositionRanges"/>: the book's first position
-        /// plus the line's rank in the book). Two primary-key / index reads. Null for a line that
-        /// no longer exists or a book the ranges do not hold. (Core 277de7a9.)
-        /// </summary>
-        public long? PositionOfLine(long lineId, Dictionary<long, (long First, long Count)> books)
+        /// <summary>Each book's first line id in reading order; a book with no line is absent.</summary>
+        public Dictionary<long, long> FirstLinesOfBooks(IReadOnlyList<long> bookIds)
         {
-            if (SeforimDbNoteIds.TryDecodeLine(lineId, out long sourceLineId, out int noteIndex))
-            {
-                foreach (var note in FetchNotes(new[] { lineId }))
-                {
-                    if (!books.TryGetValue(SeforimDbNoteIds.EncodeBook(note.BookId), out var notesBook)) return null;
-                    using var rankCommand = _connection.CreateCommand();
-                    rankCommand.CommandText = SeforimDbSqlStrings.FtsNoteRankInBook;
-                    rankCommand.Parameters.AddWithValue("@b", note.BookId);
-                    rankCommand.Parameters.AddWithValue("@li", note.LineIndex);
-                    rankCommand.Parameters.AddWithValue("@id", sourceLineId);
-                    rankCommand.Parameters.AddWithValue("@ni", noteIndex);
-                    long noteRank = (long)rankCommand.ExecuteScalar()!;
-                    return noteRank < notesBook.Count ? notesBook.First + noteRank : null;
-                }
-                return null;
-            }
-            var placement = FetchPlacements(new[] { lineId });
-            if (!placement.TryGetValue(lineId, out var at) || !books.TryGetValue(at.BookId, out var book)) return null;
+            var first = new Dictionary<long, long>(bookIds.Count);
             using var command = _connection.CreateCommand();
-            command.CommandText = SeforimDbSqlStrings.FtsLineRankInBook;
-            command.Parameters.AddWithValue("@b", at.BookId);
-            command.Parameters.AddWithValue("@li", at.LineIndex);
-            command.Parameters.AddWithValue("@id", lineId);
-            long rank = (long)command.ExecuteScalar()!;
-            return rank < book.Count ? book.First + rank : null;
+            command.CommandText = SeforimDbSqlStrings.FtsFirstLineOfBook;
+            var book = command.Parameters.AddWithValue("@b", 0L);
+            foreach (long id in bookIds)
+            {
+                book.Value = id;
+                if (command.ExecuteScalar() is long line) first[id] = line;
+            }
+            return first;
         }
 
         /// <summary>

@@ -912,7 +912,9 @@ impl SearchOptions {
                 // per word, exactly as the positive words: the global
                 // options are the default, the word's flags its own
                 let negative = self.negative_terms();
-                let ex = lower_words(typed_from_specs(&negative, global, keep_marks, regexes), keep_marks, &[]);
+                // (a quoted phrase's words are literal, as the positive ones)
+                let literal: Vec<usize> = (0..negative.len()).filter(|&i| negative[i].options.phrase.is_some()).collect();
+                let ex = lower_words(typed_from_specs(&negative, global, keep_marks, regexes), keep_marks, &literal);
                 // the negative words' own rule only: none = anywhere in the line
                 let (mut max_word_distance, mut require_ordered) = (e.max_word_distance, e.require_ordered);
                 let (mut groups, mut proximity) = match e.proximity.as_ref() {
@@ -2397,8 +2399,7 @@ pub struct SearchRequest {
     /// With [`Self::with_scores`] (the combined search's full-text side): at most this many
     /// hits, best score first, ties in the requested order (score, then the order's keys, then
     /// collection order), sorted as far as they are read (the first places at once, the rest
-    /// when the stream reaches them). Only lines the semantic key can name (book ids within 32
-    /// bits) are kept. The result holds no more than these: the rest are dropped when scored,
+    /// when the stream reaches them). The result holds no more than these: the rest are dropped when scored,
     /// or, when the positions still decide the hits (a phrase, a distance), as soon as this
     /// many passed. Not part of the JSON request.
     #[serde(skip)]

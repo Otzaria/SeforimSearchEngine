@@ -266,10 +266,52 @@ fn delete_by_query_and_reopen() {
     assert_eq!(index.num_docs(), 2);
     {
         let mut w = index.writer(20_000_000, 1).unwrap();
-        w.delete_all().unwrap();
+        w.delete(&DocQuery::All).unwrap();
         w.commit(None).unwrap();
     }
     assert_eq!(index.num_docs(), 0);
+}
+
+/// `all` deletes what was added before it and nothing after it, whatever else the writer did
+/// before: other deletes (in this commit or an earlier one) or adds (issue #106 items 8, 9).
+#[test]
+fn delete_all_applies_to_what_came_before_it() {
+    let one = |id: u64| serde_json::from_value::<DocQuery>(json!({"type":"term","field":"id","value":id})).unwrap();
+    let doc = |id: u64| json!({"id":id,"ord":id,"path":format!("p{id}")});
+    let left = |index: &DocIndex| ids(index, json!({"type":"all"})).into_iter().collect::<std::collections::BTreeSet<_>>();
+
+    // after other deletes of the same commit
+    let (_dir, index) = index();
+    let mut w = index.writer(20_000_000, 1).unwrap();
+    w.delete(&one(1)).unwrap();
+    w.delete(&one(2)).unwrap();
+    w.delete(&DocQuery::All).unwrap();
+    w.add(&doc(2)).unwrap();
+    w.commit(None).unwrap();
+    assert_eq!(left(&index), [2].into());
+    assert_eq!(index.num_docs(), 1);
+
+    // after the deletes of the writer's earlier commit
+    w.delete(&one(5)).unwrap();
+    w.delete(&one(6)).unwrap();
+    w.commit(None).unwrap();
+    w.delete(&DocQuery::All).unwrap();
+    w.add(&doc(5)).unwrap();
+    w.commit(None).unwrap();
+    assert_eq!(left(&index), [5].into());
+
+    // after an add of the same commit
+    w.add(&doc(7)).unwrap();
+    w.delete(&DocQuery::All).unwrap();
+    w.add(&doc(8)).unwrap();
+    w.commit(None).unwrap();
+    assert_eq!(left(&index), [8].into());
+
+    // rolled back: nothing is deleted
+    w.delete(&DocQuery::All).unwrap();
+    w.rollback().unwrap();
+    w.commit(None).unwrap();
+    assert_eq!(left(&index), [8].into());
 }
 
 #[test]

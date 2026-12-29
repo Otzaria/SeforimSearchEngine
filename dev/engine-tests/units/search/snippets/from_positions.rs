@@ -379,6 +379,49 @@ fn word_windows_finished_equal_located_snippets() {
     }
 }
 
+/// Issue #106 item 24: a line that matches by itself keeps its own window when it may also go on
+/// in the next line and a rule is checked on the positions (a distance; a negative with one).
+#[test]
+fn a_line_that_also_crosses_keeps_its_own_window() {
+    let texts = [format!("{} {} {}", W[5], W[0], W[1]), format!("{} {}", W[1], W[4]), format!("{} {}", W[5], W[0])];
+    // the last line holds the negative's words: with none in the index there is no exclusion
+    let texts = [texts[0].clone(), texts[1].clone(), texts[2].clone(), texts[1].clone(), format!("{} {} {}", W[4], W[2], W[3])];
+    let dir = tempfile::tempdir().unwrap();
+    let index = LineIndex::create_sample(dir.path(), IndexOptions { positions: true, keep_marks: false }).unwrap();
+    let mut w = index.writer(50_000_000, 1).unwrap();
+    for (i, text) in texts.iter().enumerate() {
+        let id = i as u64;
+        w.add(&LineDoc { line_id: id, position: id, book_id: 1, text: text.clone(), scope_key: None, no_cross: false, extra: Vec::new() }).unwrap();
+    }
+    w.commit(None).unwrap();
+    let word = |i: usize| format!("{{\"kind\":\"word\",\"word\":\"{}\"}}", W[i]);
+    let pair = format!("\"groups\":[{},{}],\"cross_line\":true,\"word_windows\":true", word(0), word(1));
+    let exclude = |last: &str| format!("\"exclude\":{{\"groups\":[{},{last}],\"max_word_distance\":0}}", word(2));
+    let absent = "{\"kind\":\"word\",\"word\":\"\u{05D2}\u{05DE}\u{05DC}\"}";
+    let distance = "\"max_word_distance\":3".to_string();
+    // the words alone decide the last two (no rule left to check, as a negative word is in no
+    // line): a line that matches by itself is then a plain hit, found once
+    let rules = [
+        (distance.clone(), Some(1)),
+        (format!("{distance},{}", exclude(&word(3))), Some(1)),
+        (exclude(&word(3)), Some(1)),
+        (exclude(absent), None),
+        ("\"require_ordered\":false".to_string(), None),
+    ];
+    for (rule, next) in rules {
+        let mut r = index.search(&serde_json::from_str::<SearchRequest>(&format!("{{{pair},{rule}}}")).unwrap()).unwrap();
+        let hits: Vec<(u64, Option<u64>)> = r.hits.iter().map(|h| (h.line_id, h.next_line_id)).collect();
+        let windows = r.word_windows(0, hits.len()).unwrap();
+        let own = hits.iter().position(|h| *h == (0, next)).unwrap_or_else(|| panic!("{rule}: {hits:?}"));
+        assert_eq!(hits.iter().filter(|h| h.0 == 0).count(), 1, "{rule}: {hits:?}");
+        assert!(windows[own].is_some(), "{rule}");
+        assert_eq!((windows[own].left, windows[own].right), (1, 2), "{rule}");
+        // no word of its own: across the break only
+        let across = hits.iter().position(|h| *h == (2, Some(3))).unwrap_or_else(|| panic!("{rule}: {hits:?}"));
+        assert!(!windows[across].is_some(), "{rule}");
+    }
+}
+
 /// `try_hit_positions`: per asked line, the matched token positions of
 /// its best window, read from the positions with no text: they span
 /// exactly the word-level descriptor the search decided, for every

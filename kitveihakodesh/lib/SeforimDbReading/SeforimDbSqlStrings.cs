@@ -42,13 +42,10 @@ namespace KitveiHakodesh.SeforimDbReading
             " WHERE l.id > @after ORDER BY l.id" + (hasLimit ? " LIMIT @lim" : "");
 
         /// <summary>Lines per book — lets the catalog-order feed skip whole books on resume.</summary>
-        /// <summary>A line's rank inside its book in the index's order (lineIndex; id breaks a
-        /// tie): its position is the book's first position plus this. Served by
-        /// idx_line_book_index. (Core 277de7a9.)</summary>
-        internal const string FtsLineRankInBook =
-            "SELECT COUNT(*) FROM line WHERE bookId = @b AND (lineIndex < @li OR (lineIndex = @li AND id < @id))";
-
         internal const string FtsLineCountsByBook = "SELECT bookId, COUNT(*) FROM line GROUP BY bookId";
+
+        /// <summary>A book's first line in reading order. Served by idx_line_book_index.</summary>
+        internal const string FtsFirstLineOfBook = "SELECT id FROM line WHERE bookId = @b ORDER BY lineIndex, id LIMIT 1";
 
         /// <summary>One book's lines in reading order (lineIndex; id breaks a tie), from the
         /// @skip-th on — the catalog-order index feed, one book at a time. Served by
@@ -150,11 +147,6 @@ namespace KitveiHakodesh.SeforimDbReading
         internal static string FtsFetchNotes(int count) =>
             "SELECT n.lineId, n.noteIndex, n.body, l.bookId, l.lineIndex FROM line_note n JOIN line l ON l.id = n.lineId" +
             " WHERE n.lineId IN (" + InPlaceholders("p", count) + ")";
-
-        /// <summary>A note's rank inside its notes book (exactly <see cref="FtsReadBookNotes"/>'s order).</summary>
-        internal const string FtsNoteRankInBook =
-            "SELECT COUNT(*) FROM line_note n JOIN line l ON l.id = n.lineId WHERE l.bookId = @b" +
-            " AND (l.lineIndex < @li OR (l.lineIndex = @li AND (l.id < @id OR (l.id = @id AND n.noteIndex < @ni))))";
 
         // ── Catalog index build (SeforimDbCatalogIndex) ───────────────────────────────
         // The reads the Lucene catalog index is built from. Here rather than beside the
