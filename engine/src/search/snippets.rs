@@ -3766,13 +3766,14 @@ impl SnippetSession {
     /// cross-line pair) is located from its texts as
     /// [`try_locate_pairs`](Self::try_locate_pairs) does. None: the text
     /// disagrees with the positions (the line changed since indexing).
+    ///
+    /// The search's cancel does not stop it: these are rows the host already
+    /// holds, on screen while a newer search cancels this one.
     pub fn try_finish_windows(&mut self, items: &[(WordWindow, &str, Option<&str>)]) -> Result<Vec<Option<Snippet>>> {
         let mut out = Vec::with_capacity(items.len());
         for &(w, text, next) in items {
-            CancelToken::check(self.cancel.as_ref())?;
             if self.line.is_some() {
-                let cancel = self.cancel.clone();
-                out.push(self.line_snippets(&[text], cancel.as_ref())?.pop().flatten());
+                out.push(self.line_snippets(&[text], None)?.pop().flatten());
                 continue;
             }
             let usable = w.is_some() && (w.matcher as usize) < self.matchers.len();

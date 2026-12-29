@@ -1860,7 +1860,9 @@ way: every query, collector and statistic sees one index with more segments.
   - Checked before the walks, per segment, every 4096 collected docs (the
     collection then walks the scorer itself), and per chunk of every
     `try_locate_many` / `count_batch` of the session (`locate_many` gives
-    all-None once cancelled). The 4096 counts matched docs, deleted ones
+    all-None once cancelled). Not checked by `finish_windows`: the rows a host
+    already holds can be finished after a newer search cancelled theirs
+    (`rows_given_before_a_cancel_are_finished_after_it`). The 4096 counts matched docs, deleted ones
     included. A search without a token runs the old path (no check, no
     cost); with one, the same speed (234k-hit count: 99-123 ms with a
     token, 117-310 ms without: run-to-run noise). The C# demo
@@ -3813,8 +3815,7 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    complete (`fulltext_total_exact`), hits with `score` 0 and no `lexical_score`, no texts asked for, votes
    ignored. When that order is the catalog order (one index, one segment sorted by position, each book's
    lines after the previous book's) the search runs in catalog order; otherwise it runs as a generation
-   order of one book per generation. Both stream. Lines out of the
-   semantic key are left out as in a fused list.
+   order of one book per generation. Both stream.
 6. Filters: the semantic side's lines pass the full-text side's `position_ranges`, `line_ranges` (each range
    with its own book) and `skip_positions` too (a
    semantic line's position = its book's first position in the library index + its line index), grouped lines
@@ -3830,8 +3831,7 @@ C# `SeforimIndex.HybridSearch(HybridSearchRequest, SemanticEngine?, Cancellation
    When the semantic side can serve no line (`sources: user`, the attached indexes alone: the vector set holds
    library lines; ranges that cover no library book; or none of the books asked for in the ranges; each its
    own `fallback_reason`) a hybrid search runs on the full-text side alone and a
-   semantic-only search returns no hits, with `fallback_reason` saying why. Lines out of the semantic key are
-   left out before the lexical pool is cut. The full-text search, its scores and the line indexes read one view
+   semantic-only search returns no hits, with `fallback_reason` saying why. The full-text search, its scores and the line indexes read one view
    of the index set: its searchers are pinned on the calling thread when the search opens, and the open
    search, the filters and the line indexes keep that view; a reload landing meanwhile (a build
    commits while searches run) is not seen. A session needing a wider window after the index changed fails as

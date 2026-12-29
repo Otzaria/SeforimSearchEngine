@@ -2399,8 +2399,7 @@ pub struct SearchRequest {
     /// With [`Self::with_scores`] (the combined search's full-text side): at most this many
     /// hits, best score first, ties in the requested order (score, then the order's keys, then
     /// collection order), sorted as far as they are read (the first places at once, the rest
-    /// when the stream reaches them). Only lines the semantic key can name (book ids within 32
-    /// bits) are kept. The result holds no more than these: the rest are dropped when scored,
+    /// when the stream reaches them). The result holds no more than these: the rest are dropped when scored,
     /// or, when the positions still decide the hits (a phrase, a distance), as soon as this
     /// many passed. Not part of the JSON request.
     #[serde(skip)]
