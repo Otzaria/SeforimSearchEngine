@@ -773,7 +773,7 @@ pub mod order {
             searcher: &Searcher,
             found: &mut [Vec<DocId>],
             cancel: Option<&CancelToken>,
-        ) -> Result<(Vec<usize>, Vec<u64>)> {
+        ) -> Result<(Vec<u32>, Vec<u64>)> {
             let segments = searcher.segment_readers();
             let numbers = |segment: &SegmentReader| -> Result<Vec<Option<Column<u64>>>> {
                 let open = |(name, column_type): &(String, ColumnType)| {
@@ -1040,10 +1040,10 @@ pub mod order {
     ///
     /// Rows added together mostly stand in order already. Such a run, alike in every step before the
     /// last, moves as one; runs that reach into each other are sorted together.
-    fn ordered_by_runs<const N: usize>(rows: &[([u64; N], usize)], last: &[u64; N]) -> Option<Vec<usize>> {
-        let key = |row: usize| (&rows[row].0, row);
+    fn ordered_by_runs<const N: usize>(rows: &[[u64; N]], last: &[u64; N]) -> Option<Vec<u32>> {
+        let key = |row: u32| (&rows[row as usize], row);
         let goes_on = |row: usize| {
-            let (before, after) = (&rows[row - 1].0, &rows[row].0);
+            let (before, after) = (&rows[row - 1], &rows[row]);
             before <= after && (0..N).all(|word| (before[word] ^ after[word]) & !last[word] == 0)
         };
         let mut runs: Vec<Range<u32>> = Vec::new();
@@ -1057,13 +1057,13 @@ pub mod order {
                 start = end;
             }
         }
-        runs.sort_unstable_by(|a, b| key(a.start as usize).cmp(&key(b.start as usize)));
-        let mut order: Vec<usize> = Vec::with_capacity(rows.len());
+        runs.sort_unstable_by(|a, b| key(a.start).cmp(&key(b.start)));
+        let mut order: Vec<u32> = Vec::with_capacity(rows.len());
         // Where the runs that reach into each other start in `order`, whether there are two, and
         // the last of their rows.
         let (mut from, mut mixed, mut end) = (0, false, 0);
         for run in runs {
-            let (first, last) = (run.start as usize, run.end as usize - 1);
+            let (first, last) = (run.start, run.end - 1);
             if order.is_empty() || key(first) > key(end) {
                 if mixed {
                     if order.len() - from > rows.len() / 2 {
@@ -1105,9 +1105,9 @@ pub mod order {
             segments: &[SegmentReader],
             found: &mut [Vec<DocId>],
             cancel: Option<&CancelToken>,
-        ) -> Result<(Vec<usize>, Vec<u64>)> {
-            // (key: the larger, the earlier; the row's number is set at the end)
-            let mut rows = vec![([0u64; N], 0usize); found.iter().map(Vec::len).sum()];
+        ) -> Result<(Vec<u32>, Vec<u64>)> {
+            // (each row's key: the larger, the earlier)
+            let mut rows = vec![[0u64; N]; found.iter().map(Vec::len).sum()];
             if !self.plan.rules.is_empty() {
                 self.read(true, segments, found, &mut rows, cancel)?;
                 let kept = self.kept(&rows, cancel)?;
@@ -1126,29 +1126,29 @@ pub mod order {
             self.read(false, segments, found, &mut rows, cancel)?;
             let words = self.plan.flags.len().div_ceil(64);
             let mut flags = vec![0u64; rows.len() * words];
-            for (row, (key, _)) in rows.iter().enumerate() {
+            for (row, key) in rows.iter().enumerate() {
                 for (flag, &step) in self.plan.flags.iter().enumerate() {
                     let bit = is_set(key, self.steps[step].bits.start);
                     flags[row * words + flag / 64] |= u64::from(bit) << (flag % 64);
                 }
             }
             let order: [u64; N] = self.mask(0..self.plan.ordering);
-            for (row, (key, number)) in rows.iter_mut().enumerate() {
+            for key in &mut rows {
                 *key = std::array::from_fn(|word| !key[word] & order[word]);
-                *number = row;
             }
             CancelToken::check(cancel)?;
             let last = self.mask(self.plan.ordering.checked_sub(1));
             if let Some(ordered) = ordered_by_runs(&rows, &last) {
                 return Ok((ordered, flags));
             }
+            let mut ordered: Vec<u32> = (0..rows.len() as u32).collect();
+            let by_key = |&a: &u32, &b: &u32| (&rows[a as usize], a).cmp(&(&rows[b as usize], b));
             if part_rows(rows.len()) < rows.len() {
-                search_pool().install(|| rows.par_sort_unstable());
+                search_pool().install(|| ordered.par_sort_unstable_by(by_key));
             } else {
-                rows.sort_unstable();
+                ordered.sort_unstable_by(by_key);
             }
-            // (from a borrow: collected in place, the numbers would keep the keys' memory)
-            Ok((rows.iter().map(|&(_, row)| row).collect(), flags))
+            Ok((ordered, flags))
         }
 
         /// The named queries a step of the rules is made of alone, each with its bit in a row's key:
@@ -1171,7 +1171,7 @@ pub mod order {
             ruled: bool,
             segments: &[SegmentReader],
             found: &[Vec<DocId>],
-            rows: &mut [([u64; N], usize)],
+            rows: &mut [[u64; N]],
             cancel: Option<&CancelToken>,
         ) -> Result<()> {
             let steps: Vec<&PlacedStep<'_>> = self.steps.iter().filter(|s| s.step.ruled == ruled).collect();
@@ -1199,7 +1199,7 @@ pub mod order {
                 let own = docs.chunks(size).zip(own.chunks_mut(size)).enumerate();
                 parts.extend(own.map(|(part, (docs, rows))| (ord, part * size, docs, rows)));
             }
-            let read = |(ord, start, docs, rows): (usize, usize, &[DocId], &mut [([u64; N], usize)])| -> Result<()> {
+            let read = |(ord, start, docs, rows): (usize, usize, &[DocId], &mut [[u64; N]])| -> Result<()> {
                 let own = docs[0]..docs[docs.len() - 1] + 1;
                 let mut reader = RowReader::new(this, ord, &segments[ord], own, &apart);
                 let mut from = 0;
@@ -1211,7 +1211,7 @@ pub mod order {
                     if in_window {
                         reader.start_window(docs);
                         for &(named, bit) in &answered {
-                            let held = reader.window.filter(&reader.window.found, |row| is_set(&rows[row].0, bit));
+                            let held = reader.window.filter(&reader.window.found, |row| is_set(&rows[row], bit));
                             reader.window.named[named] = Some(held);
                         }
                         at_once.iter().for_each(|step| reader.put_window(step, rows));
@@ -1220,7 +1220,7 @@ pub mod order {
                     }
                     let steps = if in_window { &one_by_one } else { &steps };
                     let rows = if steps.is_empty() { &mut [] } else { rows };
-                    for (at, (&doc, (key, _))) in docs.iter().zip(rows).enumerate() {
+                    for (at, (&doc, key)) in docs.iter().zip(rows).enumerate() {
                         reader.doc = doc;
                         reader.at = at;
                         for &(named, bit) in &answered {
@@ -1299,7 +1299,7 @@ pub mod order {
 
         /// Which rows the rules keep. Each rule finds the groups of the rows that can go, then the
         /// first row of each, and holds the rows that can go against it.
-        fn kept<const N: usize>(&self, rows: &[([u64; N], usize)], cancel: Option<&CancelToken>) -> Result<Vec<bool>> {
+        fn kept<const N: usize>(&self, rows: &[[u64; N]], cancel: Option<&CancelToken>) -> Result<Vec<bool>> {
             const NONE: u32 = u32::MAX;
             let mut kept = vec![true; rows.len()];
             for rule in &self.plan.rules {
@@ -1308,22 +1308,22 @@ pub mod order {
                 let by: Vec<_> = rule.by.iter().flat_map(|&step| self.words::<N>([step])).collect();
                 let against = self.words::<N>(rule.against);
                 let unless = rule.unless.map(|step| self.words::<N>([step]));
-                let holds = |row: usize, bits: &[(usize, u64)]| bits.iter().all(|&(at, bits)| rows[row].0[at] & bits == bits);
+                let holds = |row: usize, bits: &[(usize, u64)]| bits.iter().all(|&(at, bits)| rows[row][at] & bits == bits);
                 let can_go = |row: usize| kept[row] && !unless.as_ref().is_some_and(|unless| holds(row, unless));
                 let Some(from) = (0..rows.len()).find(|&row| can_go(row)) else {
                     continue;
                 };
                 let is_before = |row: usize, other: usize| {
-                    let mut both = by.iter().map(|&(at, bits)| (rows[row].0[at] & bits, rows[other].0[at] & bits));
+                    let mut both = by.iter().map(|&(at, bits)| (rows[row][at] & bits, rows[other][at] & bits));
                     both.find(|(a, b)| a != b).is_some_and(|(a, b)| a > b)
                 };
                 // The rows of a group mostly stand together: only the first of a run is looked up.
                 let is_same_group = |row: usize, other: usize| {
-                    group.iter().all(|&(at, bits)| (rows[row].0[at] ^ rows[other].0[at]) & bits == 0)
+                    group.iter().all(|&(at, bits)| (rows[row][at] ^ rows[other][at]) & bits == 0)
                 };
                 let key_of = |row: usize| {
                     let mut key = [0; N];
-                    group.iter().for_each(|&(at, bits)| key[at] = rows[row].0[at] & bits);
+                    group.iter().for_each(|&(at, bits)| key[at] = rows[row][at] & bits);
                     key
                 };
                 // the groups of the rows that can go, by their place in `firsts`
@@ -1644,12 +1644,12 @@ pub mod order {
         fn put_window<const N: usize>(
             &mut self,
             PlacedStep { step, min, max, bits: place }: &PlacedStep<'_>,
-            keys: &mut [([u64; N], usize)],
+            keys: &mut [[u64; N]],
         ) {
             let found = self.window.found;
             let within = step.when.as_ref().map_or(found, |when| self.bits(when, &found));
             let mut put = |row: usize, values: &[(u32, u64)]| {
-                let mut key = Key { words: &mut keys[row].0, end: place.start };
+                let mut key = Key { words: &mut keys[row], end: place.start };
                 values.iter().for_each(|&(width, value)| key.put(width, value));
             };
             match &step.by {
@@ -2146,7 +2146,7 @@ impl<T: Clone> Ragged<T> {
     }
 
     /// The matches in `order` (their numbers).
-    fn reordered(&self, order: &[usize]) -> Self {
+    fn reordered(&self, order: &[u32]) -> Self {
         let mut end = 0;
         let starts: Vec<usize> = self
             .counts
@@ -2160,7 +2160,7 @@ impl<T: Clone> Ragged<T> {
             counts: Vec::with_capacity(self.counts.len()),
             values: Vec::with_capacity(self.values.len()),
         };
-        for &row in order {
+        for row in order.iter().map(|&row| row as usize) {
             let count = self.counts[row];
             out.counts.push(count);
             out.values.extend_from_slice(&self.values[starts[row]..starts[row] + count as usize]);
@@ -2340,20 +2340,20 @@ pub struct Matches {
 
 impl Matches {
     /// Puts the matches in `order` (their numbers), with everything read for them.
-    fn reorder(&mut self, order: &[usize]) {
-        self.addresses = order.iter().map(|&row| self.addresses[row]).collect();
+    fn reorder(&mut self, order: &[u32]) {
+        self.addresses = order.iter().map(|&row| self.addresses[row as usize]).collect();
         for column in &mut self.columns {
             match column {
                 ColumnValues::Numbers(values) => *values = values.reordered(order),
-                ColumnValues::Strings(values) => *values = order.iter().map(|&r| std::mem::take(&mut values[r])).collect(),
-                ColumnValues::Bytes(values) => *values = order.iter().map(|&r| std::mem::take(&mut values[r])).collect(),
+                ColumnValues::Strings(values) => *values = order.iter().map(|&r| std::mem::take(&mut values[r as usize])).collect(),
+                ColumnValues::Bytes(values) => *values = order.iter().map(|&r| std::mem::take(&mut values[r as usize])).collect(),
             }
         }
         for positions in &mut self.positions {
             *positions = positions.reordered(order);
         }
         for (bits, words) in [(&mut self.presence, self.presence_words), (&mut self.flags, self.flag_words)] {
-            *bits = order.iter().flat_map(|&row| &bits[row * words..(row + 1) * words]).copied().collect();
+            *bits = order.iter().map(|&row| row as usize).flat_map(|row| &bits[row * words..(row + 1) * words]).copied().collect();
         }
     }
 }
@@ -2658,7 +2658,7 @@ impl DocIndex {
 
     /// Tests only: the plan of `request` carried out on every document, with `cancel`.
     #[doc(hidden)]
-    pub fn plan_for_tests(&self, request: &MatchRequest, cancel: &CancelToken) -> Result<Vec<usize>> {
+    pub fn plan_for_tests(&self, request: &MatchRequest, cancel: &CancelToken) -> Result<Vec<u32>> {
         let (searcher, others) = (self.reader.searcher(), order::Others::new(self));
         let order = request.order.as_deref().unwrap_or_default();
         let plan = order::Plan::new(others, &request.queries, order, &request.leave_out, &request.flags)?;
