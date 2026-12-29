@@ -1282,7 +1282,7 @@ mod ordered {
     }
 
     /// Rows read, held against the rules and sorted in many parts, in one part, and worked out from
-    /// the documents.
+    /// the documents. (A search pool of one thread does not split: there all are one part.)
     #[test]
     fn many_parts_are_as_one() {
         let (steps, conditions) = (steps(), conditions());

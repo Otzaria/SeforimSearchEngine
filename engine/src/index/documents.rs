@@ -199,7 +199,8 @@ mod batch {
 ///
 /// The search runs as without an order. Its steps ask only the rows it found, each segment's in
 /// ascending order: a word set's postings (tantivy's `TermLists`) are opened when a row first asks
-/// it, from the segment's first found row to its last, once for all steps. A prefix, a pattern, a
+/// it (of a segment read in parts, before the parts start), from the segment's first found row to its
+/// last, once for all steps. A prefix, a pattern, a
 /// fuzzy word or a range has one weight for the search and the steps, however often it is asked. A
 /// named query ([`NamedQuery`]) is planned once, and tested once per row.
 ///
@@ -341,7 +342,7 @@ pub mod order {
     }
 
     /// A query whose weight is made once, by the first who asks (a capped fuzzy query's walks the
-    /// dictionary for it).
+    /// dictionary for it), or before rows are read in parts.
     #[derive(Clone)]
     struct SharedQuery {
         query: Arc<dyn Query>,
@@ -591,6 +592,10 @@ pub mod order {
                     values.dedup();
                     let sets = values.into_iter().map(|w| self.word(field, w, IndexRecordOption::Basic));
                     Test::Covered { sets: sets.collect(), count }
+                }
+                DocQuery::InOrder { field, words } if words.len() < 2 => {
+                    self.text(field, IndexRecordOption::WithFreqsAndPositions)?;
+                    Test::All
                 }
                 DocQuery::InOrder { field, words } => Test::InOrder(self.placed_words(field, words)?),
                 DocQuery::Bool { must, should, must_not } => {
@@ -898,8 +903,70 @@ pub mod order {
         numbers: Vec<Vec<Option<Column<u64>>>>,
         /// Per text column; empty until a step read asks it.
         texts: Vec<Ranks>,
-        /// Per segment, each term set's lists, opened by the first row that asks them.
+        /// Per segment, each term set's lists, opened by the first row that asks them, or by
+        /// [`Rows::open_shared`].
         opened: Vec<Vec<OnceLock<Arc<TermLists>>>>,
+    }
+
+        /// Which of the plan's word sets and other queries some steps may ask, through their named queries
+    /// too.
+    struct Asked {
+        sets: Vec<bool>,
+        others: Vec<bool>,
+        named: Vec<bool>,
+    }
+
+    impl Asked {
+        /// `answered`: the named queries whose answers are known, not asked again.
+        fn of<'a>(plan: &Plan, steps: impl Iterator<Item = &'a Step>, answered: &[(usize, u32)]) -> Asked {
+            let none = |count: usize| vec![false; count];
+            let (sets, others, named) = (none(plan.sets.len()), none(plan.others.len()), none(plan.named.len()));
+            let mut asked = Asked { sets, others, named };
+            answered.iter().for_each(|&(named, _)| asked.named[named] = true);
+            for step in steps {
+                asked.tests(plan, &step.when);
+                match &step.by {
+                    By::FirstOf(tests) => asked.tests(plan, tests),
+                    By::Number { .. } | By::Text { .. } => {}
+                    By::Words(sets) => {
+                        for set in sets {
+                            asked.sets[set.set] = true;
+                            asked.tests(plan, &set.when);
+                        }
+                    }
+                    By::Closeness(words) => asked.sets(&words.sets),
+                }
+            }
+            asked
+        }
+
+        fn sets(&mut self, sets: &[usize]) {
+            sets.iter().for_each(|&set| self.sets[set] = true);
+        }
+
+        fn tests<'a>(&mut self, plan: &Plan, tests: impl IntoIterator<Item = &'a Test>) {
+            tests.into_iter().for_each(|test| self.test(plan, test));
+        }
+
+        fn test(&mut self, plan: &Plan, test: &Test) {
+            match test {
+                Test::All | Test::Column { .. } => {}
+                Test::Words(set) => self.sets[*set] = true,
+                Test::Covered { sets, .. } => self.sets(sets),
+                Test::InOrder(words) => self.sets(&words.sets),
+                Test::Named(place) => {
+                    if !std::mem::replace(&mut self.named[*place], true) {
+                        self.tests(plan, &plan.named[*place]);
+                    }
+                }
+                Test::Other(other) => self.others[*other] = true,
+                Test::Bool { must, should, must_not } => {
+                    self.tests(plan, must);
+                    self.tests(plan, should);
+                    self.tests(plan, must_not);
+                }
+            }
+        }
     }
 
     /// Takes the rows not `kept` out.
@@ -1035,35 +1102,45 @@ pub mod order {
             if size >= all {
                 return parts.into_iter().try_for_each(read);
             }
+            let asked = Asked::of(this.plan, steps.iter().map(|step| step.step), &answered);
+            // (a weight is made here: parts that came to it together would each make it)
+            for (query, _) in this.plan.others.iter().zip(&asked.others).filter(|(_, asked)| **asked) {
+                query.weight(EnableScoring::disabled_from_searcher(this.searcher))?;
+            }
             search_pool().install(|| {
-                CancelToken::check(cancel)?;
-                let shared = segments.iter().zip(found).enumerate().filter(|(_, (_, docs))| docs.len() > size);
-                let open = |(ord, (segment, docs)): (usize, (&SegmentReader, &Vec<DocId>))| {
-                    this.open_shared(ord, segment, docs)
-                };
-                let _held = shared.map(open).collect::<tantivy::Result<Vec<_>>>()?;
+                let mut held = Vec::new();
+                for (ord, (segment, docs)) in segments.iter().zip(found).enumerate() {
+                    CancelToken::check(cancel)?;
+                    if docs.len() > size {
+                        held.push(this.open_shared(ord, segment, docs, &asked)?);
+                    }
+                }
                 parts.into_par_iter().try_for_each(read)
             })
         }
 
         /// Opens what the parts of a segment share before they start, so that each list is opened
-        /// once: the lists of the word sets, and a scorer of each other query, to hold and not to read
-        /// (a query's scorers share its lists as long as one is held).
+        /// once: the lists of the word sets `asked`, and a scorer of each other query, to hold and not
+        /// to read (a query's scorers share its lists as long as one is held).
         fn open_shared(
             &self,
             ord: usize,
             segment: &SegmentReader,
             docs: &[DocId],
+            asked: &Asked,
         ) -> tantivy::Result<Vec<Box<dyn Scorer>>> {
-            let sets = self.plan.sets.par_iter().zip(&self.opened[ord]).filter(|(_, opened)| opened.get().is_none());
-            sets.try_for_each(|(set, opened)| -> tantivy::Result<()> {
-                let _ = opened.set(Arc::new(set.open(segment, docs[0]..docs[docs.len() - 1] + 1)?));
+            let sets = self.plan.sets.par_iter().zip(&self.opened[ord]).zip(&asked.sets);
+            sets.try_for_each(|((set, opened), asked)| -> tantivy::Result<()> {
+                if *asked && opened.get().is_none() {
+                    let _ = opened.set(Arc::new(set.open(segment, docs[0]..docs[docs.len() - 1] + 1)?));
+                }
                 Ok(())
             })?;
-            let scorer = |query: &SharedQuery| {
+            let others = self.plan.others.par_iter().zip(&asked.others).filter(|(_, asked)| **asked);
+            let scorer = |(query, _): (&SharedQuery, &bool)| {
                 query.weight(EnableScoring::disabled_from_searcher(self.searcher))?.scorer(segment, 1.0)
             };
-            self.plan.others.par_iter().map(scorer).collect()
+            others.map(scorer).collect()
         }
 
         /// The bits of the steps at `places`.
@@ -1289,7 +1366,6 @@ pub mod order {
                     self.answers[*place] = (self.doc, answer);
                     answer
                 }
-                Test::InOrder(words) if words.words.len() < 2 => true,
                 Test::InOrder(words) => {
                     self.read_positions(words);
                     self.in_order(words)

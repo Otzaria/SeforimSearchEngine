@@ -85,6 +85,9 @@ fn a_search_and_its_order_open_each_step_list_once() {
     order::set_part_rows_for_tests(16);
     assert_eq!(opened(steps), 3 * segments);
     assert_eq!(opened(json!([prefix, term_step("d")])), one + segments);
+    // what the order alone asks is not opened for the rule
+    let request = json!({"leave_out":[{"by":[term_step("c")]}],"order":[prefix]});
+    assert_eq!(opened_with(&query, request, 500), segments + one);
     order::set_part_rows_for_tests(8 * 1024);
     // a query named in the search and in steps
     let named = json!({"type":"named","name":"typed"});

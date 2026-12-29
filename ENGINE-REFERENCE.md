@@ -149,7 +149,7 @@ first asks it and only from the segment's first match to its last (`TermLists::o
 fixed-width key, and the rows are sorted by it once. Not tantivy's `TopDocs` / `TopNComputer`: they pick
 the best n of many and reserve room for 2n, here every row is kept. Equal prefix, wildcard, regex, fuzzy and range
 queries, of the steps and of the search, have one weight (a pattern's dictionary walk runs once per segment)
-and the steps one scorer (one more when both a `leave_out` rule and the order's own steps ask it), made when a row first asks it.
+and the steps one scorer (one more when both a `leave_out` rule and the order's own steps ask it), made when a row first asks it (each part of a split read has its own).
 Such a scorer opens its lists over the whole segment, not only where the matches are, and each scorer anew. A named query
 is tested once per row (once more in the kept rows when both a rule and the order's own steps ask it, unless a rule has it
 as a `first_of` step of its own: then its answer is taken from the key); a query written
@@ -157,7 +157,8 @@ out in several places is tested in each. The steps are checked and planned befor
 so a wrong one is refused also when nothing is found (only the room of a row's key, 2048 bits, depends on what is found). Then no
 step reads anything, nor makes the weight of a query of its own (a capped or ranked fuzzy one walks the dictionary for it). Work: the search as without an order, then per row the steps asked (closeness: the words'
 positions in the row times the words), then sorting the rows; from 16,384 rows on, reading and sort are split over the
-search pool (at least 8,192 rows a part, at most two parts a thread), the parts sharing the lists; a text or bytes column over several
+search pool (at least 8,192 rows a part, at most two parts a thread). What the parts of a segment
+share, the lists and weights the steps of that read name, is opened before they start, also when no row happens to ask it; a text or bytes column over several
 segments also reads the rows' values (all found when a rule asks the column, else of the kept ones). Tests: `units/index/documents.rs` (module `ordered`, against the rules worked out from the
 documents), `documents_order_work.rs` (lists opened, postings read).
 
