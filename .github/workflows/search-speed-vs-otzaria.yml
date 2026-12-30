@@ -24,6 +24,10 @@
 # Input `perf` (query or type ids) runs the job `perf` instead: Linux, the same index, each query's first
 # page through the C ABI under `perf record -g` (symbols and frame pointers kept); the heaviest functions
 # are printed into the log (where the time goes, file:function, for the 100 ms rule).
+# Input `user_docs` (a number, e.g. 7300) runs the job `user-docs` instead: Windows, the same library in the
+# app's index profile, that many generated user documents beside it, and Otzaria's app's searches through the
+# Dart host with none of them, in many pieces, while they are merged and in one piece
+# (dev/full-library-runs/user_documents_speed.py). Only our engine.
 name: search-speed-vs-otzaria
 
 on:
@@ -50,6 +54,9 @@ on:
       perf:
         description: "profile these query or type ids on Linux under perf (first page, C ABI) instead of the speed table; empty = the speed table"
         default: ""
+      user_docs:
+        description: "time searches beside this many generated user documents (e.g. 7300) instead of the speed table; empty = the speed table"
+        default: ""
 
 env:
   OUT: C:/bench
@@ -61,7 +68,7 @@ env:
 
 jobs:
   speed:
-    if: inputs.perf == ''
+    if: inputs.perf == '' && inputs.user_docs == ''
     runs-on: windows-latest
     timeout-minutes: 355
     env:
@@ -216,7 +223,7 @@ jobs:
           path: C:/bench/typespeed
 
   perf:
-    if: inputs.perf != ''
+    if: inputs.perf != '' && inputs.user_docs == ''
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
@@ -266,3 +273,58 @@ jobs:
       - if: always()
         name: engine stage timings
         run: for f in /mnt/bench/typespeed/q-*-engine-timing.log; do echo "== $f"; grep -E '\[timing\]' "$f"; done
+
+  user-docs:
+    if: inputs.user_docs != ''
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      USER_DOCS: ${{ inputs.user_docs }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - name: check the inputs
+        shell: bash
+        run: |
+          [[ "$USER_DOCS" =~ ^[1-9][0-9]*$ && "$WARM_RUNS" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::user_docs and warm_runs must be positive"; exit 1; }
+      - uses: ./.github/actions/full-library-setup
+        with: { db_tag: "${{ inputs.db_tag }}" }
+      - uses: dart-lang/setup-dart@v1
+      - name: engine, Dart demo, seforim.db
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p /c/bench/logs /c/bench/user-docs
+          cargo build --release --locked -p seforim-engine
+          dev/full-library-runs/build_dart_demo.sh . target/release/seforim_search_native.dll C:/bench/dartcli
+          dev/full-library-runs/run-all.sh --steps detect,db 2>&1 | tee /c/bench/machine.txt
+      - name: library index (the app's profile, by the Dart builder)
+        shell: bash
+        run: |
+          set -o pipefail
+          C:/bench/dartcli/bundle/bin/otzaria_demo.exe build --native "$PWD/target/release/seforim_search_native.dll" \
+            --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
+            --index C:/bench/indexes/ours-marks --keep-marks --text-parts 2>&1 | tee /c/bench/logs/build-marks.log | sed 's/[^ -~]/?/g' | grep -vE '^  [0-9]+ lines, '
+          test -f C:/bench/indexes/ours-marks/meta.json
+      - name: searches without, beside and during the merge of the user documents
+        shell: bash
+        run: |
+          export TYPESPEED_MACHINE="$(grep -E '^(OS|CPU):' /c/bench/machine.txt | tr '\n' ';' | sed 's/[^ -~]/?/g')"
+          python -I -X utf8 dev/full-library-runs/user_documents_speed.py --dart C:/bench/dartcli/bundle/bin/otzaria_demo.exe \
+            --lib "$PWD/target/release/seforim_search_native.dll" --index C:/bench/indexes/ours-marks \
+            --db "$(python -I dev/full-library-runs/find_or_download_seforim_db.py C:/bench/data --find-only | tail -n1)" \
+            --user-index C:/bench/indexes/user-docs --out C:/bench/user-docs --docs "$USER_DOCS" --runs "$WARM_RUNS"
+      - name: print results into the log
+        if: always()
+        shell: bash
+        run: |
+          [ -d /c/bench/user-docs ] || exit 0
+          echo "USERDOCS-B64-BEGIN"
+          tar czf - -C /c/bench user-docs | base64 -w 0 | fold -w 4000 || true
+          echo; echo "USERDOCS-B64-END"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: user-docs-speed
+          path: C:/bench/user-docs

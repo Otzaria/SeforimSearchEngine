@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data' show Int64List;
 
 import 'package:otzaria_demo/update_command.dart';
+import 'package:otzaria_demo/user_docs_command.dart';
 import 'package:otzaria_search/otzaria_query.dart' hide splitQueryWords;
 import 'package:otzaria_search/otzaria_query.dart' as oq show splitQueryWords;
 import 'package:otzaria_search/acronym_lexicon.dart';
@@ -24,6 +25,12 @@ otzaria_demo parity [--db path] [--index dir] [search options] [--page N] [--dum
                     total and per-book counts, and the first page (--page rows, default 50) through the simple API
 otzaria_demo update [--db path] [--index dir] [--wait] [--watch]
                     per-book update by book.contentHash, then the background merge
+otzaria_demo userdocs make|time|hold [--db path] [--index dir] --user-index dir
+                    what user documents cost a search (dev/full-library-runs/user_documents_speed.py):
+                    make --docs N: a fresh user index of N generated documents in many pieces
+                    time --rows query/order/scope,.. [--runs N] [--merging]: Otzaria's app's searches timed, JSON
+                         lines (without --user-index: no user documents; --merging: beside the background merge)
+                    hold: keeps the index's update lock until stdin ends (no merge starts elsewhere)
 
 search options (Otzaria names):
   --mode exact|advanced|fuzzy     (default advanced)
@@ -73,7 +80,8 @@ Map<String, String?> _parse(List<String> args, List<String> rest) {
     'match-count', 'exclude', 'exclude-scope', 'exclude-options', 'dictionary', 'acronyms', 'group', 'group-scan',
     'order', 'scope', 'lexical', 'max-books', 'books', 'k', 'ort', 'model', 'query-file', 'vectors', 'line', //
     'lines', 'query', 'threads', 'repeat', 'chunking-identity', 'report', 'graph', 'identity', 'queries', 'segment', 'manifest', //
-    'replay', 'runs', 'page', 'dump-request', 'generations', 'max-expanded', 'exclude-distance', 'typo-mode',
+    'replay', 'runs', 'page', 'dump-request', 'generations', 'max-expanded', 'exclude-distance', 'typo-mode', //
+    'user-index', 'docs', 'rows',
   };
   for (var i = 0; i < args.length; i++) {
     final a = args[i];
@@ -118,6 +126,8 @@ Future<void> main(List<String> args) async {
         }
       case 'typespeed':
         await _typespeed(db, indexDir, o, rest.join(' '));
+      case 'userdocs':
+        await _userDocs(db, indexDir, o, rest.join(' '));
       case 'parity':
         await _parity(db, indexDir, o, rest.join(' '));
       case 'search':
@@ -509,6 +519,30 @@ Future<void> _typespeed(SeforimDb db, String dir, Map<String, String?> o, String
         'hits_so_far': first.hitCount,
         'complete': first.complete,
       }));
+    }
+  } finally {
+    await lib.close();
+  }
+}
+
+/// `userdocs`: the commands of user_docs_command.dart.
+Future<void> _userDocs(SeforimDb db, String dir, Map<String, String?> o, String command) async {
+  final userIndex = o['user-index'];
+  String user() => userIndex ?? (throw ArgumentError('userdocs $command needs --user-index'));
+  if (command == 'hold') return holdUpdateLock(user());
+  final openWatch = Stopwatch()..start();
+  final lib = await SeforimLibrary.open(dir, source: db, opener: SeforimDb.opener(db.path, zstdLib: o['zstd']), nativePath: o['native']);
+  try {
+    stdout.writeln(jsonEncode({'open_ms': openWatch.elapsedMicroseconds / 1000}));
+    switch (command) {
+      case 'make':
+        await makeUserDocuments(lib, user(), docs: _int(o, 'docs') ?? 7300);
+      case 'time':
+        final merging = o.containsKey('merging');
+        await timeUserDocuments(lib, db, merging ? user() : userIndex,
+            rows: (o['rows'] ?? 'w1-forms/generation/all').split(','), runs: _int(o, 'runs') ?? 5, merging: merging);
+      default:
+        throw ArgumentError('userdocs make, time or hold, not "$command"');
     }
   } finally {
     await lib.close();

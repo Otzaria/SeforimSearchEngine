@@ -71,6 +71,12 @@ run; both engines are built before anything is timed). Input `perf` profiles the
 given queries' first page on Linux under `perf` instead. Results: `dev/full-library-runs/results/typespeed/`
 (`typespeed-before/`: the first run, before the speed work, for the before / after table).
 
+**Searches beside user documents** (`user_documents_speed.py`, the same workflow with the input `user_docs`,
+e.g. 7300): Otzaria's app's exact searches (100 results with texts and snippets) through the Dart host, with
+no user index, with generated documents in many pieces, during their background merge and in one piece; first
+50, all 100 and the totals, cold and warm, split into search, texts and snippets, with the engine's stage
+timings in the logs.
+
 ## 3. What you need
 
 - Disk: ~10 GB outputs (indexes: ours pos ~2.5 GB, nopos, marks, FtsLib ~0.75 GB, Otzaria ~1.9 GB) + seforim.db 3.9 GB (+1.9 GB for the compressed download).
