@@ -1057,7 +1057,7 @@ pub(crate) fn remove_leftover_temps(dir: &Path) {
 /// per open file on Windows and Unix `flock`; on NFS (emulated with
 /// per-process `fcntl` locks) a same-process live temp is protected by this
 /// age only.
-const LEFTOVER_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LEFTOVER_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// True for the name of a sidecar build's temp file.
 fn is_temp_name(name: &str) -> bool {

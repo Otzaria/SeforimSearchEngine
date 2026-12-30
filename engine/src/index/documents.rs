@@ -2506,6 +2506,9 @@ impl DocIndex {
             }
             replacing = Some(self.replace.clone());
         }
+        // what earlier writers left goes now, as at a LineWriter's open
+        let _ = writer.garbage_collect_files().wait();
+        crate::index::lines::remove_leftover_segments(&writer, &self.searcher(), &self.dir);
         Ok(DocWriter { index: self.clone(), writer, replacing: crate::index::lines::ReplaceHold(replacing), _update: update })
     }
 
@@ -3314,6 +3317,7 @@ impl DocWriter {
         // the merged-away files (about the index size), or a failed merge's
         // partial ones, go now, as LineWriter's
         let _ = self.writer.garbage_collect_files().wait();
+        crate::index::lines::remove_leftover_segments(&self.writer, &self.index.searcher(), &self.index.dir);
         merged?;
         reloaded?;
         Ok(())

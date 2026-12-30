@@ -9,6 +9,7 @@ mod index {
     mod cancelled_merge;
     mod documents;
     mod fm_index;
+    mod leftover_segments;
     mod lines;
     mod merge_updates;
     mod schema;
