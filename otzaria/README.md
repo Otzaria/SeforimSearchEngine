@@ -30,7 +30,7 @@ Run `search` with no options to see the full option list.
 ```dart
 SeforimNative.load(path);                       // optional; otherwise loaded on first use
 final index = SeforimIndex.create(dir, const IndexOptions(positions: true, keepMarks: false));
-final w = index.openWriter(heapBytes: 50000000, threads: 0);
+final w = index.openWriter(heapBytes: 50000000, threads: 0);   // lowPriority: background threads; noMerge: starts no merge on its own (a writer closed right after its commit)
 w.add(LineDocument(lineId:, position:, bookId:, text:));   // bare minimum: placement comes from SQLite
 w.delete(lineId); w.commit('payload'); w.rollback(); w.mergeAndClose(); w.close();   // mergeAndClose(cancel: token), buildFmSidecar(cancel: token) can be stopped
 index.buildFmSidecar();  // after mergeAndClose: FM-index for leading-* words (index.hasFmSidecar)
@@ -357,6 +357,7 @@ if (pdf.isEmpty) {                                  // scanned: Otzaria's OCR si
   pdf = UserDocuments.fromPdfPages(pdfPath, pdf.stamp, await UserDocuments.pdfSidecarPages(pdfPath));
 }
 await lib.updateUserDocuments(put: [txt, pdf], delete: removedPaths); // one commit, merge, FM sidecar (threads: / lowPriority: = economy indexing)
+// many updates in a row: merge: false on each (nothing is merged), then one with the merge
 final docs = await lib.documents();                 // key, stamp, book id, lines (indexed paths + stamps)
 // searches read both (SearchOptions.sources: all / own / peers);
 // a user hit has userSource (key, locator = PDF page, line), its text and

@@ -493,15 +493,33 @@ final class SeforimIndex implements Finalizable {
   /// thread); 0 gives 50 MB per thread, so [threads] (0 = cores, at most 4)
   /// are always granted. With [lowPriority], the indexing threads and the
   /// background merges run in the OS background mode.
-  IndexWriter openWriter({int heapBytes = 0, int threads = 0, bool lowPriority = false}) {
+  ///
+  /// With [noMerge], this writer starts no merge on its own: each commit keeps
+  /// its segments. For a writer closed right after its commit: the close throws
+  /// away the merges the commit started, and the next such writer starts them
+  /// again. The segments are merged by [IndexWriter.mergeAndClose] (of this
+  /// writer too), [startBackgroundMerge] or the next plain [open]; nothing else
+  /// limits their number, and each one costs every search and commit. Not for
+  /// the AUTO writer of an index whose rules allow the full build, which
+  /// merges as it goes: an error there.
+  IndexWriter openWriter({int heapBytes = 0, int threads = 0, bool lowPriority = false, bool noMerge = false}) {
+    final flags = (lowPriority ? _writerLowPriority : 0) | (noMerge ? _writerNoMerge : 0);
     if (heapBytes <= 0 && threads <= 0 && !lowPriority) {
-      return IndexWriter._(this, _n.checkPtr(_n.writerOpenEx(handle, 0, 0, 2 /* SE_WRITER_AUTO */)));
+      return IndexWriter._(this, _n.checkPtr(_n.writerOpenEx(handle, 0, 0, _writerAuto | flags)));
     }
     if (threads <= 0) threads = Platform.numberOfProcessors.clamp(1, 4);
     if (heapBytes <= 0) heapBytes = threads * 50000000;
-    return IndexWriter._(
-        this, _n.checkPtr(_n.writerOpenEx(handle, heapBytes, threads, lowPriority ? 1 : 0)));
+    return IndexWriter._(this, _n.checkPtr(_n.writerOpenEx(handle, heapBytes, threads, flags)));
   }
+
+  /// `SE_WRITER_LOW_PRIORITY` (engine/src/ffi.rs).
+  static const int _writerLowPriority = 1;
+
+  /// `SE_WRITER_AUTO` (engine/src/ffi.rs).
+  static const int _writerAuto = 2;
+
+  /// `SE_WRITER_NO_MERGE` (engine/src/ffi.rs).
+  static const int _writerNoMerge = 4;
 
   /// Runs a search (the public API): the query string is parsed by FtsLib's
   /// rules and each word becomes one walk with its options. Every matching

@@ -9,7 +9,7 @@ namespace KitveiHakodesh.Search
     /// <summary>
     /// A line index on disk. Thread safety: searches may run concurrently from
     /// several threads (each <see cref="Search(SearchOptions)"/> returns its own session);
-    /// one writer per index directory (a second <see cref="OpenWriter()"/>, here, on another
+    /// one writer per index directory (a second <see cref="OpenWriter(bool)"/>, here, on another
     /// SeforimIndex of the same directory or in another process, throws
     /// <see cref="SeforimEngineException"/> with the engine's LockBusy error). See README
     /// "Threading and writers".
@@ -414,25 +414,34 @@ namespace KitveiHakodesh.Search
         /// <summary>Starts a writer in the AUTO mode (the default, issue #19): one thread per
         /// core in the OS background mode, and a memory budget that follows the machine
         /// (large while idle; the minimum under memory pressure or while the user is active,
-        /// the workers flushing their segments to free the buffer).</summary>
-        public SeforimIndexWriter OpenWriter()
+        /// the workers flushing their segments to free the buffer). <paramref name="noMerge"/> as in
+        /// <see cref="OpenWriter(long, int, bool, bool)"/>; an error on an index whose rules allow the
+        /// full build (<see cref="IndexRules.FullBuild"/>), whose auto writer merges as it goes.</summary>
+        public SeforimIndexWriter OpenWriter(bool noMerge = false)
         {
             return new SeforimIndexWriter(Interop.Check(NativeMethods.se_writer_open_ex(
-                _handle, UIntPtr.Zero, UIntPtr.Zero, NativeMethods.SE_WRITER_AUTO)));
+                _handle, UIntPtr.Zero, UIntPtr.Zero,
+                NativeMethods.SE_WRITER_AUTO | (noMerge ? NativeMethods.SE_WRITER_NO_MERGE : 0u))));
         }
 
         /// <summary>Starts a writer with FIXED resources. <paramref name="heapBytes"/> is the
         /// total indexing memory (at least 15 MB per thread; threads are capped by it);
         /// 0 gives 50 MB per thread, so <paramref name="threads"/> (0 = cores, at most 4)
         /// are always granted. With <paramref name="lowPriority"/>, the indexing threads and
-        /// the background merges run in the OS background mode.</summary>
-        public SeforimIndexWriter OpenWriter(long heapBytes, int threads = 0, bool lowPriority = false)
+        /// the background merges run in the OS background mode.
+        /// With <paramref name="noMerge"/>, this writer starts no merge on its own: each commit keeps its
+        /// segments. For a writer closed right after its commit: the close throws away the merges the commit
+        /// started, and the next such writer starts them again. The segments are merged by
+        /// <see cref="SeforimIndexWriter.MergeAndClose"/> (of this writer too), <see cref="StartBackgroundMerge"/>
+        /// or the next plain <see cref="Open"/>; nothing else limits their number, and each one costs every
+        /// search and commit.</summary>
+        public SeforimIndexWriter OpenWriter(long heapBytes, int threads = 0, bool lowPriority = false, bool noMerge = false)
         {
             if (threads <= 0) threads = Math.Min(Environment.ProcessorCount, 4);
             if (heapBytes <= 0) heapBytes = threads * 50_000_000L;
             return new SeforimIndexWriter(Interop.Check(NativeMethods.se_writer_open_ex(
                 _handle, (UIntPtr)(ulong)heapBytes, (UIntPtr)(uint)threads,
-                lowPriority ? NativeMethods.SE_WRITER_LOW_PRIORITY : 0u)));
+                (lowPriority ? NativeMethods.SE_WRITER_LOW_PRIORITY : 0u) | (noMerge ? NativeMethods.SE_WRITER_NO_MERGE : 0u))));
         }
 
         /// <summary>Runs a search: every matching line in the search's order (catalog by default), plus the

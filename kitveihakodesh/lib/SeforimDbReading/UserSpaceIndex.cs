@@ -309,10 +309,12 @@ namespace KitveiHakodesh.SeforimDbReading.SeforimDbFullTextSearch
         }
 
         /// <summary>Opens the index's writer (one per index directory). <paramref name="lowPriority"/>: background
-        /// indexing threads (<see cref="SeforimIndex.OpenWriter(long, int, bool)"/>).</summary>
-        public UserSpaceWriter OpenWriter(long heapBytes, int threads = 0, bool lowPriority = false)
+        /// indexing threads. <paramref name="noMerge"/>: the writer starts no merge on its own, for one that is
+        /// disposed right after its commit; a writer kept open over many commits merges as they come and leaves it
+        /// off (<see cref="SeforimIndex.OpenWriter(long, int, bool, bool)"/>).</summary>
+        public UserSpaceWriter OpenWriter(long heapBytes, int threads = 0, bool lowPriority = false, bool noMerge = false)
         {
-            var engineWriter = Index.OpenWriter(heapBytes, threads, lowPriority);
+            var engineWriter = Index.OpenWriter(heapBytes, threads, lowPriority, noMerge);
             try
             {
                 // no other writer from here on: what the index holds now is what this writer's commits add to

@@ -211,6 +211,37 @@ namespace SeforimSearch.Demo
                 Check(runs.Count == 7 && runs.All(r => r!.Reference == new string?[] { null, "p10", null, "p30", "p30", null, null }[r.Line]), "references kept in the registry");
             }
 
+            // a writer opened with noMerge and disposed after its commit: each commit keeps its segment, and
+            // MergeAndClose of such a writer merges them all
+            string apartDir = Path.Combine(root, "apart");
+            using (var apart = UserSpaceIndex.Create(apartDir))
+            {
+                int Segments()
+                {
+                    using var meta = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(apartDir, "meta.json")));
+                    return meta.RootElement.GetProperty("segments").GetArrayLength();
+                }
+                for (int i = 1; i <= 12; i++)
+                {
+                    using var wa = apart.OpenWriter(50_000_000, 1, noMerge: true);
+                    wa.PutDocument("c:/" + i + ".txt", "s1", new[] { new UserDocumentLine("alpha") });
+                    wa.Commit();
+                    wa.Writer.CloseAndWait();   // a merge that had started would land in this wait
+                    Check(Segments() == i, "a no-merge writer keeps each commit's segment: " + Segments() + " after " + i);
+                }
+                apart.OpenWriter(50_000_000, 1, noMerge: true).MergeAndClose();
+                Check(Segments() == 1 && Hits(apart.Index, new SearchOptions(FtsQuerySyntax.Terms("alpha"))).Count == 12, "merged by MergeAndClose");
+                using (apart.Index.OpenWriter(noMerge: true)) { }
+            }
+            // the auto writer of a full build merges as it goes: it refuses noMerge
+            using (var full = SeforimIndex.Create(Path.Combine(root, "full")))
+            {
+                SeforimEngineException? refused = null;
+                try { full.OpenWriter(noMerge: true).Dispose(); }
+                catch (SeforimEngineException e) { refused = e; }
+                Check(refused != null && refused.Message.Contains("SE_WRITER_NO_MERGE"), "a full build's auto writer refuses noMerge: " + refused?.Message);
+            }
+
             // same-section scopes come from the host rule: a new scope at each heading line
             // and wherever the host's section (a PDF page) changes, within one document
             using var sc = UserSpaceIndex.Create(Path.Combine(root, "scopes"));

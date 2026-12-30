@@ -328,7 +328,8 @@ final class SeforimLibrary {
   /// Adds or replaces the documents [put] (by key) and deletes the documents
   /// [delete] in ONE commit of the user index; with [merge] (default) then
   /// merges it to one segment and rebuilds its FM sidecar (leading `*`,
-  /// fuzzy). Returns how many of [delete] were indexed. [threads] (0 = the
+  /// fuzzy); without it nothing is merged, so end a run of such updates with
+  /// one that merges. Returns how many of [delete] were indexed. [threads] (0 = the
   /// engine's default) and [lowPriority] (indexing threads at background
   /// priority) are passed to the writer: a host's economy indexing mode.
   /// [cancel] stops the merge and the sidecar build, not the commit ([UserIndex.update]).
