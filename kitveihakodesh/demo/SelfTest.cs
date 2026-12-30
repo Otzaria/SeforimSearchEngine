@@ -59,6 +59,7 @@ namespace SeforimSearch.Demo
                 ("Otzaria-format index: a build cancelled in its merge or sidecar keeps the finished index (issue #55 item 199)", OtzariaBuildCancelledLate),
                 ("build cancelled in its final merge and in its sidecar build (issue #55 item 199): the index opens, the next build finishes", BuildCancelledLate),
                 ("coordinator (Core drop-in): build, progress, status, search, lines, reset, DB change", CoordinatorLifecycle),
+                ("a stream resumed after an update ended: from the start, no hit skipped or sent twice", ResumeAcrossUpdate),
                 ("an update not repacked yet (issue #106 items 16, 17): in-book find and resume use the index's own positions", PositionsBeforeRepack),
                 ("coordinator (issue #106 item 18): a database change during an update is looked at when it ends", DbChangedDuringUpdate),
                 ("coordinator (issue #106): a change reported while the database cannot be read is looked at again", DbUnreadableWhenChanged),
@@ -793,11 +794,11 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
         }
 
         private static List<FtsStreamChunk> StreamAll(SeforimDbFtsIndexCoordinator c, string query,
-            long resumeAfterLineId = 0, CancellationToken ct = default)
+            long resumeAfterLineId = 0, CancellationToken ct = default, string? indexStamp = null)
         {
             var frames = new List<FtsStreamChunk>();
             c.StreamSearch(query, int.MaxValue, false, 8, f => { frames.Add(f); return Task.CompletedTask; },
-                ct, resumeAfterLineId).GetAwaiter().GetResult();
+                ct, resumeAfterLineId, indexStamp).GetAwaiter().GetResult();
             return frames;
         }
 
@@ -812,6 +813,9 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
 
             var full = StreamAll(c, "beta");
             Check(full[0].Stage == "validate" && !full[0].Restarted && full[0].Results.Count == 0, "first frame = validate");
+            Check(full.Count(f => f.IndexStamp != null) == 1 && full.TakeWhile(f => f.Results.Count == 0).Any(f => !string.IsNullOrEmpty(f.IndexStamp)),
+                  "the index stamp, once, before the first results");
+            string stamp = full.First(f => f.IndexStamp != null).IndexStamp!;
             Check(full[full.Count - 1].Done && full[full.Count - 1].Error == null, "last frame = Done");
             Check(full.Count(f => f.Done) == 1, "one Done frame");
 
@@ -846,15 +850,16 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
             var resultFrames = full.Where(f => f.Results.Count > 0).ToList();
             Check(resultFrames.Count >= 2, "several result frames");
             Check(resultFrames[0].NewTerms.Count > 0, "the first results frame carries the terms");
-            Check(full.Skip(1).TakeWhile(f => f.Results.Count == 0).All(f => f.Stage != null && !f.Done),
-                  "stage-only frames until the first results frame");
+            Check(full.Skip(1).TakeWhile(f => f.Results.Count == 0).All(f => (f.Stage != null || f.IndexStamp != null) && !f.Done),
+                  "stage and stamp frames until the first results frame");
 
             // Resume after the first chunk(s): first k frames' hits + resumed stream == full stream.
             for (int k = 1; k < resultFrames.Count; k++)
             {
                 var held = resultFrames.Take(k).SelectMany(f => f.Results).Select(h => h.LineId).ToList();
-                var resumed = StreamAll(c, "beta", held[held.Count - 1]);
-                Check(!resumed[0].Restarted, "a placeable line does not restart");
+                var resumed = StreamAll(c, "beta", held[held.Count - 1], indexStamp: stamp);
+                Check(!resumed.Any(f => f.Restarted), "the same index: no restart");
+                Check(resumed.Single(f => f.IndexStamp != null).IndexStamp == stamp, "the same stamp");
                 var rest = resumed.SelectMany(f => f.Results).ToList();
                 Check(held.Concat(rest.Select(h => h.LineId)).SequenceEqual(fullIds), $"resume after {k} frame(s) != full");
                 Check(resumed.All(f => f.SnippetTexts.Count == 0), "a resumed stream seeds no snippet texts");
@@ -865,10 +870,15 @@ INSERT INTO book (id, categoryId, title, orderIndex) VALUES (1, 1, 'book one', 2
                 Check(table.Count > 0 && rest.All(h => Marks(h).All(t => t < table.Count)), "resumed term ids index its own table");
             }
 
-            // An unplaceable resume line: Restarted on the first frame only, and the full results.
-            var restarted = StreamAll(c, "beta", 987654);
-            Check(restarted[0].Restarted && restarted.Skip(1).All(f => !f.Restarted), "Restarted on the first frame only");
-            Check(restarted.SelectMany(f => f.Results).Select(h => h.LineId).SequenceEqual(fullIds), "restart = full results");
+            // A line the index does not hold, no stamp, another index's stamp: Restarted, on the stamp's frame
+            // only, and the full results with a first screen's texts.
+            foreach (var (line, held) in new[] { (987654L, stamp), (fullIds[300], (string?)null), (fullIds[300], "not-this-index") })
+            {
+                var restarted = StreamAll(c, "beta", line, indexStamp: held);
+                Check(restarted.Count(f => f.Restarted) == 1 && restarted.Single(f => f.Restarted).IndexStamp == stamp, $"resume after {line}, stamp {held}: Restarted on the stamp's frame");
+                Check(restarted.SelectMany(f => f.Results).Select(h => h.LineId).SequenceEqual(fullIds), "restart = full results");
+                Check(restarted.Sum(f => f.SnippetTexts.Count) == seeded.Count, "restart = a new first screen");
+            }
 
             // Cancellation: a cancelled client gets no Done frame and no error.
             using (var cts = new CancellationTokenSource())

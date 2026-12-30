@@ -171,10 +171,15 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// corpus in batches of <paramref name="batchSizeAt"/>. Results are lazy:
         /// stop enumerating to stop. Each result carries the search's snippet state.
         /// </summary>
+        /// <param name="afterPosition">Resume: only positions strictly after this one (0 = all).</param>
+        /// <param name="heldStamp">The <see cref="FtsSnapshot.Stamp"/> of the search <paramref name="afterPosition"/>
+        /// comes from. The index changed since: the search runs from the start. Null = not checked.</param>
+        /// <param name="onSnapshot">Called on the enumerating thread before the first hit.</param>
         public IEnumerable<SearchResult> Search(string query, TantivySearchOptions? options = null,
                                                 CancellationToken ct = default, Action<string>? onStage = null,
                                                 Func<int, int>? batchSizeAt = null, bool withPlacement = true,
-                                                long afterPosition = 0)
+                                                long afterPosition = 0, string? heldStamp = null,
+                                                Action<FtsSnapshot>? onSnapshot = null)
         {
             if (!SeforimIndex.Exists(_indexPath)) yield break;
             options ??= new TantivySearchOptions();
@@ -190,7 +195,11 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
             // Resume (FtsLib's afterPosition: rowid > position, 0 = from the start). FtsLib's
             // positions start at 1 and the engine's at 0 (same order), so FtsLib's position p
             // is the engine's p - 1; the engine bounds the hits while collecting.
-            if (afterPosition > 0) request.AfterPosition = afterPosition - 1;
+            if (afterPosition > 0)
+            {
+                request.AfterPosition = afterPosition - 1;
+                request.ResumeStamp = heldStamp;
+            }
 
             onStage?.Invoke("search");
             // NOT disposed with the enumeration: results outlive it (Core snippets the
@@ -201,7 +210,8 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
             // not when every hit is, and cancelling ct stops the search (a superseded one ends).
             // A cancelled search's later locates throw OperationCanceledException, which the
             // callers that pass a token treat as the cancel it is.
-            var session = new SearchSessionRef(Engine().SearchStreaming(request, ct));
+            var session = new SearchSessionRef(StartSearch(request, ct, out bool restarted));
+            if (onSnapshot != null) onSnapshot(new FtsSnapshot(session.Session.GetInfo().OrderStamp, restarted));
             using var corpus = _openCorpus();
             batchSizeAt ??= _ => 256;
 
@@ -253,6 +263,21 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                     if (!byId.TryGetValue(id, out var row)) continue; // line gone from the DB
                     yield return new SearchResult(id, row.Text, row.Placement, session, first + i);
                 }
+            }
+        }
+
+        /// <summary>Starts the search; from the start when the engine finds that the index is not the one its
+        /// <see cref="SearchOptions.ResumeStamp"/> names (it looks before it searches).</summary>
+        private SearchSession StartSearch(SearchOptions request, CancellationToken ct, out bool restarted)
+        {
+            restarted = false;
+            try { return Engine().SearchStreaming(request, ct); }
+            catch (SeforimEngineException ex) when (ex.IsStaleResume)
+            {
+                restarted = true;
+                request.AfterPosition = null;
+                request.ResumeStamp = null;
+                return Engine().SearchStreaming(request, ct);
             }
         }
 

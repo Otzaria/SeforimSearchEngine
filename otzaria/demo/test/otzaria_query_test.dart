@@ -238,6 +238,35 @@ void main() {
     }
   });
 
+  // issue #106 item 1. The mistake it catches: words of the next line counted too.
+  test('most words / at least n: the words of one line, all words: also across a line break', () {
+    final dir = Directory.systemTemp.createTempSync('otz_partial_');
+    try {
+      final index = SeforimIndex.create(dir.path);
+      final w = index.openWriter(heapBytes: 30000000, threads: 1);
+      final texts = ['delta alpha', 'beta delta', 'gamma alpha', 'delta delta'];
+      for (var i = 0; i < texts.length; i++) {
+        w.add(LineDocument(lineId: i, position: i, bookId: 1, text: texts[i]));
+      }
+      w.commit();
+      w.close();
+      List<int> ids(OtzariaSearch r) => [for (final h in index.search(r.toOptions()).allHits()) h.lineId]..sort();
+      OtzariaSearch three(WordMatchMode m, [int n = 1, ProximityScope scope = ProximityScope.wordDistance]) =>
+          OtzariaSearch(query: 'alpha beta gamma', distance: 5, wordMatchMode: m, wordMatchCount: n, scope: scope);
+      expect(ids(three(WordMatchMode.mostWords)), [2]);
+      expect(ids(three(WordMatchMode.atLeast, 2)), [2]);
+      expect(ids(three(WordMatchMode.atLeast, 3)), isEmpty);
+      expect(ids(three(WordMatchMode.anyWord)), [0, 1, 2]);
+      expect(ids(three(WordMatchMode.mostWords, 1, ProximityScope.sameParagraph)), [2]);
+      // all words: the end of line 0 and the start of line 1
+      expect(ids(OtzariaSearch(query: 'alpha beta')), [0]);
+      expect(ids(OtzariaSearch(query: 'alpha beta', scope: ProximityScope.sameParagraph)), isEmpty);
+      index.close();
+    } finally {
+      dir.deleteSync(recursive: true);
+    }
+  });
+
   test('the profile decides: regex proximity, negative spacing, scope, cross-line, several-word alternatives', () {
     const a = 'אב', b = 'גד', c = 'הו', d = 'זח';
     // a user regex of the words kind takes the distance / order as any search
@@ -276,6 +305,11 @@ void main() {
         isFalse);
     expect(cross(OtzariaSearch(query: '$a $b', scope: ProximityScope.sameParagraph)), isFalse);
     expect(cross(OtzariaSearch(query: '$a $b', scope: ProximityScope.sameSection)), isFalse);
+    // the words of a partial match are counted inside one line; an acronym's phrase still crosses
+    for (final m in [WordMatchMode.anyWord, WordMatchMode.mostWords, WordMatchMode.atLeast]) {
+      expect(cross(OtzariaSearch(query: '$a $b', distance: 2, wordMatchMode: m, wordMatchCount: 2)), isFalse, reason: '$m');
+      expect(cross(OtzariaSearch(query: a, wordMatchMode: m)), isTrue, reason: '$m, one word');
+    }
     // scope: a paragraph has no distance, a section is the engine's rule
     final para = OtzariaSearch(query: '$a $b', distance: 2, scope: ProximityScope.sameParagraph).toOptions().toJson();
     expect(para.containsKey('proximity'), isFalse);

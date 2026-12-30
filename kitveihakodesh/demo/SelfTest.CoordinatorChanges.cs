@@ -67,14 +67,16 @@ namespace SeforimSearch.Demo
                 var expected = Enumerable.Range(1, LinesPerBook - 1).Where(k => k % 3 == 0).Select(k => (long)k + 1);
                 Check(rest.SequenceEqual(expected), when + ": the resume gives the rest: " + rest.Count + ", first " + rest.FirstOrDefault());
             }
-            // the app's stream: from the start while two numberings are mixed, whatever the line
+            // the app's stream: from the start while two numberings are mixed, whatever the line, on the same index too
             void Streams(SeforimDbFtsEngine engine, bool restarts, string when)
             {
                 var c = new SeforimDbFtsIndexCoordinator(engine);
-                int all = StreamAll(c, "beta").Sum(f => f.Results.Count), before = StreamAll(c, "beta").SelectMany(f => f.Results).TakeWhile(h => h.LineId != 1).Count() + 1;
-                var resumed = StreamAll(c, "beta", resumeAfterLineId: 1);
+                var full = StreamAll(c, "beta");
+                int all = full.Sum(f => f.Results.Count), before = full.SelectMany(f => f.Results).TakeWhile(h => h.LineId != 1).Count() + 1;
+                var resumed = StreamAll(c, "beta", resumeAfterLineId: 1, indexStamp: StampOf(full));
                 int got = resumed.Sum(f => f.Results.Count);
-                Check(resumed[0].Restarted == restarts && got == (restarts ? all : all - before), $"{when}: a resumed stream: restarted {resumed[0].Restarted}, {got} of {all} hits");
+                bool restarted = resumed.Any(f => f.Restarted);
+                Check(restarted == restarts && got == (restarts ? all : all - before), $"{when}: a resumed stream: restarted {restarted}, {got} of {all} hits");
             }
             void CutOffAfterOneBook(SeforimDbFtsEngine engine)
             {
@@ -132,6 +134,47 @@ namespace SeforimSearch.Demo
                 Check(engine.SubstringCandidates("eta", new[] { (1, 0, 10), (3, 0, 10) }) == null, "a book the index does not hold yet");
                 Check(engine.PositionOfLine(9100) == null, "a line the index does not hold yet");
             }
+        }
+
+        private static string? StampOf(List<FtsStreamChunk> frames) => frames.Single(f => f.IndexStamp != null).IndexStamp;
+
+        /// <summary>A search begun before a per-book update and resumed when its merge has ended. The mistake it
+        /// catches: the hits go on after the line's new place, and a new hit before it is never sent.</summary>
+        private static void ResumeAcrossUpdate(string db, string dir)
+        {
+            string copy = CopyWithHashes(db, dir, "resume-across.db");
+            using var engine = new SeforimDbFtsEngine(Path.Combine(dir, "index-resume-across"), new SeforimDbSqliteDataSource(copy));
+            engine.Index.BuildLines(linesPerCommit: 500, heapBytes: 60_000_000);
+            var c = new SeforimDbFtsIndexCoordinator(engine);
+            List<long> Ids(List<FtsStreamChunk> frames) => frames.SelectMany(f => f.Results).Select(h => h.LineId).ToList();
+            void Update(string sql, bool repack)
+            {
+                Execute(copy, sql + "UPDATE book SET contentHash = contentHash + 1 WHERE id = 2;");
+                var r = engine.Index.UpdateChangedBooks();
+                Check(r.Changed == 1 && r.Repack == repack && r.MergeStarted, "updated: " + r);
+                engine.Index.WaitBackgroundMerge();
+                Check(!engine.Index.BackgroundMergePending, "its merge ended");
+            }
+            // what a caller has after a run cut off at line 1 (book 2 comes first in the catalog) and its resume
+            void Resumes(List<FtsStreamChunk> begun, bool restarts, long newLine, string when)
+            {
+                var held = Ids(begun).TakeWhile(id => id != 1).Append(1L).ToList();
+                var now = Ids(StreamAll(c, "beta"));
+                if (newLine != 0) Check(!held.Contains(newLine) && now.IndexOf(newLine) is >= 0 and int at && at < now.IndexOf(1), when + ": a new hit before the line");
+                var resumed = StreamAll(c, "beta", resumeAfterLineId: 1, indexStamp: StampOf(begun));
+                Check(resumed.Any(f => f.Restarted) == restarts, when + ": restarted: " + !restarts);
+                var has = restarts ? Ids(resumed) : held.Concat(Ids(resumed)).ToList();
+                Check(has.SequenceEqual(now), $"{when}: {has.Count} hits, {now.Count} in the index");
+            }
+
+            var first = StreamAll(c, "beta");
+            Resumes(first, false, 0, "the same index");
+            Update($"INSERT INTO line (id, bookId, lineIndex, content, heRef) VALUES (9001, 2, {LinesPerBook}, 'omega beta', '');", repack: true);
+            Resumes(first, true, 9001, "after a repack");
+            var second = StreamAll(c, "beta");
+            Resumes(second, false, 0, "begun after the repack");
+            Update($"UPDATE line SET content = 'omega beta' WHERE id = {LinesPerBook + 2};", repack: false);
+            Resumes(second, true, LinesPerBook + 2, "after an update that moved no line");
         }
 
         /// <summary>Issue #106 item 18: the database changes again while the update of the first change runs. The

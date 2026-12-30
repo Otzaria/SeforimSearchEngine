@@ -147,7 +147,7 @@ namespace SeforimSearch.Demo
         private static int Search(SeforimDbFtsEngine engine, string[] args)
         {
             var words = args.Skip(1).Where((a, i) => !a.StartsWith("--", StringComparison.Ordinal)
-                && (i == 0 || !new[] { "--db", "--index", "--distance", "--repeat", "--resume-after", "--page-size", "--pages" }.Contains(args[i]))).ToArray();
+                && (i == 0 || !new[] { "--db", "--index", "--distance", "--repeat", "--resume-after", "--index-stamp", "--page-size", "--pages" }.Contains(args[i]))).ToArray();
             string query = string.Join(" ", words);
             int distance = int.TryParse(Option(args, "--distance"), out var d) ? d : int.MaxValue;
             var wordOptions = new WalkOptions
@@ -167,8 +167,9 @@ namespace SeforimSearch.Demo
             bool built = engine.Index.IsBuilt;
             Console.Error.WriteLine($"open: index {openSw.Elapsed.TotalMilliseconds:F0} ms (built={built})");
             int repeat = int.TryParse(Option(args, "--repeat"), out var rp) && rp > 1 ? rp : 1;
-            // --resume-after <lineId>: Core's ftsSearchStream resume (277de7a9), through the
-            // ported coordinator: the first frame carries Restarted when the line cannot be placed.
+            // --resume-after <lineId> --index-stamp <stamp>: Core's ftsSearchStream resume (277de7a9), through
+            // the ported coordinator, after a line of an earlier run (its stamp is printed); Restarted when the
+            // index is another one.
             int resumeAfterLineId = int.TryParse(Option(args, "--resume-after"), out int ra) && ra > 0 ? ra : 0;
             var coordinator = new SeforimDbFtsIndexCoordinator(engine) { WordOptions = wordOptions };
             // Page-by-page display (KitveiHakodesh's snippet model, the page's ensureSnippets): the
@@ -193,8 +194,10 @@ namespace SeforimSearch.Demo
             string? unreadableError = null;
             coordinator.StreamSearch(query, distance, requireOrdered: false, contextWords: 8, chunk =>
             {
-                if (frames++ == 0 && chunk.Restarted)
-                    Console.Error.WriteLine("restarted: true (the resume line cannot be placed; results are from the start)");
+                frames++;
+                if (chunk.IndexStamp != null && run == 1) Console.Error.WriteLine("index stamp: " + chunk.IndexStamp);
+                if (chunk.Restarted)
+                    Console.Error.WriteLine("restarted: true (the index changed, or no stamp was given; results are from the start)");
                 if (!chunk.Ready) error = "index not built";
                 if (chunk.Error != null) error = chunk.Error;
                 if (chunk.Done) { unreadableRows = chunk.UnreadableRowCount; unreadableError = chunk.UnreadableError; }
@@ -206,7 +209,7 @@ namespace SeforimSearch.Demo
                 // the first page as soon as its rows are in (the seeded texts cover it)
                 if (printedPages == 0 && all.Count >= pageSize) PrintPage(all, cache, printedPages++, pageSize);
                 return Task.CompletedTask;
-            }, System.Threading.CancellationToken.None, resumeAfterLineId).GetAwaiter().GetResult();
+            }, System.Threading.CancellationToken.None, resumeAfterLineId, Option(args, "--index-stamp")).GetAwaiter().GetResult();
             if (error != null) { Console.Error.WriteLine("search failed: " + error); return 1; }
             while (printedPages < pages && printedPages * pageSize < all.Count) PrintPage(all, cache, printedPages++, pageSize);
             if (run == 1)
