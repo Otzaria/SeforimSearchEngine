@@ -58,6 +58,10 @@ name = "term_dictionary_stats"
 path = "term_dictionary_stats.rs"
 
 [[example]]
+name = "long_word_regex"
+path = "long_word_regex.rs"
+
+[[example]]
 name = "throttle"
 path = "throttle.rs"
 

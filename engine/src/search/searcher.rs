@@ -1341,9 +1341,9 @@ pub(crate) fn merge_ranges(mut ranges: Vec<(DocId, DocId)>) -> Vec<(DocId, DocId
 /// and for checks that two paths agree. [`Default`] is the production choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchPaths {
-    /// Leading-`*`, inner and open-letter words expand through the FM-index
-    /// sidecar when the index has a usable one (default); false: FST walks
-    /// over the term dictionary.
+    /// Leading-`*`, inner and open-letter words, and open regexes of many
+    /// letters, expand through the FM-index sidecar when the index has a
+    /// usable one (default); false: FST walks over the term dictionary.
     pub fm_sidecar: bool,
     /// An index with positions decides its hits (distance, order, cross-line
     /// pairs) on the postings' positions (default); false: the hits stay
@@ -2431,7 +2431,7 @@ impl LineIndex {
                     _ => Some(Arc::new(AnySource(sources))),
                 }
             }
-            _ => match self.leaf(group, sink, searcher, walk)? {
+            _ => match self.leaf(group, sink, walk)? {
                 Some(leaf) => Some(leaf.span_slot(searcher)?),
                 None => None,
             },
@@ -2444,9 +2444,16 @@ impl LineIndex {
     /// [`group_slot`](Self::group_slot) build it (issue #55 item 55). None
     /// when the group cannot search; a combining group (`Any`, `Capped`,
     /// `Unmarked`, `Lexical`) is the caller's.
-    fn leaf(&self, group: &GroupSpec, sink: &MatchedTermsSink, searcher: &tantivy::Searcher, walk: Walk<'_>) -> Result<Option<Leaf>> {
+    fn leaf(&self, group: &GroupSpec, sink: &MatchedTermsSink, walk: Walk<'_>) -> Result<Option<Leaf>> {
         let field = self.fields.text;
-        if let Some((terms, truncated)) = self.fm_terms(walk, searcher, group)? {
+        let regex = match group {
+            GroupSpec::Regex { compiled: Some(word), terms: None, .. } => Some(word.clone()),
+            GroupSpec::Regex { pattern, compiled: None, terms: None } => {
+                Some(crate::RegexWord::compile(pattern).map_err(|e| Error::Unsupported(e.to_string()))?)
+            }
+            _ => None,
+        };
+        if let Some((terms, truncated)) = self.fm_terms(walk, group, regex.as_ref())? {
             if truncated {
                 sink.mark_truncated();
             }
@@ -2500,11 +2507,11 @@ impl LineIndex {
                 q.set_matched_terms_sink(sink.clone());
                 Some(Leaf::Exact(q))
             }
-            GroupSpec::Regex { pattern, compiled, terms: None } => {
-                let mut q = HebrewRegexQuery::of(field, pattern, compiled.as_ref()).map_err(|e| Error::Unsupported(e.to_string()))?;
+            GroupSpec::Regex { terms: None, .. } => regex.map(|word| {
+                let mut q = HebrewRegexQuery::compiled(field, &word);
                 q.set_marked_terms(self.options.keep_marks);
-                Some(Leaf::Regex(walked!(q)))
-            }
+                Leaf::Regex(walked!(q))
+            }),
             GroupSpec::Unindexed { .. } | GroupSpec::Substring { .. } => None,
             GroupSpec::Unmarked { .. } | GroupSpec::Lexical { .. } | GroupSpec::Capped { .. } | GroupSpec::Any { .. } => None,
         })
@@ -2578,7 +2585,7 @@ impl LineIndex {
                 let (field, scope) = (self.fields.text, walk.docs.cloned());
                 self.group_slot(group, sink, searcher, walk)?.map(|source| Box::new(AnyQuery { field, source, scope }) as Box<dyn Query>)
             }
-            _ => self.leaf(group, sink, searcher, walk)?.map(Leaf::query),
+            _ => self.leaf(group, sink, walk)?.map(Leaf::query),
         })
     }
 
@@ -2807,15 +2814,15 @@ impl LineIndex {
     }
 
     /// The exact terms for a group the sidecar can expand (a leading-`*`
-    /// wildcard of FtsLib's FM shape, an open-letter word, a substring),
-    /// verified and capped
+    /// wildcard of FtsLib's FM shape, an open-letter word, a substring, an open
+    /// regex of many letters: `regex`, the group's word), verified and capped
     /// like the walk, and whether the cap left terms out. None: the group
     /// runs as a walk.
     fn fm_terms(
         &self,
         walk: Walk<'_>,
-        _searcher: &tantivy::Searcher,
         group: &GroupSpec,
+        regex: Option<&crate::RegexWord>,
     ) -> Result<Option<(Vec<Vec<u8>>, bool)>> {
         // 0 = uncapped (the FM expansion takes a count).
         let cap = if walk.cap == 0 { usize::MAX } else { walk.cap };
@@ -2906,6 +2913,22 @@ impl LineIndex {
                     walk.cancel,
                     in_scope,
                 )
+            }
+            GroupSpec::Regex { .. } => {
+                let Some(word) = regex else { return Ok(None) };
+                let automaton = word.automaton();
+                if !word.letters().find_terms(&automaton) {
+                    return Ok(None);
+                }
+                let Some(sidecars) = sidecars()? else { return Ok(None) };
+                let parts: Vec<_> = sidecars.iter().map(|(fm, inv)| (*fm, &**inv)).collect();
+                let accepts = |term: &[u8]| self.accepts(&automaton, term);
+                // (the walk looks at the scope only under a cap)
+                let in_scope = in_scope.filter(|_| walk.cap > 0);
+                let marked_terms = self.options.keep_marks;
+                let (terms, truncated) =
+                    expansion::expand_by_letters(&parts, &accepts, word.letters(), cap, marked_terms, walk.cancel, in_scope)?;
+                Ok(Some((terms.into_iter().map(|(term, _)| term).collect(), truncated)))
             }
             _ => Ok(None),
         }

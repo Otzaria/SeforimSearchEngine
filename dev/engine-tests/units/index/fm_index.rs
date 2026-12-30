@@ -29,6 +29,21 @@ fn infix_and_suffix_lookups() {
     assert_eq!(fm.term_count(), 6);
 }
 
+/// Catches a term counted with a letter too many or too few (its separator, a character of several
+/// bytes), or left out at an end of the range.
+#[test]
+fn rows_by_the_number_of_letters() {
+    use seforim_engine::search::_regex::Letters;
+    let fm = open(&["אבגד", "ab", "גדול", "א", "שלומכם", "לום", "\u{1D400}ב"]);
+    let rows = |fewest, most| fm.rows_by_letters(Letters { fewest, most });
+    assert_eq!(rows(2, Some(4)), [vec![2, 7], vec![6], vec![1, 3]]);
+    assert_eq!(rows(1, Some(1)), [vec![4]]);
+    let open_end: Vec<u32> = rows(4, None).concat();
+    assert_eq!(open_end, [1, 3, 5]);
+    assert!(rows(7, None).concat().is_empty());
+    assert!(rows(3, Some(2)).is_empty());
+}
+
 #[test]
 fn duplicate_text_forms_return_every_rowid() {
     // רשי and רש"י both strip to רשי: both rowids must come back

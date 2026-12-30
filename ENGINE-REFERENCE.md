@@ -2213,6 +2213,7 @@ way: every query, collector and statistic sees one index with more segments.
     te'amim): the candidates are the terms holding one of the walk's core
     forms (`HebrewWalkQuery::substring_cores`: ktiv variants, a final
     letter's base form, a final he's stems), at least 2 letters each.
+    An open regex of many letters is found by its number of letters (see "Regex").
     Everything else stays an FST walk.
   - It finds candidates only: every candidate is verified with the walk's
     own automaton and capped with the walk's ordering, so the result is the
@@ -4180,16 +4181,23 @@ User regex = a flag on the word (`regex`, the pattern) or the search's `line_reg
 - **On the line** (crosses spaces, `^` / `$`, `\b`): the index finds likely lines from the
   pattern's fixed words, the regex checks each line's text (the host feeds the texts). In
   the book view and, since ABI 71, over the library (appendix D).
-- **Known deficiency (kept by choice): no lookup of words by length.** The term dictionary is
-  sorted by text, so a pattern that only asks for a length (`/[א-ת]{15,}/`: every Hebrew word of 15
-  letters or more) keeps every shorter prefix alive and walks the whole dictionary once (issue #55
-  item 6; ~2.5 s on the full library before the change below). A capped walk that holds
-  over 16,384 beginnings of terms and has met few terms asks once, in one depth-first pass (tantivy
-  `AutomatonWeight::all_under_cap`), whether all matches fit the cap, instead of going on with every
-  level's beginnings. Nothing more was built
-  (no in-memory length list, no index change) because we know of no real-life use for searching by
-  word length. If it is ever needed it must be fixed with a by-length term list, which is an index
-  format change.
+- **An open regex of many letters is found by the number of letters** (issue #106 item 26). The term
+  dictionary is sorted by text, so for `/[א-ת]{15,}/` a walk goes over every beginning of a term to
+  find that most are too short. The FM sidecar has a row for each letter of each term, with the term's
+  number: one pass over them counts every term's letters (`FmIndex::rows_by_letters`; nothing is kept
+  after the search, and the file is as it was), then only the terms of as many letters are read and
+  checked by the walk's automaton, the shortest first, up to the length where the cap is passed
+  (`expansion::expand_by_letters`). The terms kept, the hits and `truncated` are the walk's.
+  - When: the pattern asks for 8 letters or more, and can begin with 512 or more texts of three Hebrew
+    letters (`Letters::find_terms`). One that begins with a fixed text walks a small part of the
+    dictionary. A class that also takes a quote or a mark (`.`) counts as no letter, since the sidecar
+    does not count these: `/.{15,}/` is walked.
+  - Where: a regex word, capped or not, and an open word of a line pattern under the cap. Without a
+    sidecar (several segments) the walk runs: one that holds over 16,384 beginnings of terms and has
+    met few terms asks once, in one depth-first pass (tantivy `AutomatonWeight::all_under_cap`),
+    whether all matches fit the cap (issue #55 item 6).
+  - Tests `search::_regex::long_words`, `dev/engine-tests/regex_work.rs`. Times: `cargo run --release
+    -p micro-benchmarks --example long_word_regex -- [index]`.
 - **On the line every word takes the wildcard walk's cap** (`_regex.rs` `WordReader::best`): the
   best `max_expanded_terms` terms (default 2000), one cap for the whole index, the same order
   (shortest first, then the most lines; a word spelled out always kept), through the FM sidecar or

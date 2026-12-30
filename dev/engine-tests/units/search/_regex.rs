@@ -2,6 +2,7 @@
 
 mod library;
 mod line_fuzz;
+mod long_words;
 mod line;
 
 use seforim_engine::search::_regex::*;

@@ -338,6 +338,61 @@ fn a_small_scope_ends_the_wide_walk() {
     }
 }
 
+/// An open regex of many letters goes over no beginning of a term where the index has a sidecar, as
+/// a word and in a line pattern. (Catches the walk of the whole dictionary coming back, issue #106
+/// item 26.)
+fn words_of_many_letters_are_not_walked_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = IndexOptions {
+        positions: true,
+        keep_marks: false,
+    };
+    let index = LineIndex::create_sample(dir.path(), options).unwrap();
+    let mut writer = index.writer(100_000_000, 1).unwrap();
+    for i in 0..3_000usize {
+        let own: String = (0..4).map(|k| letter(i / 10usize.pow(k))).collect();
+        let long = if i % 500 == 7 { format!(" {own}{own}{own}{own}") } else { String::new() };
+        writer
+            .add(&LineDoc {
+                line_id: i as u64,
+                position: i as u64,
+                book_id: 1,
+                text: format!("{own} {own}תשרק{long} אמר"),
+                scope_key: None,
+                no_cross: false,
+                extra: Vec::new(),
+            })
+            .unwrap();
+    }
+    writer.commit(None).unwrap();
+    writer.merge_all().unwrap();
+    index.reload().unwrap();
+    assert!(index.build_fm_sidecar().unwrap());
+    let want: Vec<u64> = (0..6).map(|n| n * 500 + 7).collect();
+    let word = SearchRequest {
+        groups: vec![GroupSpec::Regex {
+            pattern: "[א-ת]{15,}".into(),
+            compiled: None,
+            terms: None,
+        }],
+        max_expanded_terms: 2000,
+        ..Default::default()
+    };
+    for fm_sidecar in [true, false] {
+        index.set_search_paths(SearchPaths {
+            fm_sidecar,
+            ..Default::default()
+        });
+        let before = MatchedTermsSink::nodes_walked();
+        assert_eq!(counted(|| index.search(&word).unwrap()).0, want);
+        let as_word = MatchedTermsSink::nodes_walked() - before;
+        assert_eq!(line_regex(&index, "/[א-ת]{15,} [א-ת]+$/", 2000).0, want);
+        // (the line's last word is walked to)
+        println!("15 letters or more, sidecar {fm_sidecar}: {as_word} beginnings of terms walked");
+        assert_eq!(as_word == 0, fm_sidecar);
+    }
+}
+
 /// A relevance order opens the segment's columns once: for the first places, where the base books
 /// are read after a scan of all, for the page's lines, and for the complete order.
 fn a_relevance_order_opens_the_columns_once(index: &LineIndex) {
@@ -415,6 +470,7 @@ fn a_regex_reads_what_it_can_find() {
     assert_eq!(nodes[0], nodes[1]);
     assert!(nodes[0] <= 200, "{nodes:?}");
     a_small_scope_ends_the_wide_walk();
+    words_of_many_letters_are_not_walked_to();
     a_relevance_order_opens_the_columns_once(&libraries[1]);
 
     // A regex word in one book: the book's part of its lists.

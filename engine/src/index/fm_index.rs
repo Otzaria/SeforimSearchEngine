@@ -53,6 +53,8 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use crate::search::_regex::Letters;
+
 /// 'FMI3'
 pub const MAGIC: u32 = 0x3349_4D46;
 /// A symbol code: END, SEP, then the alphabet's chars (16 bits: the
@@ -950,6 +952,37 @@ impl FmIndex {
         ids.dedup();
         ids
     }
+
+    /// The rowids of the terms of `letters`: a list for each number of letters from the fewest on,
+    /// each ascending. The last list of a range with no end holds the longer terms too (from 255
+    /// letters on).
+    ///
+    /// A term has a row for each of its letters, so one pass over the packed row → rowid entries
+    /// counts them: about 7 entries a term, in the file's order, and no term is read.
+    pub fn rows_by_letters(&self, letters: Letters) -> Vec<Vec<u32>> {
+        let mut count = vec![0u8; self.term_count as usize + 1];
+        let mask = (1u64 << self.rowid_bits) - 1;
+        let packed = &self.bytes()[self.rowids_offset as usize..];
+        // (the rows before these are of END and SEP)
+        for row in self.c[SEPARATOR_CODE as usize + 1] as usize..self.text_length {
+            let bit = row * self.rowid_bits;
+            // (8 bytes of padding follow the entries)
+            let entry = packed.get(bit >> 3..).and_then(|rest| rest.first_chunk::<8>());
+            let rowid = (u64::from_le_bytes(entry.copied().unwrap_or_default()) >> (bit & 7)) & mask;
+            if let Some(count) = count.get_mut(rowid as usize) {
+                *count = count.saturating_add(1);
+            }
+        }
+        let most = letters.most.map_or(u8::MAX, |most| u8::try_from(most).unwrap_or(u8::MAX));
+        let fewest = u8::try_from(letters.fewest).unwrap_or(u8::MAX);
+        let mut rows = vec![Vec::new(); (usize::from(most) + 1).saturating_sub(usize::from(fewest))];
+        for (rowid, &count) in count.iter().enumerate().skip(1) {
+            if fewest <= count && count <= most {
+                rows[usize::from(count - fewest)].push(rowid as u32);
+            }
+        }
+        rows
+    }
 }
 
 pub mod file {
@@ -1763,6 +1796,7 @@ use tantivy::InvertedIndexReader;
 
 use crate::index::fm_index::FmIndex;
 use crate::index::fm_index::file::text_form;
+use crate::search::_regex::Letters;
 use crate::{CancelToken, Result};
 
 /// FtsLib `IsFmWildcard`: the leading-star shape the sidecar answers
@@ -2240,6 +2274,50 @@ pub fn expand_cores_numbered(
         })?);
     }
     Ok(Some(capped(parts, kept, cap, marked_terms, pinned, rank, cancel, in_scope)?))
+}
+
+/// The terms of `letters` that the walk's automaton `accepts`, capped like the walk of a word with
+/// no pinned term and no rank, each with its number in every index that has it, and whether the cap
+/// left any out. For a pattern open at its beginning that asks for many letters: a walk goes over
+/// every beginning of a term to find that most are too short. Only terms of as many letters are
+/// read, the shortest first, up to the number of letters where the cap is passed.
+pub fn expand_by_letters(
+    parts: &[(&FmIndex, &InvertedIndexReader)],
+    accepts: &(dyn Fn(&[u8]) -> bool + Sync),
+    letters: Letters,
+    cap: usize,
+    marked_terms: bool,
+    cancel: Option<&CancelToken>,
+    in_scope: Option<InScope<'_>>,
+) -> Result<(Vec<NumberedTerm>, bool)> {
+    let mut rows = Vec::with_capacity(parts.len());
+    for (fm, _) in parts {
+        CancelToken::check(cancel)?;
+        rows.push(fm.rows_by_letters(letters));
+    }
+    let zero_width = zero_width_chars(marked_terms);
+    let mut forms: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut kept = Vec::new();
+    // (the forms of one term, quoted or vocalized, have as many letters)
+    for level in 0..rows.first().map_or(0, Vec::len) {
+        let mut found = Vec::new();
+        for (part, (&(_, inverted), rows)) in parts.iter().zip(&rows).enumerate() {
+            found.extend(terms_of(inverted.terms(), &rows[level], cancel, |ord, term| {
+                accepts(term).then(|| Candidate::new(part, ord, term))
+            })?);
+        }
+        if let Some(in_scope) = in_scope {
+            found = scoped(found, in_scope, cancel)?;
+        }
+        if cap < usize::MAX {
+            forms.extend(found.iter().map(|c| zero_width.strip(&c.term).into_owned()));
+        }
+        kept.extend(found);
+        if forms.len() > cap {
+            break;
+        }
+    }
+    capped(parts, kept, cap, marked_terms, &[], None, cancel, None)
 }
 
 /// FtsLib `FindSubstringCandidates`' fragment group (issue G-K1): EVERY
