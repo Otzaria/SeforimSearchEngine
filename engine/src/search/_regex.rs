@@ -169,12 +169,19 @@ pub struct UserRegex {
 pub struct RegexWord {
     pattern: String,
     part: Arc<TermPart>,
+    letters: Letters,
 }
 
 impl RegexWord {
     /// Compiles one word pattern of [`UserRegex::words`].
     pub fn compile(pattern: &str) -> Result<RegexWord, UserRegexError> {
-        Ok(RegexWord { pattern: pattern.to_string(), part: build_term_part(pattern)? })
+        let (part, letters) = build_term_part(pattern)?;
+        Ok(RegexWord { pattern: pattern.to_string(), part, letters })
+    }
+
+    /// How many letters its terms have.
+    pub fn letters(&self) -> Letters {
+        self.letters
     }
 
     /// The word's exact pattern.
@@ -192,6 +199,93 @@ impl std::fmt::Debug for RegexWord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("RegexWord").field(&self.pattern).finish()
     }
+}
+
+/// How many letters the terms of a pattern have, as the FM sidecar counts them
+/// ([`FmIndex::rows_by_letters`](crate::index::fm_index::FmIndex::rows_by_letters)): quotes and marks
+/// are none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Letters {
+    pub fewest: usize,
+    /// None: no bound.
+    pub most: Option<usize>,
+}
+
+/// From so many letters on, the terms of a pattern open at its beginning are found by their number
+/// of letters. (Most of a dictionary's terms are shorter, and a walk goes over all of them.)
+const MANY_LETTERS: usize = 8;
+
+/// A pattern that can begin with so many texts of three Hebrew letters (of 19,683) is open at its
+/// beginning; the walk of one that cannot goes over a small part of the dictionary.
+const OPEN_BEGINNINGS: usize = 512;
+
+impl Letters {
+    pub fn of(hir: &Hir) -> Letters {
+        use crate::tokenizer::character_classifier::{is_term_mark, is_term_quote, TERM_MARK_RANGES};
+        let exactly = |letters: usize| Letters { fewest: letters, most: Some(letters) };
+        match hir.kind() {
+            HirKind::Empty | HirKind::Look(_) => exactly(0),
+            HirKind::Literal(_) => match literal_text(hir) {
+                Some(text) => exactly(text.chars().filter(|&c| !is_term_quote(c) && !is_term_mark(c)).count()),
+                None => Letters { fewest: 0, most: None },
+            },
+            HirKind::Class(Class::Unicode(class)) => {
+                let has_mark = |r: &ClassUnicodeRange| TERM_MARK_RANGES.iter().any(|&(first, last)| r.start() <= last && first <= r.end());
+                let is_letter = !class_contains(class, '"') && !class_contains(class, '\'') && !class.ranges().iter().any(has_mark);
+                Letters { fewest: usize::from(is_letter), most: Some(1) }
+            }
+            HirKind::Class(Class::Bytes(_)) => Letters { fewest: 0, most: Some(1) },
+            HirKind::Repetition(rep) => {
+                let sub = Letters::of(&rep.sub);
+                Letters {
+                    fewest: sub.fewest.saturating_mul(rep.min as usize),
+                    most: rep.max.and_then(|max| sub.most?.checked_mul(max as usize)),
+                }
+            }
+            HirKind::Capture(capture) => Letters::of(&capture.sub),
+            HirKind::Concat(subs) => subs.iter().map(Letters::of).fold(exactly(0), |all, sub| Letters {
+                fewest: all.fewest.saturating_add(sub.fewest),
+                most: all.most.and_then(|most| most.checked_add(sub.most?)),
+            }),
+            HirKind::Alternation(subs) => {
+                let of = || subs.iter().map(Letters::of);
+                Letters {
+                    fewest: of().map(|sub| sub.fewest).min().unwrap_or(0),
+                    most: of().map(|sub| sub.most).try_fold(0, |all, most| Some(all.max(most?))),
+                }
+            }
+        }
+    }
+
+    /// Whether the terms of `automaton`, all of so many letters, are found by that number with less
+    /// work than by a walk: it would go over every beginning of a term, most of them of terms too
+    /// short.
+    pub(crate) fn find_terms<A: Automaton>(self, automaton: &A) -> bool {
+        self.fewest >= MANY_LETTERS && opens_widely(automaton)
+    }
+}
+
+/// See [`OPEN_BEGINNINGS`].
+fn opens_widely<A: Automaton>(automaton: &A) -> bool {
+    let mut found = 0;
+    let mut open = vec![(automaton.start(), 0)];
+    while let Some((state, read)) = open.pop() {
+        if read == 3 {
+            found += 1;
+            if found == OPEN_BEGINNINGS {
+                return true;
+            }
+            continue;
+        }
+        for letter in '\u{05D0}'..='\u{05EA}' {
+            let mut bytes = [0; 4];
+            let mut bytes = letter.encode_utf8(&mut bytes).bytes();
+            let first = bytes.next().map(|byte| automaton.accept(&state, byte));
+            let next = first.map(|first| bytes.fold(first, |state, byte| automaton.accept(&state, byte)));
+            open.extend(next.filter(|next| automaton.can_match(next)).map(|next| (next, read + 1)));
+        }
+    }
+    false
 }
 
 /// Otzaria's `strip_captures` (its `relax` makes lazy quantifiers greedy
@@ -670,7 +764,7 @@ struct TermPart {
     verify: Option<Regex>,
 }
 
-type Compiled = Result<Arc<TermPart>, UserRegexError>;
+type Compiled = Result<(Arc<TermPart>, Letters), UserRegexError>;
 
 /// Otzaria's `term_automaton::check_supported`, after `relax`: a byte class
 /// (`(?-u:...)`) is not a term regex (Otzaria: invalid, searched as text).
@@ -692,6 +786,8 @@ fn build_term_part(pattern: &str) -> Compiled {
     let exact = regex_syntax::Parser::new()
         .parse(pattern)
         .map_err(|e| UserRegexError::Invalid(format!("syntax: {e}")))?;
+    // (terms are made of the narrowed alphabet)
+    let narrowed = narrow(&exact);
     let mut last_error = String::from("too large");
     for aggressive in [false, true] {
         let (relaxed, changed) = relax(&exact, aggressive);
@@ -703,7 +799,6 @@ fn build_term_part(pattern: &str) -> Compiled {
                 let verify = if changed {
                     // Terms are made of the narrowed alphabet: the narrowed
                     // exact pattern decides them alike, and compiles smaller.
-                    let narrowed = narrow(&exact);
                     if cost(&narrowed) > REGEX_COST_LIMIT {
                         return Err(UserRegexError::Invalid("too complex: bounded repetitions too large".into()));
                     }
@@ -718,7 +813,7 @@ fn build_term_part(pattern: &str) -> Compiled {
                 } else {
                     None
                 };
-                return Ok(Arc::new(TermPart { dfa, verify }));
+                return Ok((Arc::new(TermPart { dfa, verify }), Letters::of(&narrowed)));
             }
             Err(e) => last_error = e,
         }
@@ -813,15 +908,6 @@ impl HebrewRegexQuery {
     /// `pattern` is one word of [`UserRegex::words`] (compiled here).
     pub fn new(field: Field, pattern: &str) -> Result<HebrewRegexQuery, UserRegexError> {
         Ok(HebrewRegexQuery::compiled(field, &RegexWord::compile(pattern)?))
-    }
-
-    /// `word` (compiled already, [`UserRegex::compiled`]) or, when None,
-    /// `pattern` compiled here.
-    pub fn of(field: Field, pattern: &str, word: Option<&RegexWord>) -> Result<HebrewRegexQuery, UserRegexError> {
-        match word {
-            Some(word) => Ok(HebrewRegexQuery::compiled(field, word)),
-            None => HebrewRegexQuery::new(field, pattern),
-        }
     }
 
     /// The query of a word compiled already ([`UserRegex::compiled`]).
@@ -1529,10 +1615,11 @@ use tantivy::{DocId, Searcher};
 use regex_syntax::hir::{Hir, HirKind};
 
 use super::{Fragment, LinePlan};
-use crate::index::fm_index::expansion::{expand_cores_numbered, FM_CORE_MIN_CHARS};
+use crate::index::fm_index::expansion::{expand_by_letters, expand_cores_numbered, NumberedTerm, FM_CORE_MIN_CHARS};
 use crate::index::fm_index::FmIndex;
 use crate::index::lines::{LineIndex, LINE_FLAG_LONG_WORD};
 use crate::search::_line_shape::{infos_in, Atom, SegmentInfos, Terms};
+use crate::search::_regex::Letters;
 use crate::search::_same_section::{DocRanges, DocSetQuery};
 use crate::search::searcher::pool::search_pool;
 use crate::search::searcher::{AnyQuery, CancelToken, HitScope, PlacedCollector, SearchResult};
@@ -1738,7 +1825,12 @@ impl WordReader<'_> {
         }
         let key = (format!("pattern {:?}", atom.pattern), atom.start, atom.end);
         let automaton = || super::super::pattern_automaton(&atom.pattern, atom.start, atom.end);
-        let shape = if atom.start && atom.end && length_of(&atom.pattern).is_some() { WordShape::OneLength } else { WordShape::Open };
+        let is_whole = atom.start && atom.end;
+        let letters = Letters::of(&atom.pattern);
+        let shape = WordShape::Pattern {
+            letters: Letters { most: letters.most.filter(|_| is_whole), ..letters },
+            is_one_length: is_whole && length_of(&atom.pattern).is_some(),
+        };
         self.words(key, automaton, shape, least)
     }
 
@@ -1792,17 +1884,18 @@ impl WordReader<'_> {
     /// other term that holds it is as short), or the same through the sidecars for a text open at
     /// its start. For a text at a term's start the text alone comes first, then the terms where a
     /// quote follows it, a word edge of the text too, then those where a letter does
-    /// ([`after_text`]), in the same walk.
+    /// ([`after_text`]), in the same walk. The terms of a pattern of many letters are found by their
+    /// number of letters, through the sidecars too.
     fn best(&self, automaton: WordAutomaton, shape: WordShape<'_>) -> Result<Words> {
         let text = match shape {
             WordShape::Text(text) => Some(text),
-            WordShape::OneLength | WordShape::Open => None,
+            WordShape::Pattern { .. } => None,
         };
         let pinned = text.map_or_else(Vec::new, |text| ignore_nikud::exact_forms(&text.text));
         let mut found = None;
         // (the sidecar path does not look at the scope)
-        if let (Some(fragment), Some(fms), None) = (text.filter(|text| !text.start), self.sidecars, &self.scope) {
-            found = self.best_of_sidecars(&automaton, fragment, fms, &pinned)?;
+        if let (Some(fms), None) = (self.sidecars, &self.scope) {
+            found = self.best_of_sidecars(&automaton, shape, fms, &pinned)?;
         }
         let (terms, truncated) = match found {
             Some(found) => found,
@@ -1814,7 +1907,7 @@ impl WordReader<'_> {
                 // every match is as long as the others, so shortest first cannot stop before it has
                 // seen them all, and has every beginning of them in memory: read in dictionary order,
                 // in parts, the order of the best is the same
-                let in_order = matches!(shape, WordShape::OneLength);
+                let in_order = matches!(shape, WordShape::Pattern { is_one_length: true, .. });
                 self.walk_best(automaton, pinned, class, in_order)?
             }
         };
@@ -1822,15 +1915,22 @@ impl WordReader<'_> {
         Ok(Words { terms: Arc::new(terms), postings, truncated })
     }
 
-    /// The best terms of `fragment`, open at its start, through the FM sidecars (None: they do not
-    /// answer it), and whether there are more.
+    /// The best terms of a text open at its start, or of an open pattern of many letters, through
+    /// the FM sidecars (None: the walk reads the word), and whether there are more.
     fn best_of_sidecars(
         &self,
         automaton: &WordAutomaton,
-        fragment: &Fragment,
+        shape: WordShape<'_>,
         fms: &[Arc<FmIndex>],
         pinned: &[Vec<u8>],
     ) -> Result<Option<(BTreeMap<Vec<u8>, SegmentInfos>, bool)>> {
+        let is_read = match shape {
+            WordShape::Text(fragment) => !fragment.start,
+            WordShape::Pattern { letters, .. } => letters.find_terms(automaton),
+        };
+        if !is_read {
+            return Ok(None);
+        }
         let field = self.index.fields.text;
         let segments = self.searcher.segment_readers();
         let mut inverted = Vec::with_capacity(fms.len());
@@ -1840,9 +1940,16 @@ impl WordReader<'_> {
         let parts: Vec<(&FmIndex, &tantivy::InvertedIndexReader)> =
             fms.iter().zip(&inverted).map(|(fm, inverted)| (&**fm, &**inverted)).collect();
         let accepts = |term: &[u8]| self.index.accepts(automaton, term);
-        let cores = [fragment.text.clone()];
         let marked_terms = self.index.options.keep_marks;
-        let found = expand_cores_numbered(&parts, &accepts, &cores, fragment.end, self.cap, marked_terms, pinned, None, self.cancel, None)?;
+        let found: Option<(Vec<NumberedTerm>, bool)> = match shape {
+            WordShape::Text(fragment) => {
+                let cores = [fragment.text.clone()];
+                expand_cores_numbered(&parts, &accepts, &cores, fragment.end, self.cap, marked_terms, pinned, None, self.cancel, None)?
+            }
+            WordShape::Pattern { letters, .. } => {
+                Some(expand_by_letters(&parts, &accepts, letters, self.cap, marked_terms, self.cancel, None)?)
+            }
+        };
         let Some((terms, truncated)) = found else {
             return Ok(None);
         };
@@ -1901,9 +2008,8 @@ impl WordReader<'_> {
 enum WordShape<'a> {
     /// They hold this text.
     Text(&'a Fragment),
-    /// All have as many letters.
-    OneLength,
-    Open,
+    /// They have so many letters; `is_one_length`: all of them as many.
+    Pattern { letters: Letters, is_one_length: bool },
 }
 
 /// The letters of every match of `pattern`, when that is one number.
@@ -2317,7 +2423,7 @@ impl LineIndex {
     }
 
     /// Whether `automaton` accepts `term` (marks zero width on an index that keeps them).
-    fn accepts(&self, automaton: &WordAutomaton, term: &[u8]) -> bool {
+    pub(crate) fn accepts(&self, automaton: &WordAutomaton, term: &[u8]) -> bool {
         use crate::search::term_expansion::options_automaton::run;
         if self.options.keep_marks {
             run(&crate::MarkFree::new(automaton), term)
