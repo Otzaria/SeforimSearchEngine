@@ -11,15 +11,39 @@ use seforim_engine::{IndexOptions, LineDoc, LineIndex, OpenFlags};
 use serde_json::json;
 
 const LEFT: &str = "0123456789abcdef0123456789abcdef";
-const PARTS: [&str; 8] = ["idx", "pos", "term", "store", "store.temp", "fast", "fieldnorm", "12.del"];
+const PARTS: [&str; 8] = [
+    "idx",
+    "pos",
+    "term",
+    "store",
+    "store.temp",
+    "fast",
+    "fieldnorm",
+    "12.del",
+];
 
 fn line(id: u64, text: String) -> LineDoc {
-    LineDoc { line_id: id, position: id, book_id: 1, text, scope_key: None, no_cross: false, extra: Vec::new() }
+    LineDoc {
+        line_id: id,
+        position: id,
+        book_id: 1,
+        text,
+        scope_key: None,
+        no_cross: false,
+        extra: Vec::new(),
+    }
 }
 
 /// Three segments of ten lines, closed.
 fn build(dir: &Path) {
-    let index = LineIndex::create_sample(dir, IndexOptions { positions: true, keep_marks: false }).unwrap();
+    let index = LineIndex::create_sample(
+        dir,
+        IndexOptions {
+            positions: true,
+            keep_marks: false,
+        },
+    )
+    .unwrap();
     let mut w = index.writer(30_000_000, 1).unwrap();
     w.no_merges();
     for i in 0..30 {
@@ -34,18 +58,29 @@ fn build(dir: &Path) {
 
 /// Opened with nothing running on its own (no merge, no warming).
 fn open(dir: &Path) -> LineIndex {
-    LineIndex::open_ex(dir, OpenFlags { read_only: false, no_merge: true, warm: false }).unwrap()
+    LineIndex::open_ex(
+        dir,
+        OpenFlags {
+            read_only: false,
+            no_merge: true,
+            warm: false,
+        },
+    )
+    .unwrap()
 }
 
 fn hits(index: &LineIndex, q: &str) -> Vec<u64> {
-    let found = index.search_options(&ftslib_query_syntax::opts_plain(q)).unwrap();
+    let found = index
+        .search_options(&ftslib_query_syntax::opts_plain(q))
+        .unwrap();
     found.hits.iter().map(|h| h.line_id).collect()
 }
 
 /// Makes `path` a minute old.
 fn age(path: &Path) {
     let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
 }
 
 fn plant(dir: &Path, name: &str) -> PathBuf {
@@ -60,13 +95,18 @@ fn segment_files(dir: &Path) -> BTreeMap<String, u64> {
     std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap())
-        .map(|e| (e.file_name().into_string().unwrap(), e.metadata().unwrap().len()))
+        .map(|e| (e.file_name().into_string().unwrap(), e))
+        // before any size is read: the temp files of tantivy's atomic writes come and go
         .filter(|(name, _)| name.len() > 32 && name.bytes().take(32).all(|b| b.is_ascii_hexdigit()))
+        .map(|(name, e)| (name, e.metadata().unwrap().len()))
         .collect()
 }
 
 fn segments_on_disk(dir: &Path) -> BTreeSet<String> {
-    segment_files(dir).into_keys().map(|n| n[..32].to_string()).collect()
+    segment_files(dir)
+        .into_keys()
+        .map(|n| n[..32].to_string())
+        .collect()
 }
 
 fn managed(dir: &Path) -> Vec<String> {
@@ -74,7 +114,11 @@ fn managed(dir: &Path) -> Vec<String> {
 }
 
 fn set_managed(dir: &Path, files: &[String]) {
-    std::fs::write(dir.join(".managed.json"), serde_json::to_vec(files).unwrap()).unwrap();
+    std::fs::write(
+        dir.join(".managed.json"),
+        serde_json::to_vec(files).unwrap(),
+    )
+    .unwrap();
 }
 
 /// The files go when a writer opens, those of the same segment that `.managed.json` lists (and
@@ -94,7 +138,11 @@ fn leftover_files_go_when_a_writer_opens() {
     let index = open(dir);
     let found = hits(&index, "alpha");
     assert_eq!(found.len(), 30);
-    assert_eq!(segment_files(dir).len(), before.len() + PARTS.len(), "opening an index deletes nothing");
+    assert_eq!(
+        segment_files(dir).len(),
+        before.len() + PARTS.len(),
+        "opening an index deletes nothing"
+    );
     let w = index.writer(30_000_000, 1).unwrap();
     assert_eq!(segment_files(dir), before);
     drop(w);
@@ -181,15 +229,22 @@ fn a_young_file_keeps_its_whole_segment() {
     // a time in the future tells nothing: kept
     let other = "f".repeat(32);
     let future = plant(dir, &format!("{other}.store"));
-    let f = std::fs::OpenOptions::new().write(true).open(&future).unwrap();
-    f.set_modified(SystemTime::now() + Duration::from_secs(3600)).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&future)
+        .unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(3600))
+        .unwrap();
     drop(f);
     let index = open(dir);
     drop(index.writer(30_000_000, 1).unwrap());
     assert!(old.exists() && young.exists() && future.exists());
     age(&young);
     drop(index.writer(30_000_000, 1).unwrap());
-    assert!(!old.exists() && !young.exists(), "the next writer deletes them");
+    assert!(
+        !old.exists() && !young.exists(),
+        "the next writer deletes them"
+    );
     assert!(future.exists());
 }
 
@@ -202,7 +257,10 @@ fn an_open_file_keeps_its_whole_segment() {
     build(dir);
     let closed = plant(dir, &format!("{LEFT}.fast"));
     let path = plant(dir, &format!("{LEFT}.store"));
-    let held = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     let index = open(dir);
     drop(index.writer(30_000_000, 1).unwrap());
     assert!(closed.exists() && path.exists());
@@ -268,7 +326,8 @@ fn the_files_of_an_uncommitted_write_stay() {
     while segments_on_disk(dir) == committed {
         assert!(id < 500_000, "no segment was begun");
         let words: Vec<String> = (0..40).map(|k| format!("x{}", id * 40 + k)).collect();
-        w.add(&line(id, format!("beta {}", words.join(" ")))).unwrap();
+        w.add(&line(id, format!("beta {}", words.join(" "))))
+            .unwrap();
         id += 1;
     }
     for name in segment_files(dir).keys() {
@@ -327,7 +386,8 @@ fn a_documents_index_is_cleaned_too() {
     w.merge_all().unwrap();
     assert_eq!(segments_on_disk(dir).len(), 1);
     // the writer works on: a delete and a commit
-    let red: DocQuery = serde_json::from_value(json!({"type":"term","field":"id","value":1})).unwrap();
+    let red: DocQuery =
+        serde_json::from_value(json!({"type":"term","field":"id","value":1})).unwrap();
     w.delete(&red).unwrap();
     w.commit(None).unwrap();
     assert_eq!(index.num_docs(), 1);
