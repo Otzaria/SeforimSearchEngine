@@ -1421,7 +1421,12 @@ way: every query, collector and statistic sees one index with more segments.
   segments and their `.fmi` sidecars stayed on disk for good, doubling the
   index), plus leftover sidecar build temps (same rule as on open). A search still holding an old snapshot keeps reading it; a file
   that could not be deleted then is retried at the next write or writer
-  open. When another process or another handle on
+  open. When a writer opens (lines or documents) and after a merge into one segment, segment files
+  that neither `meta.json` nor `.managed.json` lists go too (issue #108: older versions left them when an
+  index was opened again while a closed writer's merges still ran; `index::lines::remove_leftover_segments`).
+  Only exact segment file names directly in the folder, a segment's files all or none, and never
+  one written in the last 10 seconds or, on Windows, open anywhere; an ordinary commit does not look for them.
+  When another process or another handle on
   the same directory writes the index, the host calls `se_index_reload`
   (C# `Reload()`, Dart `reload()`) or reopens. Releasing memory (issue #40,
   Otzaria's `releaseMemory`): `se_index_release_memory` (C# `ReleaseMemory()`,

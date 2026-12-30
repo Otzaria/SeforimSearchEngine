@@ -1339,6 +1339,7 @@ impl WriterParts {
         };
         // files a previous merge could not delete (still mapped then)
         writer.collect_garbage();
+        writer.remove_leftovers();
         if self.no_merge {
             writer.no_merges();
         }
@@ -1415,6 +1416,7 @@ impl WriterParts {
             _update: update,
         };
         writer.collect_garbage();
+        writer.remove_leftovers();
         if legacy && self.no_merge {
             writer.no_merges();
         }
@@ -1537,6 +1539,103 @@ pub(crate) fn merge_to_one(
             held += 1;
         } else {
             return Err(e);
+        }
+    }
+}
+
+/// The segment id (32 lowercase hex digits) of a file name that is exactly one tantivy gives a
+/// segment's file (`SegmentMeta::relative_path`); None for every other name.
+fn segment_of_file(name: &str) -> Option<&str> {
+    let (id, rest) = name.split_once('.')?;
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if id.len() != 32 || !id.bytes().all(hex) {
+        return None;
+    }
+    let known = match rest.strip_suffix(".del") {
+        Some(opstamp) => !opstamp.is_empty() && opstamp.bytes().all(|b| b.is_ascii_digit()),
+        None => matches!(rest, "idx" | "pos" | "term" | "store" | "store.temp" | "fast" | "fieldnorm"),
+    };
+    known.then_some(id)
+}
+
+/// True when `path` was last written long enough ago and, on Windows, no program has it open.
+/// Unknown (no time, a time in the future, an error) is false.
+fn is_settled(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= crate::index::fm_index::file::LEFTOVER_MIN_AGE))
+        && !is_open(path)
+}
+
+/// Windows may update a file's time only when its writer closes it, but it tells whether any
+/// handle has the file open: opening it unshared fails then.
+#[cfg(windows)]
+fn is_open(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_err()
+}
+
+/// Elsewhere the OS does not tell, and each write updates the file's time.
+#[cfg(not(windows))]
+fn is_open(_path: &Path) -> bool {
+    false
+}
+
+/// Deletes the segment files that no list knows (issue #108): neither `meta.json` nor
+/// `.managed.json`, so tantivy's garbage collection never sees them. Older versions left them when
+/// an index was opened again while a closed writer's merges still ran: both sides wrote
+/// `.managed.json` from their own list, and the last one won.
+///
+/// A segment's files go together or stay together. They stay when the segment is in `meta.json` or
+/// in `searcher`'s snapshot, when any of them is in this index's list of managed files or in the
+/// one on disk, or when any of them is not settled ([`is_settled`]: a merge of a writer closed in
+/// another process, an older version too, may still be writing them; its result is refused).
+/// `writer` is open, so its lock keeps every other writer out. Its own files are safe
+/// because tantivy registers a file BEFORE creating it: the folder is listed first, the lists are
+/// read after. Best effort: a list that cannot be read leaves everything, a file that cannot be
+/// deleted (mapped, on Windows) is tried again next time.
+///
+/// Costs one listing of the folder and one read of each list; only leftovers are looked at further.
+pub(crate) fn remove_leftover_segments(writer: &IndexWriter, searcher: &Searcher, dir: &Path) {
+    use tantivy::directory::error::OpenReadError;
+    use tantivy::Directory;
+    let mut found: std::collections::HashMap<String, Vec<PathBuf>> = Default::default();
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(segment_of_file) else { continue };
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            found.entry(id.to_string()).or_default().push(entry.path());
+        }
+    }
+    let index = writer.index();
+    {
+        // as tantivy's garbage collection: a reader, in any process, holds this lock from reading
+        // meta.json until it has opened its segments' files
+        let Ok(_meta_lock) = index.directory().acquire_lock(&tantivy::directory::META_LOCK) else { return };
+        let on_disk: std::collections::HashSet<PathBuf> = match index.directory().atomic_read(Path::new(".managed.json")) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(files) => files,
+                Err(_) => return,
+            },
+            Err(OpenReadError::FileDoesNotExist(_)) => Default::default(),
+            Err(_) => return,
+        };
+        for file in index.directory().list_managed_files().iter().chain(&on_disk) {
+            if let Some(id) = file.to_str().and_then(segment_of_file) {
+                found.remove(id);
+            }
+        }
+        let Ok(committed) = index.searchable_segment_ids() else { return };
+        for id in committed.into_iter().chain(searcher.segment_readers().iter().map(|s| s.segment_id())) {
+            found.remove(&id.uuid_string());
+        }
+    }
+    for files in found.into_values() {
+        if files.iter().all(|f| is_settled(f)) {
+            for file in files {
+                let _ = std::fs::remove_file(file);
+            }
         }
     }
 }
@@ -2202,6 +2301,13 @@ impl LineWriter {
         crate::index::fm_index::file::remove_leftover_temps(&self.dir);
     }
 
+    /// [`remove_leftover_segments`] of this index: when a writer opens, and after a merge into
+    /// one segment (a segment it replaced may be missing from `.managed.json`, and tantivy's
+    /// garbage collection never sees such a one). Not at an ordinary commit.
+    fn remove_leftovers(&self) {
+        remove_leftover_segments(&self.writer, &self.reader.reader.searcher(), &self.dir);
+    }
+
     /// Re-sorts the index into a new catalog order and CLOSES the writer
     /// (optional; a build never needs it). `book_order` = every indexed book
     /// id in the new catalog order (books with no lines may appear; indexed
@@ -2301,6 +2407,7 @@ impl LineWriter {
         report(ResortStage::Publish, 0, 1);
         self.reader.after_write();
         self.collect_garbage();
+        self.remove_leftovers();
         let reader = self.reader.clone();
         let (fm, dir, text) = (self.fm.clone(), self.dir.clone(), self.fields.text);
         let waited = self.writer.wait_merging_threads();
@@ -2444,6 +2551,7 @@ impl LineWriter {
         // while we still hold the writer
         self.reader.after_write();
         self.collect_garbage();
+        self.remove_leftovers();
         merged?;
         let reader = self.reader.clone();
         let index = self.writer.index().clone();
