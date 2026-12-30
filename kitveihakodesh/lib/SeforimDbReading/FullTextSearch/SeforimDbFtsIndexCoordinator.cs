@@ -639,12 +639,16 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// ending with a <c>Done</c> frame.</summary>
         /// <param name="resumeAfterLineId">Resume: stream only the hits after this line, the
         /// last one the caller already holds from an earlier, unfinished run of the same search.
-        /// 0 = from the start. A line that cannot be placed any more, or an index between two
-        /// numberings (an update waits for its merge), restarts the search
-        /// (<see cref="FtsStreamChunk.Restarted"/> on the first frame).</param>
+        /// 0 = from the start.</param>
+        /// <param name="indexStamp">With <paramref name="resumeAfterLineId"/>: the
+        /// <see cref="FtsStreamChunk.IndexStamp"/> of that earlier run. The search goes on after the line only on
+        /// the same index; it runs from the start, and says so (<see cref="FtsStreamChunk.Restarted"/>), when the
+        /// index changed since, when no stamp is given (nothing tells what the hits held are worth), when the line
+        /// is not in the index, and while an update waits for its merge.</param>
         public async Task StreamSearch(
             string query, int maxWordDistance, bool requireOrdered, int contextWords,
-            Func<FtsStreamChunk, Task> emit, CancellationToken clientCt, long resumeAfterLineId = 0)
+            Func<FtsStreamChunk, Task> emit, CancellationToken clientCt, long resumeAfterLineId = 0,
+            string? indexStamp = null)
         {
             EnsureIndexing();
             if (SeforimDbFtsRelatedFormExpander.HasRelatedMarker(query))
@@ -678,13 +682,16 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                     bool restarted = false;
                     if (resumeAfterLineId > 0)
                     {
-                        // until an update's repack is published its books stand at their new positions and
-                        // the others at their old ones: hits before the line's may not have been sent
+                        // the stamp tells that the index is the same one (the engine compares it with the
+                        // snapshot it searches). Not that a position is one line: until an update's repack is
+                        // published, books at their new positions share some with books at their old ones, and
+                        // "after this position" would leave out a hit at the line's own
                         var engine = GetEngine();
-                        if (!engine.Index.BackgroundMergePending && engine.PositionOfLine(resumeAfterLineId) is long found) afterPosition = found;
+                        if (!string.IsNullOrEmpty(indexStamp) && !engine.Index.BackgroundMergePending
+                            && engine.PositionOfLine(resumeAfterLineId) is long found) afterPosition = found;
                         else restarted = true;
                     }
-                    await emit(new FtsStreamChunk { Stage = "validate", Restarted = restarted });
+                    await emit(new FtsStreamChunk { Stage = "validate" });
                     // Stage changes ride alone only until the first results frame; after it the
                     // latest stage is folded into the next results frame.
                     bool resultsSent = false;
@@ -697,7 +704,9 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
                                  {
                                      if (resultsSent) stageSinceLastResults = stage;
                                      else emit(new FtsStreamChunk { Stage = stage }).GetAwaiter().GetResult();
-                                 }, afterPosition, unreadable))
+                                 }, afterPosition, unreadable, indexStamp,
+                                 snapshot => emit(new FtsStreamChunk { IndexStamp = snapshot.Stamp, Restarted = restarted || snapshot.Restarted })
+                                     .GetAwaiter().GetResult()))
                     {
                         resultsSent = true;
                         string? stage = stageSinceLastResults;

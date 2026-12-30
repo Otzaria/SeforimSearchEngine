@@ -72,8 +72,12 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         public List<FtsSnippetText> SnippetTexts { get; set; } = new List<FtsSnippetText>();
         public bool Done { get; set; }
         public string? Error { get; set; }
-        /// <summary>A RESUMED search whose resume line could not be placed any more, so it runs
-        /// from the start instead: the receiver drops the hits it had. First frame only.</summary>
+        /// <summary>The identity of the index snapshot this search reads (<see cref="FtsSnapshot.Stamp"/>), on
+        /// one frame of its own before the first results: kept with the hits, and given back to resume after one of
+        /// them (<see cref="SeforimDbFtsIndexCoordinator.StreamSearch"/>).</summary>
+        public string? IndexStamp { get; set; }
+        /// <summary>On the <see cref="IndexStamp"/> frame: a RESUMED search that could not go on after the hits
+        /// held (the index changed since), so it runs from the start: the receiver drops them.</summary>
         public bool Restarted { get; set; }
         /// <summary>What the engine is doing (validate, parse, expand, lookup, fetch, snippets,
         /// enrich). Until the first results frame a stage change is a frame of its own; after

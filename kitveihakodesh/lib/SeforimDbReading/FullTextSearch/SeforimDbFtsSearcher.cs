@@ -94,6 +94,10 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         /// <param name="afterPosition">Resume: only lines after this index position
         /// (<see cref="SeforimDbFtsEngine.PositionOfLine"/>); 0 = from the start. A resumed
         /// search seeds no snippet texts (the caller already shows its first screen). (Core 277de7a9.)</param>
+        /// <param name="heldStamp">The snapshot the caller's held results came from; the index changed since:
+        /// the search runs from the start (<see cref="LineIndexAdapter.Search"/>).</param>
+        /// <param name="onSnapshot">Called on the enumerating thread, before the first batch, with the snapshot
+        /// this search reads.</param>
         public IEnumerable<SeforimDbFtsHitBatch> SearchInBatches(
             SeforimDbFtsEngine engine,
             string query,
@@ -105,7 +109,9 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
             CancellationToken cancellationToken = default,
             Action<string>? onStage = null,
             long afterPosition = 0,
-            SeforimDbFtsUnreadableRows? unreadable = null)
+            SeforimDbFtsUnreadableRows? unreadable = null,
+            string? heldStamp = null,
+            Action<FtsSnapshot>? onSnapshot = null)
         {
             if (engine == null) throw new ArgumentNullException(nameof(engine));
             if (terms == null) throw new ArgumentNullException(nameof(terms));
@@ -145,7 +151,11 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
             {
                 using (unreadable.Enter())
                     hits = index.Search(query, searchOptions, cancellationToken, stage, BatchSizeAt, withPlacement: false,
-                                        afterPosition: afterPosition).GetEnumerator();
+                                        afterPosition: afterPosition, heldStamp: heldStamp, onSnapshot: snapshot =>
+                                        {
+                                            if (snapshot.Restarted) seedLeft = SeedSnippetTextHitCount;   // a new first screen
+                                            onSnapshot?.Invoke(snapshot);
+                                        }).GetEnumerator();
                 while (true)
                 {
                     bool more;

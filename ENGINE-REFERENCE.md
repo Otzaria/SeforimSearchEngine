@@ -1795,31 +1795,39 @@ way: every query, collector and statistic sees one index with more segments.
     `Error::StaleResume` (message prefix `stale resume:`; C#
     `SeforimEngineException.IsStaleResume`, Dart `StaleResumeException`)
     instead of skipping or repeating hits: the host restarts. No stamp = no
-    check (FtsLib). The C# demo resumes by line id, re-placed on
-    the current index (Core's Restarted), so it needs no stamp.
+    check (FtsLib). The C# coordinator's stream resumes by line id and stamp
+    (below).
   - C# demo, as Core: `SeforimDbFtsEngine.PositionOfLine(lineId)` (the
     line's position read from the index, `FirstValues`: right also while an
     update waits for its repack), `SeforimDbFtsSearcher.SearchInBatches(...,
     afterPosition)` (a resumed run seeds no snippet texts) and
     `LineIndexAdapter.Search(..., afterPosition)`. Positions there are
     FtsLib's (from 1); the demo passes `afterPosition - 1` to the engine
-    (whose positions start at 0). A line that cannot be placed (null) means
-    restart from the start, with `Restarted` on the first frame. So does a
-    stream resumed while an update's merge is recorded and not published
-    (`BackgroundMergePending`, one file looked for): the updated books stand
-    at new positions, the others at old ones.
+    (whose positions start at 0). Core's `heldStamp` / `onSnapshot`: the engine's
+    guard with that stamp, the search from the start when it fails.
+  - A stream (`StreamSearch`) gives its `IndexStamp` (the order stamp) on one
+    frame before the first results; a caller resumes with the last line it
+    holds (`resumeAfterLineId`) and that stamp (`indexStamp`). The rest
+    comes only when the index is the same one. Else the search runs from the
+    start, with `Restarted` on the `IndexStamp` frame: the index changed
+    (an update, its merge, a rebuild), no stamp was given, or the line is not
+    in the index. Also on the same index while an update's merge is
+    recorded and not published (`BackgroundMergePending`, one file looked
+    for): there two lines may share a position, which the stamp does not
+    tell, and "after the position" would leave out the other.
   - C# demo stream coordinator (Core's ftsSearchStream, ported step for
     step): `SeforimDbFtsIndexCoordinator.StreamSearch(query,
     maxWordDistance, requireOrdered, contextWords, emit, clientCt,
-    resumeAfterLineId)` pushes `FtsStreamChunk` frames (same fields as
-    Core: Ready, Results, NewTerms, SnippetTexts, Done, Error, Restarted,
-    Stage): a `validate` frame first (carrying `Restarted`), stage-only
-    frames until the first results frame, then stages folded into results
+    resumeAfterLineId, indexStamp)` pushes `FtsStreamChunk` frames (same fields as
+    Core: Ready, Results, NewTerms, SnippetTexts, Done, Error, IndexStamp,
+    Restarted, Stage): a `validate` frame first, stage-only frames and the
+    `IndexStamp` frame (carrying `Restarted`) until the first results frame, then stages folded into results
     frames, then one `Done`. Each stream has its own term table, so a
     resumed stream numbers its terms from 0 again (the receiver maps
     them). No totals ride on the stream (as Core). A new search supersedes
     the previous one; a cancelled client gets no `Done` frame. `search
-    --resume-after <lineId>` runs through it and prints the flag.
+    --resume-after <lineId> --index-stamp <stamp>` runs through it and prints the flag
+    (a search prints its stamp).
     `matchMode` (Core's last parameter): `AllMatches` marks every full
     occurrence of the whole line (issue #14; no word-level window then).
     A demo-only `WordOptions` property (Otzaria's per-word options; null =
@@ -2346,7 +2354,10 @@ way: every query, collector and statistic sees one index with more segments.
   spacing even when N reaches the word count (it never falls back to the
   ordered query), and each distinct word counts once: the engine merges
   identical slots, and the Dart adapter merges a word typed twice into its
-  first place (union of its options and alternatives).
+  first place (union of its options and alternatives). With `cross_line` the
+  engine counts the words over two lines (`CrossRule::Cover`); Otzaria counts
+  them inside one, so its profile (`OtzariaSearch.toOptions`) sends no
+  `cross_line` with a partial mode of several words (issue #106 item 1).
 - **Exclusion** (Otzaria's negative query): `exclude` in the request (C#
   `SearchRequest.Exclude`, Dart `exclude`, demo `--exclude "words"
   [--exclude-scope distance|paragraph|section]`): the words to drop, as a query of their own

@@ -57,6 +57,19 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
 
         public override string ToString() => $"[{LineId}]";
     }
+
+    /// <summary>The index snapshot a search reads (FtsLib's FtsSnapshot), told before its first hit.</summary>
+    public readonly struct FtsSnapshot
+    {
+        public FtsSnapshot(string stamp, bool restarted) { Stamp = stamp; Restarted = restarted; }
+
+        /// <summary>The snapshot's identity (the engine's <see cref="SearchInfo.OrderStamp"/>): positions are
+        /// comparable only within one.</summary>
+        public string Stamp { get; }
+
+        /// <summary>The results held came from another snapshot: this search runs from the start.</summary>
+        public bool Restarted { get; }
+    }
 }
 
 namespace KitveiHakodesh.SeforimDbReading.FullTextSearch

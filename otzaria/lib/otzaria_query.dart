@@ -341,7 +341,8 @@ class OtzariaSearch {
   /// next line. On by default; the profile turns it off where Otzaria does
   /// not cross lines: the fuzzy mode, any order (without custom spacing),
   /// a vocalized search (nikud / te'amim, global or on a word), a paragraph
-  /// or section scope, and a user regex. False: never. The host sets nothing
+  /// or section scope, partial matching of several words (any / most / at
+  /// least n: counted inside one line), and a user regex. False: never. The host sets nothing
   /// after [toOptions].
   final bool crossLine;
 
@@ -735,7 +736,10 @@ class OtzariaSearch {
         mode != SearchMode.fuzzy &&
         !(anyOrder && (customSpacing == null || customSpacing!.isEmpty)) &&
         !_vocalized() &&
-        scope == ProximityScope.wordDistance;
+        scope == ProximityScope.wordDistance &&
+        // Otzaria counts the words of a partial match inside one line. (One typed word: only its
+        // acronym's phrase can cross, and in Otzaria it does, whatever the match mode.)
+        !(partial && words.length > 1);
     // a several-word alternative (Otzaria's alternativeWords, e.g. a name of
     // two words) as a phrase in its word's place, where the engine takes it:
     // one word, or the words in order within a distance
