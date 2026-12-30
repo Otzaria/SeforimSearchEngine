@@ -313,7 +313,8 @@ names do not start with the fields declared now is created fresh (`rebuilt` true
 sync re-puts every file. C# also rebuilds an index that holds lines but no registry in its host
 payload (the engine's own user documents kept it in a payload section, which hosts do not read:
 opened as empty, a re-put would leave every old line in place). C#'s `UserSpaceIndex.OpenWriter`
-takes `lowPriority` (background indexing threads) like `SeforimIndex.OpenWriter`.
+takes `lowPriority` (background indexing threads) and `noMerge` (below) like `SeforimIndex.OpenWriter`;
+Dart's `UserIndex.update(merge: false)`, which closes its writer after the one commit, opens it with `noMerge`.
 Stage 8 (C ABI 50): relevance parameters. The relevance order is a named scoring capability
 whose constants are host parameters: search option `relevance_params` (Rust
 `relevance::RelevanceParams`, Dart `RelevanceParams`; not in C#, which has no relevance order)
@@ -1393,9 +1394,10 @@ way: every query, collector and statistic sees one index with more segments.
   `se_writer_open` / `se_writer_open_ex` (flags: `SE_WRITER_AUTO`, the
   SDKs' default, see "Writer resources" below; `SE_WRITER_LOW_PRIORITY`: fixed
   resources with the indexing threads and background merges in the OS
-  background mode; Dart `openWriter()` / `openWriter(heapBytes:, threads:,
-  lowPriority:)`, C# `OpenWriter()` / `OpenWriter(heapBytes, threads,
-  lowPriority)`; a fixed writer's default heap is 50 MB per thread, so the
+  background mode; `SE_WRITER_NO_MERGE`: the writer starts no merge on its own,
+  see "No-merge writer" below; Dart `openWriter(noMerge:)` / `openWriter(heapBytes:, threads:,
+  lowPriority:, noMerge:)`, C# `OpenWriter(noMerge)` / `OpenWriter(heapBytes, threads,
+  lowPriority, noMerge)`; a fixed writer's default heap is 50 MB per thread, so the
   default threads, cores up to 4, are always granted), `se_writer_memory_budget`
   (current budget per thread), `se_thread_background_begin` / `_end` (the
   calling host thread in the OS background mode; C# `BackgroundPriority.Enter()`,
@@ -2744,6 +2746,20 @@ Otzaria and Kitvei HaKodesh can open the same index folder at the same time
   `open(dir, noMerge: true, warm: true)`): the reader still warms the pages a first search reads
   (the Dart `SearchWorker.spawn` opens with both). Off by default.
   A documents index refuses both flags (it has no background merge or warmer).
+- **No-merge writer** (ABI 100, `SE_WRITER_NO_MERGE` = 4 on `se_writer_open_ex`; Rust
+  `LineWriter::no_merges`, C# `OpenWriter(..., noMerge: true)`, Dart `openWriter(noMerge: true)`): one
+  writer of an ordinary handle starts no merge on its own; each commit keeps its segments (one per
+  indexing thread that got lines). For a writer closed right after its commit (Dart
+  `UserIndex.update(merge: false)`): from the eighth small segment on, every commit starts the policy's
+  merges of all of them, `se_writer_close` cancels them, and the next such writer starts them again
+  (pull request #107). Goes with `SE_WRITER_LOW_PRIORITY`, and with `SE_WRITER_AUTO` on an index whose
+  rules refuse the full build; the auto writer of a full build merges as it goes and refuses it.
+  The segments are merged by `se_writer_merge_and_close` (of this writer too), the background merge,
+  or the next plain open, which starts one. A segment whose lines are all deleted goes at the commit
+  that deletes the last one. NOTHING ELSE LIMITS THEIR NUMBER: a host that never merges nor opens the
+  index again, or opens it and writes at once each time (a writer stops the open's merge), keeps a
+  segment per commit, and every search repeats its walks per segment, with no FM sidecar, and every
+  delete looks in each segment. So end a run of such commits with a merge.
 - **Close and wait** (ABI 83, `se_writer_close_wait`; Rust `LineWriter::close_wait`, C#
   `SeforimIndexWriter.CloseAndWait`, Dart `IndexWriter.closeAndWait`): closes the writer
   (uncommitted work discarded, as `se_writer_close`) and waits for its merges still
@@ -2756,7 +2772,7 @@ Otzaria and Kitvei HaKodesh can open the same index folder at the same time
   and between the parts of a segment; none inside one part's fast fields), and closing the index and waiting (next)
   waits for them (`Threads::watch_merges`, tantivy `WriterMerges`). Keep ONE writer open over many
   commits: a writer opened and closed per batch cancels every merge the merge policy starts, and
-  the index grows by a segment per batch.
+  the index grows by a segment per batch (where that cannot be helped: the no-merge writer above).
 - **Close an index and wait** (ABI 89, `se_index_close_wait` / `se_shared_index_close_wait`;
   Rust `LineIndex::close_wait`, C# `SeforimIndex.Dispose` / `SharedSeforimIndex.Dispose`,
   Dart `SeforimIndex.closeAndWait`, used by `SearchWorker.close` / `closeShared`): closes
@@ -4533,7 +4549,7 @@ covers one-letter cores at the cap's cut); README "Differences from FtsLib" name
 `SE_ABI_VERSION` (`engine/src/ffi.rs`): what each version changed, newest first (moved here from the
 constant's comment). Add the new version's line here with every bump.
 
-- 100: documents search request key `order` (steps `first_of`, `column`, `words`, `closeness`, each with an optional `when`; query nodes `covered` and `in_order` inside a step or a flag beside them): the matches come in that order; request key `leave_out` (rules of the same steps): matches another of their group comes before are left out; request key `queries` with the query node `named`: a query given once and named where it is asked; Dart `DocumentsIndex.search(queries:, order:, leaveOut:)`, C# in the request JSON
+- 100: documents search request key `order` (steps `first_of`, `column`, `words`, `closeness`, each with an optional `when`; query nodes `covered` and `in_order` inside a step or a flag beside them): the matches come in that order; request key `leave_out` (rules of the same steps): matches another of their group comes before are left out; request key `queries` with the query node `named`: a query given once and named where it is asked; Dart `DocumentsIndex.search(queries:, order:, leaveOut:)`, C# in the request JSON; writer flag SE_WRITER_NO_MERGE of se_writer_open_ex (the writer starts no merge on its own; Dart / C# `openWriter` / `OpenWriter` parameter `noMerge`)
 - 99: the regex words of a search in one book, found from the book: se_book_regex_open / _wanted / _add_texts / _request / _free (Dart `BookRegex`; no C# wrapper: the C# package has no regex word); request fields `regex_terms` (beside a word's `regex`; `terms` in a low-level `regex` group), `regex_terms_stamp` and `one_book` (the scope is one book for the regex rules: a book with its notes book); `max_hits` does not cut a line regex in one book; combined search option `semantic.ranking_books` (`{primary, era, category}`: the books whose lines get the ranking's metadata bonuses; Dart / C# `RankingBooks`); `need_texts` can name the semantic side's lines too, asked for after the full-text ones, when the identical-text key is read from the texts; `scan_threads` of se_sss_open is no longer read (one scan runs on one thread), and the `scanThreads` parameters are gone: Dart `SemanticEngine.open`, `AsyncSemanticEngine.open`, `SeforimLibrary.openSemantic`, C# `SemanticEngine.Open`
 - 98: combined search result field `semantic_skipped` (with `semantic_available` false: the semantic side was not asked, so nothing is wrong with it; C# `SemanticSkipped`, Dart `semanticSkipped`); the semantic lines carry the library index's section and `columns.line_hash`, as the full-text ones; SeforimSemanticSearch b4a4aea
 - 97: a saved matcher: se_search_save_matcher (a finished search's matcher as bytes, with a format version of their own) and se_highlighter_open / _highlight / _take_new_terms / _close (the texts located with no index; C# `SearchSession.SaveMatcher` + `Highlighter`, Dart `SearchSession.saveMatcher` + `Highlighter`); error kind 8 (saved matcher unreadable); se_search_window_words (each hit's window and its words from one read of its positions; C# `GetWindowWords`, Dart `windowWords`); a packed snippet's header has an eighth value, window_term_count, and those term ids after the marks (C# `Snippet.WindowTerms`, Dart `Snippet.windowTerms`); among equally tight windows (in words) the one with the typed words in query order, then of typed words only, then the earliest; se_writer_merge_and_close and se_index_build_fm_sidecar take a cancel token as their last argument (null = none); se_sss_window_passages (the passage of a semantic hit's window: the notes placed and the line cut by the set's own recipe, points kept; C# `WindowPassages`, Dart `windowPassages`)

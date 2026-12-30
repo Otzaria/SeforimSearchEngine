@@ -3457,8 +3457,20 @@ pub const SE_WRITER_LOW_PRIORITY: u32 = 1;
 /// `heap_bytes` and `num_threads` must be 0.
 pub const SE_WRITER_AUTO: u32 = 2;
 
+/// Flag of [`se_writer_open_ex`]: this writer starts no merge on its own
+/// ([`LineWriter::no_merges`]), as every writer of an `SE_OPEN_NO_MERGE`
+/// handle: each commit keeps its segments. For a writer closed right after
+/// its commit: `se_writer_close` throws away the merges the commit started,
+/// and the next such writer starts them again. The segments are merged by
+/// `se_writer_merge_and_close` (of this writer too), the background merge or
+/// the next plain open; nothing else limits their number, and each one costs
+/// every search and commit. Goes with `SE_WRITER_LOW_PRIORITY`, and with
+/// `SE_WRITER_AUTO` on an index whose rules refuse the full build; an auto
+/// writer of a full build merges as it goes, so there it is an error.
+pub const SE_WRITER_NO_MERGE: u32 = 4;
+
 /// [`se_writer_open`] with `flags` (`SE_WRITER_LOW_PRIORITY`,
-/// `SE_WRITER_AUTO`; other bits must be 0).
+/// `SE_WRITER_AUTO`, `SE_WRITER_NO_MERGE`; other bits must be 0).
 ///
 /// # Safety
 /// `index` must be a live index; it must outlive the writer.
@@ -3471,18 +3483,27 @@ pub unsafe extern "C" fn se_writer_open_ex(
 ) -> *mut LineWriter {
     guard(ptr::null_mut(), || {
         let index = index.as_ref().ok_or("null index")?;
-        if flags & !(SE_WRITER_LOW_PRIORITY | SE_WRITER_AUTO) != 0 {
+        if flags & !(SE_WRITER_LOW_PRIORITY | SE_WRITER_AUTO | SE_WRITER_NO_MERGE) != 0 {
             return Err(format!("unknown writer flags {flags:#x}"));
         }
-        let writer = if flags & SE_WRITER_AUTO != 0 {
+        let no_merge = flags & SE_WRITER_NO_MERGE != 0;
+        let mut writer = if flags & SE_WRITER_AUTO != 0 {
             if heap_bytes != 0 || num_threads != 0 {
                 return Err("SE_WRITER_AUTO needs heap_bytes = 0 and num_threads = 0".into());
+            }
+            // checked before the open, which stops a running background merge
+            if no_merge && index.rules().full_build {
+                return Err("SE_WRITER_NO_MERGE: the auto writer of a full build merges as it goes (give heap_bytes and num_threads, or set the index's rules to refuse the full build)".into());
             }
             index.writer_auto().map_err(err)?
         } else {
             let low = flags & SE_WRITER_LOW_PRIORITY != 0;
             index.writer_with(heap_bytes, num_threads, low).map_err(err)?
         };
+        // in time: a writer's own merges start at a new segment or a commit, never at its open
+        if no_merge {
+            writer.no_merges();
+        }
         Ok(Box::into_raw(Box::new(writer)))
     })
 }

@@ -741,7 +741,7 @@ namespace KitveiHakodesh.SeforimDbReading.FullTextSearch
         }
 
         /// <summary>Opens a writer on this index (fixed resources, see
-        /// <see cref="SeforimIndex.OpenWriter(long, int, bool)"/>). One writer per index directory:
+        /// <see cref="SeforimIndex.OpenWriter(long, int, bool, bool)"/>). One writer per index directory:
         /// a second one throws the engine's lock error. Commit it with
         /// <see cref="CommitKeepingBuildState"/> so the index stays built.</summary>
         public SeforimIndexWriter OpenWriter(long heapBytes, int threads) => Engine().OpenWriter(heapBytes, threads);

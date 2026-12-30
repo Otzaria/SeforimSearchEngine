@@ -258,6 +258,7 @@ namespace KitveiHakodesh.Search.Native
 
         public const uint SE_WRITER_LOW_PRIORITY = 1;
         public const uint SE_WRITER_AUTO = 2;
+        public const uint SE_WRITER_NO_MERGE = 4;
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         public static extern ulong se_writer_memory_budget(WriterHandle writer);

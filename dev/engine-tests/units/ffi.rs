@@ -127,3 +127,114 @@ fn closed_searches_are_freed_before_their_index_closes() {
     }
     std::fs::remove_dir_all(&dir).expect("every closed search released the index files");
 }
+
+/// `SE_WRITER_NO_MERGE`: many small commits keep a segment each and start no merge, with every
+/// kind of writer, over a rollback too; without the flag the policy merges them. What stayed apart
+/// is merged by the writer's own `se_writer_merge_and_close` and by the next plain open. The auto
+/// writer of a full build refuses the flag.
+#[test]
+fn a_no_merge_writer_keeps_each_commits_segment() {
+    use seforim_engine::ffi::*;
+    use seforim_engine::LineIndex;
+    use std::ffi::CStr;
+    // more than the 8 segments the policy merges
+    const COMMITS: u64 = 20;
+    unsafe fn error() -> String {
+        CStr::from_ptr(se_last_error()).to_string_lossy().into_owned()
+    }
+    unsafe fn segments(index: *const LineIndex) -> usize {
+        assert_eq!(se_index_reload(index), 0);
+        (*index).searcher().segment_readers().len()
+    }
+    unsafe fn add(w: *mut seforim_engine::LineWriter, i: u64) {
+        assert_eq!(se_writer_add(w, i, i, i, "alpha".as_ptr(), 5), 0);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    unsafe {
+        let create = |name: &str| {
+            let path = tmp.path().join(name).to_string_lossy().into_owned();
+            let schema = seforim_engine::index::schema::sample_line_spec(true, false).to_json();
+            let opts = format!(r#"{{"schema":{schema}}}"#);
+            let index = se_index_create(path.as_ptr(), path.len(), opts.as_ptr(), opts.len());
+            assert!(!index.is_null(), "{}", error());
+            (path, index)
+        };
+        let refuse_full_build = |index: *const LineIndex| {
+            let rules = r#"{"full_build":false}"#;
+            assert_eq!(se_index_set_rules(index, rules.as_ptr(), rules.len()), 0);
+        };
+        for (name, heap, threads, flags) in [
+            ("fixed", 30_000_000, 1, 0),
+            ("low", 30_000_000, 1, SE_WRITER_LOW_PRIORITY),
+            ("auto", 0, 0, SE_WRITER_AUTO),
+        ] {
+            // the policy's own merges, waited for
+            let (_, index) = create(&format!("{name}-merging"));
+            refuse_full_build(index);
+            let w = se_writer_open_ex(index, heap, threads, flags);
+            assert!(!w.is_null(), "{name}: {}", error());
+            for i in 1..=COMMITS {
+                add(w, i);
+                assert_eq!(se_writer_commit(w, std::ptr::null(), 0), 0);
+            }
+            assert_eq!(se_writer_close_wait(w), 0);
+            assert!(segments(index) < COMMITS as usize, "{name}: the policy merges");
+            se_index_close_wait(index);
+
+            let (path, index) = create(&format!("{name}-apart"));
+            refuse_full_build(index);
+            let w = se_writer_open_ex(index, heap, threads, flags | SE_WRITER_NO_MERGE);
+            assert!(!w.is_null(), "{name}: {}", error());
+            for i in 1..=COMMITS {
+                if i == COMMITS / 2 {
+                    // tantivy's rollback is a new writer inside this one
+                    add(w, 1000);
+                    assert_eq!(se_writer_rollback(w), 0);
+                }
+                add(w, i);
+                assert_eq!(se_writer_commit(w, std::ptr::null(), 0), 0);
+            }
+            // a merge that had started would land in this wait
+            assert_eq!(se_writer_close_wait(w), 0);
+            assert_eq!(segments(index), COMMITS as usize, "{name}: no merge on its own");
+            // a delete empties its segment, which goes with the commit
+            let w = se_writer_open_ex(index, heap, threads, flags | SE_WRITER_NO_MERGE);
+            assert_eq!(se_writer_delete_book(w, 3), 0);
+            assert_eq!(se_writer_commit(w, std::ptr::null(), 0), 0);
+            assert_eq!(se_writer_close_wait(w), 0);
+            assert_eq!(segments(index), COMMITS as usize - 1, "{name}: the emptied segment is gone");
+            se_index_close_wait(index);
+
+            // the next plain open merges them
+            let index = se_index_open(path.as_ptr(), path.len());
+            assert!(!index.is_null(), "{}", error());
+            assert_eq!(se_index_wait_background_merge(index), 0, "{}", error());
+            assert_eq!(segments(index), 1, "{name}: merged by the open");
+            assert_eq!((*index).searcher().num_docs(), COMMITS - 1);
+
+            // and so does an explicit merge of a no-merge writer
+            refuse_full_build(index);
+            let w = se_writer_open_ex(index, heap, threads, flags | SE_WRITER_NO_MERGE);
+            for i in 101..=103 {
+                add(w, i);
+                assert_eq!(se_writer_commit(w, std::ptr::null(), 0), 0);
+            }
+            assert_eq!(segments(index), 4);
+            assert_eq!(se_writer_merge_and_close(w, std::ptr::null()), 0, "{}", error());
+            assert_eq!(segments(index), 1, "{name}: merged by the writer");
+            assert_eq!((*index).searcher().num_docs(), COMMITS + 2);
+            se_index_close_wait(index);
+        }
+
+        // the default rules allow the full build
+        let (_, index) = create("full");
+        assert!(se_writer_open_ex(index, 0, 0, SE_WRITER_AUTO | SE_WRITER_NO_MERGE).is_null());
+        assert!(error().starts_with("SE_WRITER_NO_MERGE: "), "{}", error());
+        assert!(se_writer_open_ex(index, 30_000_000, 1, 8).is_null());
+        assert!(error().starts_with("unknown writer flags"), "{}", error());
+        let w = se_writer_open_ex(index, 30_000_000, 1, SE_WRITER_NO_MERGE);
+        assert!(!w.is_null(), "a fixed writer takes it on any index: {}", error());
+        se_writer_close(w);
+        se_index_close_wait(index);
+    }
+}

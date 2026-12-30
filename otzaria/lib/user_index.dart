@@ -430,7 +430,10 @@ final class UserIndex {
 
   /// Puts the documents [put] (by path; `(path, stamp, lines, storeText)`) and
   /// deletes the paths [delete] in ONE commit; with [merge], then merges the
-  /// index to one segment and rebuilds its FM sidecar. Returns how many of
+  /// index to one segment and rebuilds its FM sidecar. Without it the commit
+  /// starts no merge and its segments stay apart: end a run of such updates
+  /// with one that merges (the next [open] merges in the background too), for
+  /// every segment costs each search and commit. Returns how many of
   /// [delete] were indexed. [cancel] stops the merge and the sidecar build:
   /// the commit is kept and the call returns as usual, the documents are
   /// searchable, and the next update with [merge] merges them. An error of the
@@ -445,7 +448,9 @@ final class UserIndex {
       bool lowPriority = false,
       SearchCancelToken? cancel}) async {
     if (_closed) throw StateError('UserIndex is closed');
-    final w = await _worker.openSharedWriter(_id, threads: threads, lowPriority: lowPriority);
+    // without [merge] the writer is closed right after its commit, which would throw away the
+    // merges the commit starts, and the next update would start them again
+    final w = await _worker.openSharedWriter(_id, threads: threads, lowPriority: lowPriority, noMerge: !merge);
     var deleted = 0;
     try {
       // no other writer from here on: the documents of the last commit, another

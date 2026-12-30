@@ -137,8 +137,9 @@ final class SearchWorker {
   /// or re-sort never blocks the caller. The worker serves one request at a
   /// time: a search sent while a merge runs waits for it (use a second
   /// worker for searches during long writes). One writer at a time.
-  Future<AsyncIndexWriter> openWriter({int heapBytes = 0, int threads = 0, bool lowPriority = false}) async {
-    final id = await _call<int>('openWriter', heapBytes, threads, lowPriority);
+  Future<AsyncIndexWriter> openWriter(
+      {int heapBytes = 0, int threads = 0, bool lowPriority = false, bool noMerge = false}) async {
+    final id = await _call<int>('openWriter', heapBytes, threads, (lowPriority, noMerge));
     return AsyncIndexWriter._(this, id);
   }
 
@@ -189,8 +190,9 @@ final class SearchWorker {
       _call('shared', 'storedTexts', (sharedId, field, lineIds));
 
   /// [openWriter] on a shareable index.
-  Future<AsyncIndexWriter> openSharedWriter(int sharedId, {int heapBytes = 0, int threads = 0, bool lowPriority = false}) async {
-    final id = await _call<int>('openSharedWriter', sharedId, (heapBytes, threads), lowPriority);
+  Future<AsyncIndexWriter> openSharedWriter(int sharedId,
+      {int heapBytes = 0, int threads = 0, bool lowPriority = false, bool noMerge = false}) async {
+    final id = await _call<int>('openSharedWriter', sharedId, (heapBytes, threads), (lowPriority, noMerge));
     return AsyncIndexWriter._(this, id);
   }
 
@@ -720,12 +722,14 @@ void _workerMain((SendPort, String, String?, bool, bool) args) {
         case 'matchMode':
           s().matchMode = SnippetMatchMode.values[b as int];
         case 'openWriter':
+          final (lowPriority, noMerge) = c as (bool, bool);
           final wid = nextSession++;
-          writers[wid] = index.openWriter(heapBytes: a as int, threads: b as int, lowPriority: c as bool);
+          writers[wid] = index.openWriter(heapBytes: a as int, threads: b as int, lowPriority: lowPriority, noMerge: noMerge);
           value = wid;
         case 'openSharedWriter':
           final (heap, threads) = b as (int, int);
-          final w = sharedOf(a).openWriter(heapBytes: heap, threads: threads, lowPriority: c as bool);
+          final (lowPriority, noMerge) = c as (bool, bool);
+          final w = sharedOf(a).openWriter(heapBytes: heap, threads: threads, lowPriority: lowPriority, noMerge: noMerge);
           final wid = nextSession++;
           writers[wid] = w;
           value = wid;
