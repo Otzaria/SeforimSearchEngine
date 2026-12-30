@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:otzaria_search/seforim_db.dart'
@@ -234,6 +235,108 @@ void main() {
       expect(before, hasLength(2));
     }
     await user.close();
+    await worker.close();
+    tmp.deleteSync(recursive: true);
+  });
+
+  test('updates without a merge start none: the reopened index merges them once', () async {
+    SeforimNative.load(_nativePath());
+    final tmp = Directory.systemTemp.createTempSync('se_user_apart_');
+    final lib = SeforimIndex.create('${tmp.path}/lib');
+    final w = lib.openWriter(heapBytes: 30000000, threads: 1);
+    w.add(const LineDocument(lineId: 5, position: 0, bookId: 1, text: 'alpha'));
+    w.commit();
+    w.close();
+    lib.close();
+    final worker = await SearchWorker.spawn('${tmp.path}/lib', nativePath: _nativePath());
+    final directory = '${tmp.path}/user';
+    var (user, _) = await UserIndex.open(worker, directory, create: true, library: const IndexOptions());
+    int segments() => ((jsonDecode(File('$directory/meta.json').readAsStringSync()) as Map)['segments'] as List).length;
+    Future<int> omega() async {
+      final r = await worker.search(SearchOptions(terms: ftsTerms('omega'), sources: SearchSources.peers));
+      final hits = await r.hits(0, 100);
+      await r.close();
+      return hits.length;
+    }
+
+    // every segment ever written, a thrown away merge's too
+    final written = <String>{};
+    // more than the 8 segments the engine's own policy merges
+    for (var i = 1; i <= 20; i++) {
+      await user.update(put: [
+        ('c:/$i.txt', 's', const [UserDocumentLine('omega')], true),
+      ], merge: false, threads: 1);
+      expect(segments(), i);
+      expect(await omega(), i, reason: 'searchable right after the commit');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      written.addAll([
+        for (final f in Directory(directory).listSync())
+          if (f.path.endsWith('.idx')) f.path,
+      ]);
+      expect(written, hasLength(i), reason: 'no merge ran');
+    }
+    expect(await user.update(delete: ['c:/1.txt'], merge: false), 1);
+    expect(await omega(), 19);
+    expect(user.documents(), hasLength(19));
+
+    await user.close();
+    (user, _) = await UserIndex.open(worker, directory, library: const IndexOptions());
+    for (var i = 0; i < 100 && segments() > 1; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    expect(segments(), 1);
+    await user.update(put: [
+      ('c:/1.txt', 's2', const [UserDocumentLine('omega')], true),
+    ]);
+    expect(segments(), 1);
+    expect(await omega(), 20);
+
+    // a merge by the same handle leaves no file of the segments it merged
+    final files = Directory(directory).listSync().length;
+    for (var i = 1; i <= 5; i++) {
+      await user.update(put: [
+        ('c:/$i.txt', 's3', const [UserDocumentLine('omega')], true),
+      ], merge: false);
+    }
+    await user.update(put: [
+      ('c:/1.txt', 's4', const [UserDocumentLine('omega')], true),
+    ]);
+    expect(segments(), 1);
+    expect(await omega(), 20);
+    expect(Directory(directory).listSync(), hasLength(files));
+    await user.close();
+    await worker.close();
+    tmp.deleteSync(recursive: true);
+  });
+
+  test('an index created over one held open elsewhere, with no registry: no old line stays', () async {
+    SeforimNative.load(_nativePath());
+    final tmp = Directory.systemTemp.createTempSync('se_user_over_');
+    SeforimIndex.create('${tmp.path}/lib').close();
+    final directory = '${tmp.path}/user';
+    final held = SeforimIndex.createShared(directory, UserIndex.optionsOver(const IndexOptions()));
+    final w = held.openWriter(heapBytes: 30000000, threads: 1);
+    w.add(const LineDocument(lineId: userIdBase + 7, position: userIdBase + 7, bookId: userIdBase, text: 'omega'));
+    w.commit();
+    w.close();
+    final worker = await SearchWorker.spawn('${tmp.path}/lib', nativePath: _nativePath());
+    final (user, _) = await UserIndex.open(worker, directory, create: true, library: const IndexOptions());
+    Future<int> omega() async {
+      final r = await worker.search(SearchOptions(terms: ftsTerms('omega'), sources: SearchSources.peers));
+      final hits = await r.hits(0, 100);
+      await r.close();
+      return hits.length;
+    }
+
+    for (final (i, merge) in [(1, false), (2, false), (3, true)]) {
+      await user.update(put: [
+        ('c:/$i.txt', 's', const [UserDocumentLine('omega')], true),
+      ], merge: merge);
+      expect(await omega(), i);
+      expect(user.documents(), hasLength(i));
+    }
+    await user.close();
+    held.close();
     await worker.close();
     tmp.deleteSync(recursive: true);
   });

@@ -275,10 +275,11 @@ class _Registry {
 /// One user index on a [SearchWorker], attached to the worker's library
 /// index as its peer: searches read both ([SearchOptions.sources]).
 final class UserIndex {
-  UserIndex._(this._worker, this._id, this._reg, this._replacing);
+  UserIndex._(this._worker, this._id, this._directory, this._reg, this._replacing, this._created);
 
   final SearchWorker _worker;
   final int _id;
+  final String _directory;
 
   /// The documents of the last commit read here ([update], [reload]).
   _Registry _reg;
@@ -286,6 +287,10 @@ final class UserIndex {
   /// Created in the place of an index another handle keeps open: empty, but
   /// until its first commit the disk still holds the old index's documents.
   bool _replacing;
+
+  /// Created here and not committed yet: the first commit is this handle's,
+  /// which may hold the deletes of the index it replaces.
+  bool _created;
   var _closed = false;
 
   /// True when the lines may be newer than [documents]: reading the documents
@@ -313,9 +318,10 @@ final class UserIndex {
     var rebuilt = false;
     int id;
     _Registry reg;
-    var replacing = false;
+    var replacing = false, created = false;
     Future<int> fresh() async {
       final id = await worker.openShared(directory, create: true, options: options, rules: _rules);
+      created = true;
       try {
         replacing = (await worker.sharedInfo(id)).payload != null;
       } catch (_) {
@@ -362,7 +368,7 @@ final class UserIndex {
       await worker.closeShared(id);
       rethrow;
     }
-    return (UserIndex._(worker, id, reg, replacing), rebuilt);
+    return (UserIndex._(worker, id, directory, reg, replacing, created), rebuilt);
   }
 
   /// The stored schema starts with the fields [options] declares, in order;
@@ -445,7 +451,22 @@ final class UserIndex {
       bool lowPriority = false,
       SearchCancelToken? cancel}) async {
     if (_closed) throw StateError('UserIndex is closed');
-    final w = await _worker.openSharedWriter(_id, threads: threads, lowPriority: lowPriority);
+    // A writer closed after its commit throws away the merges the commit started, and each of
+    // the next commits starts them again: the writer is of a handle that starts none. One with
+    // [merge] too: a handle deletes only the merged files that it knows.
+    final apart = !_created;
+    final id = apart ? await _worker.openShared(_directory, rules: _rules, noMerge: true) : _id;
+    try {
+      return await _update(id, put, delete, merge, threads, lowPriority, cancel);
+    } finally {
+      if (apart) await _worker.closeShared(id);
+    }
+  }
+
+  /// [update] by a writer of the handle [id].
+  Future<int> _update(int id, List<(String, String, List<UserDocumentLine>, bool)> put, List<String> delete, bool merge,
+      int threads, bool lowPriority, SearchCancelToken? cancel) async {
+    final w = await _worker.openSharedWriter(id, threads: threads, lowPriority: lowPriority);
     var deleted = 0;
     try {
       // no other writer from here on: the documents of the last commit, another
@@ -500,6 +521,7 @@ final class UserIndex {
       await w.commit(reg.toJson());
       _reg = reg;
       _replacing = false;
+      _created = false;
     } catch (_) {
       await w.close();
       rethrow;
@@ -523,6 +545,12 @@ final class UserIndex {
       } catch (_) {}
     } else {
       await w.close();
+      if (id != _id) {
+        // committed: a failure here is not the update's, and [SeforimLibrary.reloadIfChanged] reads the lines again
+        try {
+          await _worker.reloadShared(_id);
+        } catch (_) {}
+      }
     }
     return deleted;
   }

@@ -153,11 +153,11 @@ final class SearchWorker {
 
   /// Opens the shareable index at [directory] on the worker (with [create], a
   /// fresh one, WIPING the directory: [SeforimIndex.createShared]; else
-  /// [SeforimIndex.openShared]) and sets [rules] when given. Returns its id
-  /// for [attachPeers] and the calls below.
+  /// [SeforimIndex.openShared], the only one [noMerge] is for) and sets [rules]
+  /// when given. Returns its id for [attachPeers] and the calls below.
   Future<int> openShared(String directory,
-          {bool create = false, IndexOptions options = const IndexOptions(), IndexRules? rules}) =>
-      _call<int>('shared', 'open', (directory, create, options, rules));
+          {bool create = false, IndexOptions options = const IndexOptions(), IndexRules? rules, bool noMerge = false}) =>
+      _call<int>('shared', 'open', (directory, create, options, rules, noMerge));
 
   /// [SeforimIndex.attachPeers] on the worker's index with these shareable
   /// indexes ([openShared] ids; empty detaches).
@@ -732,8 +732,8 @@ void _workerMain((SendPort, String, String?, bool, bool) args) {
         case 'shared':
           switch (a as String) {
             case 'open':
-              final (dir, create, options, rules) = b as (String, bool, IndexOptions, IndexRules?);
-              final x = create ? SeforimIndex.createShared(dir, options) : SeforimIndex.openShared(dir);
+              final (dir, create, options, rules, noMerge) = b as (String, bool, IndexOptions, IndexRules?, bool);
+              final x = create ? SeforimIndex.createShared(dir, options) : SeforimIndex.openShared(dir, noMerge: noMerge);
               try {
                 if (rules != null) x.setRules(rules);
               } catch (_) {
