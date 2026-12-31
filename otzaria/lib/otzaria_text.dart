@@ -225,14 +225,10 @@ HighlightPattern? generateSmartHighlightPattern(
 }
 
 /// Index terms as Otzaria's plain `text` field holds them: marks dropped, deduplicated.
-List<String> _plainTerms(List<String> terms) {
-  final out = <String>[];
-  for (final t in terms) {
-    final plain = String.fromCharCodes(t.runes.where((c) => !(q.isAttachedMark(c) || q.isGeneralCombiningMark(c))));
-    if (!out.contains(plain)) out.add(plain);
-  }
-  return out;
-}
+List<String> _plainTerms(List<String> terms) => {
+      for (final t in terms)
+        String.fromCharCodes(t.runes.where((c) => !(q.isAttachedMark(c) || q.isGeneralCombiningMark(c))))
+    }.toList();
 
 /// `SearchEngine::quoteless_variant`.
 String? _quotelessVariant(String token) {
